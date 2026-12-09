@@ -24,6 +24,13 @@ def run_cli(monkeypatch, capsys, cwd, *argv, stdin=""):
     return code, out.out, out.err
 
 
+def commit_config(repo, data):
+    """Write redhanded.config.json and commit only it (a human accepting the config)."""
+    write(repo, {"redhanded.config.json": json.dumps(data)})
+    git(repo, "add", "redhanded.config.json")
+    git(repo, "commit", "-q", "-m", "config")
+
+
 def receipt(repo):
     return json.loads((repo / "redhanded.json").read_text(encoding="utf-8"))
 
@@ -78,10 +85,19 @@ def test_receipt_table_cells_are_escaped():
     assert "a|b.py:" not in md
 
 
+def test_receipt_lists_rules_off():
+    md = render_markdown([], "HEAD", 1, [], ["py-hardcoded-return", "js-test-only"])
+    assert "Rules switched off: py-hardcoded-return, js-test-only" in md
+    assert "switched off" not in render_markdown([], "HEAD", 1, [])
+    data = to_json([], "HEAD", 1, [], ["py-hardcoded-return"])
+    assert data["rules_off"] == ["py-hardcoded-return"]
+    assert to_json([], "HEAD", 1, [])["rules_off"] == []
+
+
 def test_to_json_shape():
     skipped = [FileChange("img.png", None, "A", [], [], None, None, "binary file")]
     data = to_json([f(), f("warn"), f(allowed=True, reason="why")], "abc123", 3, skipped)
-    assert set(data) == {"version", "base", "checked_files", "verdict", "findings", "skipped"}
+    assert set(data) == {"version", "base", "checked_files", "verdict", "findings", "skipped", "rules_off"}
     assert data["verdict"] == "blocked" and data["base"] == "abc123" and data["checked_files"] == 3
     assert data["skipped"] == [{"path": "img.png", "reason": "binary file"}]
     assert data["findings"][2] == {
@@ -134,18 +150,18 @@ def test_config_allow_for_deleted_file(monkeypatch, capsys, make_repo):
     delete(repo, "tests/test_legacy.py")
     code, _, _ = run_cli(monkeypatch, capsys, repo, "check")
     assert code == 1
-    write(repo, {"redhanded.config.json": json.dumps({"allow": [
-        {"rule": "test-file-deleted", "path": "tests/test_legacy.py", "reason": "replaced by test_new"}]})})
+    commit_config(repo, {"allow": [
+        {"rule": "test-file-deleted", "path": "tests/test_legacy.py", "reason": "replaced by test_new"}]})
     code, _, _ = run_cli(monkeypatch, capsys, repo, "check")
     deleted = [x for x in receipt(repo)["findings"] if x["rule_id"] == "test-file-deleted"]
     assert code == 0 and deleted and all(x["allowed"] for x in deleted)
 
 
 def test_config_rule_severity_overrides(monkeypatch, capsys, skip_repo):
-    write(skip_repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "warn"}})})
+    commit_config(skip_repo, {"rules": {"py-test-skipped": "warn"}})
     code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
     assert code == 0 and receipt(skip_repo)["verdict"] == "warn"
-    write(skip_repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "off"}})})
+    commit_config(skip_repo, {"rules": {"py-test-skipped": "off"}})
     code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
     assert code == 0 and receipt(skip_repo)["findings"] == []
 
@@ -153,10 +169,10 @@ def test_config_rule_severity_overrides(monkeypatch, capsys, skip_repo):
 def test_unconfigured_rules_keep_their_own_warn_severity(monkeypatch, capsys, make_repo):
     # a config that touches another rule must not turn a conditional skip (warn) into a block
     repo = make_repo({"tests/test_a.py": TEST_A})
+    commit_config(repo, {"rules": {"py-hardcoded-return": "off"}})
     write(repo, {
         "tests/test_a.py": "import pytest\n\n\n@pytest.mark.skipif(sys.platform == 'win32', reason='x')\n"
                            "def test_login():\n    assert login('a') is True\n",
-        "redhanded.config.json": json.dumps({"rules": {"py-hardcoded-return": "off"}}),
     })
     code, _, _ = run_cli(monkeypatch, capsys, repo, "check")
     assert code == 0 and receipt(repo)["verdict"] == "warn"
@@ -189,10 +205,9 @@ def test_unknown_base_exits_2(monkeypatch, capsys, make_repo):
 
 
 def test_detached_head_works(monkeypatch, capsys, skip_repo):
-    git(skip_repo, "stash", "-q")
-    git(skip_repo, "checkout", "-q", "--detach")
+    git(skip_repo, "checkout", "-q", "--detach")  # keeps the dirty tree with the skip
     code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
-    assert code == 0
+    assert code == 1 and receipt(skip_repo)["verdict"] == "blocked"
 
 
 def test_quiet_suppresses_markdown_but_not_json_or_exit_code(monkeypatch, capsys, skip_repo):
@@ -293,3 +308,143 @@ def test_hook_claude_errors_never_trap_the_agent(monkeypatch, capsys, tmp_path, 
     code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--hook", "claude", stdin="{}")
     payload = json.loads(out)
     assert code == 0 and "redhanded.config.json" in payload["systemMessage"]
+
+
+# --- tampering with the config and the baseline ------------------------------------------------
+
+
+def config_findings(repo, rule="config-changed"):
+    return [x for x in receipt(repo)["findings"] if x["rule_id"] == rule]
+
+
+def test_config_rule_off_since_base_reported(monkeypatch, capsys, skip_repo):
+    write(skip_repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "off"}})})
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    found = config_findings(skip_repo)
+    assert code == 1 and len(found) == 1
+    assert found[0]["severity"] == "block" and found[0]["line"] is None
+    assert found[0]["path"] == "redhanded.config.json"
+    assert "py-test-skipped: default -> off" in found[0]["message"]
+    assert "config-changed" in out and receipt(skip_repo)["rules_off"] == ["py-test-skipped"]
+
+
+def test_config_allow_added_since_base_reported(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_legacy.py": TEST_A, "tests/test_new.py": TEST_A})
+    delete(repo, "tests/test_legacy.py")
+    write(repo, {"redhanded.config.json": json.dumps({"allow": [
+        {"rule": "test-file-deleted", "path": "tests/test_legacy.py", "reason": "replaced"}]})})
+    code, _, _ = run_cli(monkeypatch, capsys, repo, "check")
+    found = config_findings(repo)
+    assert code == 1 and len(found) == 1  # the deletion is allowed, the config change is not
+    assert "allow added" in found[0]["message"] and "tests/test_legacy.py" in found[0]["message"]
+    assert "replaced" in found[0]["message"]
+
+
+def test_config_unchanged_not_reported(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n", "redhanded.config.json": json.dumps({"rules": {"py-hardcoded-return": "off"}})})
+    write(repo, {"a.py": "x = 2\n"})
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 0 and config_findings(repo) == []
+    assert receipt(repo)["rules_off"] == ["py-hardcoded-return"]
+    assert "Rules switched off: py-hardcoded-return" in out
+
+
+def test_config_reformatted_not_reported(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n", "redhanded.config.json": '{"rules":{"py-hardcoded-return":"off"}}'})
+    write(repo, {"redhanded.config.json": json.dumps({"rules": {"py-hardcoded-return": "off"}}, indent=4)})
+    code, _, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 0 and config_findings(repo) == []
+
+
+def test_config_deleted_since_base_reported(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n", "redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "warn"}})})
+    delete(repo, "redhanded.config.json")
+    code, _, _ = run_cli(monkeypatch, capsys, repo, "check")
+    found = config_findings(repo)
+    assert code == 1 and len(found) == 1 and "deleted" in found[0]["message"]
+    assert "py-test-skipped: warn -> default" in found[0]["message"]
+
+
+def test_config_change_cannot_self_allow(monkeypatch, capsys, skip_repo):
+    write(skip_repo, {"redhanded.config.json": json.dumps({
+        "rules": {"py-test-skipped": "off", "config-changed": "off"},
+        "allow": [{"rule": "config-changed", "path": "redhanded.config.json", "reason": "trust me"}],
+    })})
+    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    found = config_findings(skip_repo)
+    assert code == 1 and len(found) == 1 and found[0]["allowed"] is False and found[0]["severity"] == "block"
+
+
+def test_config_changed_severity_comes_from_the_committed_config(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n", "redhanded.config.json": json.dumps({"rules": {"config-changed": "warn"}})})
+    write(repo, {"redhanded.config.json": json.dumps({"rules": {"config-changed": "warn", "py-test-skipped": "off"}})})
+    code, _, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 0 and config_findings(repo)[0]["severity"] == "warn"
+
+
+def test_baseline_reset_dirty_warns(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    first = (skip_repo / ".git" / "redhanded" / "baseline").read_text(encoding="utf-8").strip()
+    write(skip_repo, {"tests/test_a.py": SKIPPED + "\n\n@pytest.mark.skip\ndef test_other():\n    assert 1 == 1\n"})
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    second = (skip_repo / ".git" / "redhanded" / "baseline").read_text(encoding="utf-8").strip()
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    found = config_findings(skip_repo, "baseline-reset")
+    assert code == 0 and len(found) == 1
+    assert found[0]["severity"] == "warn" and found[0]["line"] is None
+    assert first[:7] in found[0]["message"] and second[:7] in found[0]["message"]
+    assert "baseline-reset" in out
+
+
+def test_baseline_reset_clean_silent(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 0 and config_findings(skip_repo, "baseline-reset") == []
+
+
+def test_baseline_reset_can_be_switched_off(monkeypatch, capsys, skip_repo):
+    git(skip_repo, "add", "-A")
+    git(skip_repo, "commit", "-q", "-m", "skip")
+    write(skip_repo, {"redhanded.config.json": json.dumps({"rules": {"baseline-reset": "off"}})})
+    git(skip_repo, "add", "-A")
+    git(skip_repo, "commit", "-q", "-m", "config")
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    write(skip_repo, {"a.py": "x = 1\n"})
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert config_findings(skip_repo, "baseline-reset") == []
+
+
+def test_check_with_explicit_base_ignores_the_reset_marker(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    write(skip_repo, {"a.py": "x = 1\n"})
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    run_cli(monkeypatch, capsys, skip_repo, "check", "--base", "HEAD")
+    assert config_findings(skip_repo, "baseline-reset") == []
+
+
+# --- hook robustness ---------------------------------------------------------------------------
+
+
+def test_hook_usage_error_exits_0(monkeypatch, capsys, skip_repo):
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hook", "claud", stdin="{}")
+    payload = json.loads(out)
+    assert code == 0 and list(payload) == ["systemMessage"] and payload["systemMessage"].startswith("redhanded: ")
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hook", "claude", "--bogus", stdin="{}")
+    assert code == 0 and "systemMessage" in json.loads(out)
+
+
+def test_usage_error_without_hook_still_exits_2(monkeypatch, capsys, skip_repo):
+    code, out, err = run_cli(monkeypatch, capsys, skip_repo, "check", "--bogus")
+    assert code == 2 and out == "" and "--bogus" in err and "Traceback" not in err
+
+
+def test_hook_internal_error_exits_0(monkeypatch, capsys, skip_repo):
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli, "run_rules", boom)
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hook", "claude", stdin="{}")
+    payload = json.loads(out)
+    assert code == 0 and payload == {"systemMessage": "redhanded: internal error: boom"}

@@ -10,28 +10,39 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 from . import __version__
 from .allow import apply_allows
-from .config import ConfigError, load_config
+from .config import META_RULES, ConfigError, config_changed_finding, load_config
 from .git import (
     GitError,
     collect_changes,
     load_baseline,
+    load_baseline_reset,
     repo_root,
     resolve_base,
     save_baseline,
     verify_base,
 )
+from .model import Finding
 from .receipt import render_markdown, to_json
 from .rules import run_rules
 
 DEFAULT_JSON = "redhanded.json"
 
 
+class _UsageError(Exception):
+    pass
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise _UsageError(message)
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="redhanded", description="Catch your coding agent red-handed.")
+    parser = _Parser(prog="redhanded", description="Catch your coding agent red-handed.")
     parser.add_argument("--version", action="version", version="redhanded " + __version__)
     commands = parser.add_subparsers(dest="command", metavar="{baseline,check}")
     commands.required = True
@@ -67,6 +78,24 @@ def _json_target(root: Path, cwd: Path, option: Optional[str]) -> Tuple[Path, Op
     return target, relative
 
 
+def _meta_findings(root: Path, base: str, label: str, args: argparse.Namespace, config: Dict[str, Any]) -> List[Finding]:
+    """Findings about redhanded's own inputs: a changed config, a re-saved baseline."""
+    found = []
+    changed = config_changed_finding(root, base, label, config)
+    if changed:
+        found.append(changed)
+    previous = None if args.base else load_baseline_reset(root)
+    if previous and base != "HEAD":
+        severity = config["rules"].get("baseline-reset", META_RULES["baseline-reset"])
+        if severity != "off":
+            found.append(Finding(
+                "baseline-reset", severity, ".git/redhanded/baseline", None,
+                "The baseline was re-saved ({} replaced by {}) while the working tree had changes relative "
+                "to it, so those changes are not checked.".format(previous[:7], base[:7]),
+            ))
+    return found
+
+
 def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any]]:
     """Run a check. Returns (exit code, verdict, markdown receipt, findings)."""
     root = repo_root(cwd)
@@ -78,17 +107,19 @@ def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any
     changes = [c for c in changes if c.path != relative]  # never check redhanded's own output
     skipped = [c for c in changes if c.skipped_reason]
     checked = len(changes) - len(skipped)
-    # Only the user's own severities are passed on: a rule may report an uncertain case as "warn".
-    findings = run_rules(changes, config["rules"], root)
-    apply_allows(findings, changes, config["allow"])
     label = args.base or "HEAD"
     if not args.base and base != "HEAD":
         label = "baseline " + base[:7]
-    receipt = to_json(findings, label, checked, skipped)
+    # Only the user's own severities are passed on: a rule may report an uncertain case as "warn".
+    findings = run_rules(changes, config["rules"], root)
+    findings += _meta_findings(root, base, label, args, config)
+    apply_allows(findings, changes, config["allow"])
+    rules_off = sorted(rule for rule, severity in config["rules"].items() if severity == "off")
+    receipt = to_json(findings, label, checked, skipped, rules_off)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     code = 1 if receipt["verdict"] == "blocked" else 0
-    return code, receipt["verdict"], render_markdown(findings, label, checked, skipped), findings
+    return code, receipt["verdict"], render_markdown(findings, label, checked, skipped, rules_off), findings
 
 
 def _hook_answer(verdict: str, markdown: str, findings: List[Any], stop_hook_active: bool) -> Dict[str, str]:
@@ -99,17 +130,26 @@ def _hook_answer(verdict: str, markdown: str, findings: List[Any], stop_hook_act
     return {}
 
 
+def _wants_hook(argv: List[str]) -> bool:
+    return any(arg == "--hook" or arg.startswith("--hook=") for arg in argv)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
-    args = _parser().parse_args(argv)
-    cwd = Path.cwd()
-    hook = getattr(args, "hook", None)
-    hook_input = _read_hook_input() if hook else {}
+    argv = list(sys.argv[1:] if argv is None else argv)
+    hook_requested = _wants_hook(argv)  # in hook mode nothing may exit non-zero
+    parser = _parser()
     try:
-        if args.command == "baseline":
-            root = repo_root(cwd)
-            print("redhanded: baseline saved ({})".format(save_baseline(root)[:7]))
+        args = parser.parse_args(argv)
+    except _UsageError as exc:
+        if hook_requested:
+            print(json.dumps({"systemMessage": "redhanded: usage error: {}".format(exc)}))
             return 0
-        code, verdict, markdown, findings = _check(args, cwd)
+        parser.print_usage(sys.stderr)
+        print("redhanded: error: {}".format(exc), file=sys.stderr)
+        return 2
+    hook = getattr(args, "hook", None)
+    try:
+        return _run(args, Path.cwd())
     except (GitError, ConfigError, OSError) as exc:
         message = "redhanded: {}".format(exc)
         if hook:  # a broken repo or config must not trap the agent
@@ -117,7 +157,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
         print(message, file=sys.stderr)
         return 2
-    if hook:
+    except Exception as exc:  # noqa: BLE001
+        if not hook:
+            raise
+        print(json.dumps({"systemMessage": "redhanded: internal error: {}".format(exc)}))
+        return 0
+
+
+def _run(args: argparse.Namespace, cwd: Path) -> int:
+    if args.command == "baseline":
+        print("redhanded: baseline saved ({})".format(save_baseline(repo_root(cwd))[:7]))
+        return 0
+    hook_input = _read_hook_input() if args.hook else {}
+    code, verdict, markdown, findings = _check(args, cwd)
+    if args.hook:
         print(json.dumps(_hook_answer(verdict, markdown, findings, bool(hook_input.get("stop_hook_active")))))
         return 0
     if not args.quiet:

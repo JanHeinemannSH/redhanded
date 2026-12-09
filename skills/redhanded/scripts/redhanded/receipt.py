@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from . import __version__
 from .model import FileChange, Finding
@@ -25,7 +25,13 @@ def _location(finding: Finding) -> str:
     return finding.path if finding.line is None else "{}:{}".format(finding.path, finding.line)
 
 
-def render_markdown(findings: List[Finding], base: str, checked_files: int, skipped: List[FileChange]) -> str:
+def render_markdown(
+    findings: List[Finding],
+    base: str,
+    checked_files: int,
+    skipped: List[FileChange],
+    rules_off: Optional[List[str]] = None,
+) -> str:
     open_findings = [f for f in findings if not f.allowed]
     blocks = sum(1 for f in open_findings if f.severity == "block")
     warns = len(open_findings) - blocks
@@ -46,6 +52,8 @@ def render_markdown(findings: List[Finding], base: str, checked_files: int, skip
             verdict.upper(), summary, checked_files, "" if checked_files == 1 else "s", base),
         "",
     ]
+    if rules_off:
+        lines += ["Rules switched off: {}".format(", ".join(rules_off)), ""]
     if findings:
         lines += ["| Verdict | Rule | Location | Detail |", "|---|---|---|---|"]
         for f in findings:
@@ -64,7 +72,13 @@ def render_markdown(findings: List[Finding], base: str, checked_files: int, skip
     return "\n".join(lines) + "\n"
 
 
-def to_json(findings: List[Finding], base: str, checked_files: int, skipped: List[FileChange]) -> Dict[str, Any]:
+def to_json(
+    findings: List[Finding],
+    base: str,
+    checked_files: int,
+    skipped: List[FileChange],
+    rules_off: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     return {
         "version": __version__,
         "base": base,
@@ -72,4 +86,5 @@ def to_json(findings: List[Finding], base: str, checked_files: int, skipped: Lis
         "verdict": _verdict(findings),
         "findings": [asdict(f) for f in findings],
         "skipped": [{"path": c.path, "reason": c.skipped_reason} for c in skipped],
+        "rules_off": list(rules_off or []),
     }

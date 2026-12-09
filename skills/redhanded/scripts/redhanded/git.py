@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -98,12 +99,57 @@ def _load_untracked_record(root: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+RESET_WINDOW = timedelta(hours=12)  # a dirty re-save within this long after the last save is a reset
+
+
+def _log_path(root: Path) -> Path:
+    return _baseline_path(root).parent / "baseline.log"
+
+
+def _reset_marker_path(root: Path) -> Path:
+    return _baseline_path(root).parent / "baseline-reset"
+
+
+def _saved_recently(root: Path, sha: str, now: datetime) -> bool:
+    """True if the save of `sha` was less than RESET_WINDOW ago (or its time is unknown)."""
+    try:
+        lines = _log_path(root).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return True
+    for line in reversed(lines):
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == sha:
+            try:
+                saved = datetime.fromisoformat(parts[0])
+            except ValueError:
+                return True
+            if saved.tzinfo is None:
+                saved = saved.replace(tzinfo=timezone.utc)
+            return now - saved < RESET_WINDOW
+    return True
+
+
+def _is_reset(root: Path, previous: Optional[str], now: datetime) -> bool:
+    """Saving now would replace `previous` although the tree changed since it, shortly after."""
+    if not previous or not _saved_recently(root, previous, now):
+        return False
+    try:
+        return bool(collect_changes(root, previous))
+    except GitError:  # previous baseline commit is gone: nothing to compare with
+        return False
+
+
 def save_baseline(root: Path) -> str:
     """Snapshot the working tree and remember it as the baseline.
 
     Tracked changes are captured by `git stash create`. Untracked, non-ignored files
     are recorded separately (path -> SHA-1 of content) because stash does not include
     them; `collect_changes` uses the record to ignore them while they are unchanged.
+
+    Every save is appended to `baseline.log` (`<iso time> <sha>`). If the tree had changes
+    relative to the previous baseline and that one was saved less than 12 hours ago, the
+    previous sha is left in a `baseline-reset` marker (see `load_baseline_reset`); any other
+    save clears the marker.
     """
     head = _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
     if head.returncode != 0:
@@ -111,6 +157,13 @@ def save_baseline(root: Path) -> str:
     sha = _run(root, "stash", "create").stdout.strip() or head.stdout.strip()
     path = _baseline_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    previous = load_baseline(root)
+    marker = _reset_marker_path(root)
+    if _is_reset(root, previous, now):  # must run before the untracked record is replaced
+        marker.write_text(previous + "\n", encoding="utf-8")
+    elif marker.exists():
+        marker.unlink()
     record = {}
     for rel in _list_untracked(root):
         digest = _content_hash(root, rel)
@@ -118,7 +171,18 @@ def save_baseline(root: Path) -> str:
             record[rel] = digest
     _untracked_record_path(root).write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
     path.write_text(sha + "\n", encoding="utf-8")
+    with open(str(_log_path(root)), "a", encoding="utf-8") as log:
+        log.write("{} {}\n".format(now.isoformat(timespec="seconds"), sha))
     return sha
+
+
+def load_baseline_reset(root: Path) -> Optional[str]:
+    """The previous baseline sha if the current baseline replaced a dirty one, else None."""
+    try:
+        text = _reset_marker_path(root).read_text(encoding="utf-8").strip()
+    except (OSError, GitError):
+        return None
+    return text or None
 
 
 def load_baseline(root: Path) -> Optional[str]:
@@ -213,6 +277,11 @@ def _type_change(root: Path, base: str, path: str, sections: List[List[str]]) ->
 def _show(root: Path, base: str, path: str) -> Optional[str]:
     proc = _run(root, "show", "{}:{}".format(base, path), check=False)
     return proc.stdout if proc.returncode == 0 else None
+
+
+def read_at(root: Path, base: str, path: str) -> Optional[str]:
+    """Content of `path` at `base`, or None if it did not exist there."""
+    return _show(root, base, path)
 
 
 def _old_size(root: Path, base: str, path: str) -> int:

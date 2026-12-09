@@ -378,3 +378,56 @@ def test_language_of_missing_or_unreadable_file_does_not_crash(tmp_path, monkeyp
 
 def test_module_is_importable_as_git():
     assert rgit.GitError is GitError
+
+
+# --- baseline history and reset marker ---------------------------------------------------------
+
+
+def test_save_baseline_appends_to_the_log(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    first = save_baseline(repo)
+    second = save_baseline(repo)
+    lines = (repo / ".git" / "redhanded" / "baseline.log").read_text(encoding="utf-8").splitlines()
+    assert [line.split()[1] for line in lines] == [first, second]
+    assert "T" in lines[0].split()[0]  # ISO time
+
+
+def test_first_save_is_not_a_reset(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"a.py": "x = 2\n"})
+    save_baseline(repo)
+    assert rgit.load_baseline_reset(repo) is None
+
+
+def test_dirty_resave_within_12_hours_leaves_a_reset_marker(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    first = save_baseline(repo)
+    write(repo, {"a.py": "x = 2\n"})
+    save_baseline(repo)
+    assert rgit.load_baseline_reset(repo) == first
+
+
+def test_clean_resave_has_no_reset_marker_and_clears_an_old_one(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    save_baseline(repo)
+    write(repo, {"a.py": "x = 2\n"})
+    save_baseline(repo)
+    assert rgit.load_baseline_reset(repo) is not None
+    save_baseline(repo)  # nothing changed since the last baseline
+    assert rgit.load_baseline_reset(repo) is None
+
+
+def test_resave_after_12_hours_is_not_a_reset(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    first = save_baseline(repo)
+    log = repo / ".git" / "redhanded" / "baseline.log"
+    log.write_text("2020-01-01T00:00:00+00:00 {}\n".format(first), encoding="utf-8")
+    write(repo, {"a.py": "x = 2\n"})
+    save_baseline(repo)
+    assert rgit.load_baseline_reset(repo) is None
+
+
+def test_read_at_returns_file_content_or_none(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    assert rgit.read_at(repo, "HEAD", "a.py") == "x = 1\n"
+    assert rgit.read_at(repo, "HEAD", "missing.py") is None

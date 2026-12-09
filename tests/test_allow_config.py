@@ -3,7 +3,7 @@ import json
 import pytest
 
 from redhanded.allow import apply_allows
-from redhanded.config import ConfigError, load_config
+from redhanded.config import ConfigError, diff_config, load_config
 from redhanded.model import FileChange, Finding
 
 
@@ -148,6 +148,7 @@ def test_config_sections_are_optional(tmp_path):
     {"allow": ["tests/x.py"]},
     {"allow": [{"rule": "test-file-deleted", "path": "tests/x.py"}]},
     {"allow": [{"rule": "test-file-deleted", "path": "tests/x.py", "reason": "  "}]},
+    {"allow": [{"rule": "no-such-rule", "path": "tests/x.py", "reason": "moved"}]},
     {"allow": [{"rule": "test-file-deleted", "reason": "moved"}]},
     {"allow": [{"path": "tests/x.py", "reason": "moved"}]},
 ])
@@ -161,3 +162,47 @@ def test_unknown_rule_is_named_in_the_error(tmp_path):
     write_config(tmp_path, {"rules": {"no-such-rule": "warn"}})
     with pytest.raises(ConfigError, match="no-such-rule"):
         load_config(tmp_path)
+
+
+def test_allow_unknown_rule_config_error(tmp_path):
+    write_config(tmp_path, {"allow": [{"rule": "no-such-rule", "path": "tests/x.py", "reason": "moved"}]})
+    with pytest.raises(ConfigError, match="no-such-rule"):
+        load_config(tmp_path)
+
+
+def test_config_allow_cannot_allow_config_changed():
+    f = Finding("config-changed", "block", "redhanded.config.json", None, "m")
+    entries = [{"rule": "config-changed", "path": "redhanded.config.json", "reason": "trust me"}]
+    assert apply_allows([f], [], entries)[0].allowed is False
+
+
+def test_meta_rules_can_be_configured(tmp_path):
+    write_config(tmp_path, {"rules": {"baseline-reset": "off", "config-changed": "warn"}})
+    assert load_config(tmp_path)["rules"] == {"baseline-reset": "off", "config-changed": "warn"}
+
+
+# --- diff_config -------------------------------------------------------------------------------
+
+EMPTY = {"rules": {}, "allow": []}
+
+
+def test_diff_config_equal_is_empty():
+    cfg = {"rules": {"py-test-skipped": "warn"}, "allow": [{"rule": "r", "path": "p", "reason": "x"}]}
+    assert diff_config(cfg, dict(cfg)) == []
+
+
+def test_diff_config_names_rule_changes_with_old_and_new_severity():
+    old = {"rules": {"py-test-skipped": "warn", "js-test-only": "block"}, "allow": []}
+    new = {"rules": {"py-test-skipped": "off", "py-assert-trivial": "warn"}, "allow": []}
+    text = "\n".join(diff_config(old, new))
+    assert "py-test-skipped: warn -> off" in text
+    assert "py-assert-trivial: default -> warn" in text
+    assert "js-test-only: block -> default" in text
+
+
+def test_diff_config_names_allow_entries_added_and_removed():
+    a = {"rule": "test-file-deleted", "path": "tests/a.py", "reason": "moved"}
+    b = {"rule": "py-test-skipped", "path": "tests/b.py", "reason": "flaky"}
+    out = diff_config({"rules": {}, "allow": [a]}, {"rules": {}, "allow": [b]})
+    assert any("added" in m and "py-test-skipped" in m and "tests/b.py" in m and "flaky" in m for m in out)
+    assert any("removed" in m and "test-file-deleted" in m and "tests/a.py" in m for m in out)
