@@ -816,3 +816,12 @@ def test_skill_baseline_step_is_gated_on_untouched_tree():
     assert "SessionStart hook already saved" not in text  # the agent cannot see that
     description = text.split("description:")[1].split("\n")[0]
     assert "start" in description and "done" in description
+
+
+def test_config_changed_against_a_ref_says_when_it_clears(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "warn"}})})
+    run_cli(monkeypatch, capsys, repo, "check", "--base", "HEAD")
+    message = config_findings(repo)[0]["message"]
+    assert message.endswith("It clears once the change is in HEAD.")
+    assert "Commit it" not in message

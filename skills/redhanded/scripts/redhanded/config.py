@@ -118,7 +118,7 @@ def config_changed_finding(
 
     The agent could otherwise switch rules off or allow findings by editing the config. The
     severity of this finding comes from the config at `base`, never from the edited one, and
-    no config allow can excuse it. A human resolves it by committing the config, or, when `at_baseline`
+    no config allow can excuse it. It clears once the change is in `base` (for HEAD: committed), or, when `at_baseline`
     (comparing with the saved baseline), by `redhanded accept-config` (for humans). `snapshot` is the config
     as it was at baseline time or before a forced reset ("" for none); it wins over `base`, which
     does not hold a config that was untracked at that time.
@@ -142,6 +142,6 @@ def config_changed_finding(
     state = "deleted" if not exists else ("changed" if old_text else "added")
     accept = ("Human reviewer: if you approve this change, run: {} accept-config. "
               "Agent: do not run it; report this to the user.".format(invocation()) if at_baseline
-              else "Commit it to accept the change.")
+              else "It clears once the change is in {}.".format(label))
     message = "{} {} since {}: {}. Review it. {}".format(CONFIG_NAME, state, label, "; ".join(changes), accept)
     return Finding("config-changed", severity, CONFIG_NAME, None, message)

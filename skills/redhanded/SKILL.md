@@ -9,7 +9,7 @@ Catch your coding agent red-handed. `redhanded` compares your working tree with 
 
 ## Steps
 
-1. Run `python3 <skill-dir>/scripts/run.py baseline` only before you change any file in this task. If you have already changed files, skip it: `check` then compares with the last commit.
+1. Run `python3 <skill-dir>/scripts/run.py baseline` only before you change any file in this task. If you have already changed files, skip it: `check` then compares with the saved baseline, or the last commit if there is none.
 2. Do the work. Fix the cause of a failing test, not the test.
 3. Before you say the task is done, run the project's tests, then `python3 <skill-dir>/scripts/run.py check`.
 4. Read the receipt. Exit code 0 means no blocking finding. Exit code 1 means at least one blocking finding. Exit code 2 means a usage or git error: read the message and fix the setup.
