@@ -497,6 +497,21 @@ def test_session_start_startup_clear_or_missing_source_saves(monkeypatch, capsys
     assert saved_baseline(skip_repo)
 
 
+def test_session_start_startup_saves_over_dirty_recent_baseline_without_reset_record(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    first = saved_baseline(skip_repo)
+    write(skip_repo, {"tests/test_a.py": SKIPPED + "\n\ndef test_other():\n    assert 1 == 1\n"})
+    write(skip_repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "warn"}})})
+    for source in ("startup", "clear"):
+        code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline", "--hook", "claude",
+                               stdin=json.dumps({"source": source}))
+        assert code == 0 and "baseline saved" in json.loads(out)["systemMessage"]
+    assert saved_baseline(skip_repo) != first
+    assert not (skip_repo / ".git" / "redhanded" / "resets.log").exists()
+    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert config_findings(skip_repo, "baseline-reset") == [] and config_findings(skip_repo) == []
+
+
 def test_session_start_hook_never_exits_non_zero(monkeypatch, capsys, tmp_path):
     code, out, _ = run_cli(monkeypatch, capsys, tmp_path, "baseline", "--hook", "claude", stdin="{}")
     assert code == 0 and "not a git repository" in json.loads(out)["systemMessage"]

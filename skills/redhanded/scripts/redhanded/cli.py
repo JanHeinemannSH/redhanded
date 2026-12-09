@@ -181,7 +181,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 def _baseline(args: argparse.Namespace, cwd: Path) -> str:
     root = repo_root(cwd)
-    if not args.force:
+    # A SessionStart hook means a new session the agent cannot start itself: it always saves.
+    if not args.force and not args.hook:
         kept = baseline_refusal(root)
         if kept:
             return "redhanded: baseline kept ({}); working tree has changes since it. Use --force to reset.".format(kept[:7])
