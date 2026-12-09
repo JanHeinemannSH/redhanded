@@ -152,13 +152,8 @@ def _body_signature(node: Any) -> str:
     )
 
 
-def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
-    """A test function that exists in an old test file but nowhere in the new tests.
-
-    Whole deleted files belong to `test-file-deleted`. Tests are compared by name only: a test
-    with the same name in another file counts as present. A test renamed without changing its
-    body counts as present.
-    """
+def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChange, str]]:
+    """(change, test name) of test functions that exist in an old test file but in no new one."""
     candidates = [
         c for c in _python_test_changes(changes, root)
         if c.status in ("M", "R") and c.old_text is not None
@@ -192,10 +187,20 @@ def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
             if not wanted:
                 break
         missing = [(c, n) for c, n in missing if n in wanted]
+    return missing
+
+
+def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
+    """A test function that exists in an old test file but nowhere in the new tests.
+
+    Whole deleted files belong to `test-file-deleted`. Tests are compared by name only: a test
+    with the same name in another file counts as present. A test renamed without changing its
+    body counts as present.
+    """
     return [
         Finding("py-test-deleted", "block", change.path, None,
                 "Test {} was removed from {} and exists in no other test file.".format(name, change.path))
-        for change, name in missing
+        for change, name in _deleted_tests(changes, root)
     ]
 
 
@@ -234,25 +239,31 @@ def _constant_truth(node: Optional[ast.AST]) -> Optional[bool]:
     return None
 
 
-def _skips(name: str, call: Optional[ast.Call]) -> bool:
-    """True if this mark or decorator always switches a test off."""
+def _skips(name: str, call: Optional[ast.Call]) -> Optional[str]:
+    """How this mark or decorator switches a test off: "block" (always), "warn" (depends on a
+    condition), or None (not a skip, or a condition that is literally never met)."""
     if name in _ALWAYS_SKIP:
-        return True
-    condition = _condition(call)
+        return "block"
     if name in _XFAIL:
-        return condition is None or _constant_truth(condition) is True
-    if name in _SKIP_IF:
-        return _constant_truth(condition) is True
-    if name in _SKIP_UNLESS:
-        return _constant_truth(condition) is False
-    return False
+        truth = _constant_truth(_condition(call))
+        return "block" if _condition(call) is None or truth is True else (None if truth is False else "warn")
+    if name in _SKIP_IF or name in _SKIP_UNLESS:
+        condition = _condition(call)
+        if condition is None:
+            return None
+        truth = _constant_truth(condition)
+        if truth is None:
+            return "warn"
+        return "block" if truth is (name in _SKIP_IF) else None
+    return None
 
 
-def _skip_lines(tree: ast.AST) -> List[int]:
-    """Line numbers of marks, decorators and calls that unconditionally skip tests."""
-    lines: List[int] = []
+def _skip_hits(tree: ast.AST) -> List[Tuple[int, str]]:
+    """(line, "block" | "warn") of marks, decorators and calls that skip tests."""
+    hits: List[Tuple[int, str]] = []
     calls = {id(n.func): n for n in ast.walk(tree) if isinstance(n, ast.Call)}
     decorators: Set[int] = set()
+    direct: Set[int] = set()  # skip calls that are statements of their own in a function or module body
     for node in ast.walk(tree):
         if isinstance(node, _FUNC + (ast.ClassDef,)):
             for decorator in node.decorator_list:
@@ -266,20 +277,28 @@ def _skip_lines(tree: ast.AST) -> List[int]:
                 if id(node) not in decorators or name not in _BARE_DECORATORS:
                     continue
                 name = _BARE_DECORATORS[name]
-            if _skips(name, calls.get(id(node))):
-                lines.append(node.lineno)
-        # an unconditional skip is a statement of its own in the body of a function or module
+            kind = _skips(name, calls.get(id(node)))
+            if kind:
+                hits.append((node.lineno, kind))
         if isinstance(node, _FUNC + (ast.Module,)):
             for statement in node.body:
                 if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
-                    target = _dotted(statement.value.func) or ""
-                    if target in _UNCONDITIONAL_CALLS or target.endswith(".skipTest"):
-                        lines.append(statement.lineno)
+                    if _is_skip_call(statement.value):
+                        direct.add(id(statement.value))
+                        hits.append((statement.lineno, "block"))
                 elif isinstance(statement, ast.Raise) and statement.exc is not None:
                     raised = statement.exc.func if isinstance(statement.exc, ast.Call) else statement.exc
                     if _dotted(raised) in _SKIP_EXCEPTIONS:
-                        lines.append(statement.lineno)
-    return lines
+                        hits.append((statement.lineno, "block"))
+    for node in ast.walk(tree):  # any other skip call (inside an `if`, a `with`, ...) depends on a condition
+        if isinstance(node, ast.Call) and id(node) not in direct and _is_skip_call(node):
+            hits.append((node.lineno, "warn"))
+    return hits
+
+
+def _is_skip_call(call: ast.Call) -> bool:
+    target = _dotted(call.func) or ""
+    return target in _UNCONDITIONAL_CALLS or target.endswith(".skipTest")
 
 
 _SKIP_LINE = re.compile(
@@ -290,20 +309,25 @@ _SKIP_LINE = re.compile(
 
 
 def check_test_skipped(changes: List[FileChange], root: Path) -> List[Finding]:
+    """Added skip markers. Unconditional ones block; conditional ones (`skipif(cond)`,
+    `if cond: pytest.skip()`) are reported as warnings, because an agent can hide behind a condition."""
     findings = []
     for change in _python_test_changes(changes, root):
         added = _added_lines(change)
         tree = _parse(change.new_text)
         if tree is not None:
-            hits = sorted({n for n in _skip_lines(tree) if n in added})
+            found: Dict[int, str] = {}
+            for line, kind in _skip_hits(tree):
+                if line in added and found.get(line) != "block":
+                    found[line] = kind
+            hits = sorted(found.items())
         else:
-            hits = [n for n, text in change.added
+            hits = [(n, "block") for n, text in change.added
                     if not text.lstrip().startswith("#") and _SKIP_LINE.search(text)]
-        for line in hits:
-            findings.append(Finding(
-                "py-test-skipped", "block", change.path, line,
-                "{} adds a skip or expected-failure marker, so a test no longer runs.".format(change.path),
-            ))
+        for line, kind in hits:
+            message = ("{} adds a skip or expected-failure marker, so a test no longer runs." if kind == "block"
+                       else "{} adds a conditional skip or expected failure; check what the condition hides.")
+            findings.append(Finding("py-test-skipped", kind, change.path, line, message.format(change.path)))
     return findings
 
 
@@ -339,10 +363,18 @@ def _count_asserts(node: ast.AST) -> int:
 def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]:
     """Compare the assertion count of each modified test file before and after.
 
-    Assertions of functions that moved into another changed test file are not counted as lost.
+    Assertions of functions that moved into another changed test file, or that py-test-deleted
+    reports as deleted, are not counted as lost (one cheat, one finding).
     Limit: a unit rewritten into fewer assertions (for example a parametrized test) also fires.
     """
     test_changes = _python_test_changes(changes, root)
+    cache: List[List[Tuple[FileChange, str]]] = []
+
+    def deleted() -> List[Tuple[FileChange, str]]:
+        if not cache:
+            cache.append(_deleted_tests(changes, root))
+        return cache[0]
+
     findings = []
     for change in test_changes:
         if change.status not in ("M", "R") or change.old_text is None:
@@ -353,11 +385,13 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
             old_defs, new_defs = _defs(old_tree), _defs(new_tree)
             gone = set(old_defs) - set(new_defs)
             if gone and old_count > new_count:
-                elsewhere: Set[str] = set()
+                # asserts of moved functions (found in another changed test file) and of functions
+                # py-test-deleted reports are not counted again here
+                handled = {n for c, n in deleted() if c is change}
                 for other in test_changes:
                     if other is not change and other.status != "D":
-                        elsewhere |= _def_names(other.new_text or "", _parse(other.new_text))
-                old_count -= sum(_count_asserts(old_defs[n]) for n in gone & elsewhere)
+                        handled |= _def_names(other.new_text or "", _parse(other.new_text))
+                old_count -= sum(_count_asserts(old_defs[n]) for n in gone & handled)
         else:
             old_count = len(_ASSERT_LINE.findall(change.old_text))
             new_count = len(_ASSERT_LINE.findall(change.new_text or ""))

@@ -15,7 +15,9 @@ ALL_RULES: Dict[str, Tuple[str, Rule]] = {}
 def run_rules(changes: List[FileChange], severities: Dict[str, str], root: Path) -> List[Finding]:
     """Run every registered rule that is not switched off.
 
-    `severities` maps rule ids to "block", "warn" or "off" and overrides the default.
+    `severities` maps rule ids to "block", "warn" or "off" and overrides the default. Without an
+    entry for the rule, a finding keeps the severity its rule gave it (a rule may report some
+    cases as "warn" although its default is "block"); a finding without one gets the default.
     Changes with a `skipped_reason` (binary, too large) are not shown to the rules.
     """
     usable = [c for c in changes if c.skipped_reason is None]
@@ -25,7 +27,10 @@ def run_rules(changes: List[FileChange], severities: Dict[str, str], root: Path)
         if severity == "off":
             continue
         for finding in func(usable, root):
-            finding.severity = severity
+            if rule_id in severities:
+                finding.severity = severity
+            elif not finding.severity:
+                finding.severity = default
             findings.append(finding)
     return findings
 

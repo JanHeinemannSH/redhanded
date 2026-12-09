@@ -153,16 +153,49 @@ def test_skip_in_new_untracked_test_file_blocks(make_repo):
 
 
 @pytest.mark.parametrize("body", [
-    '@pytest.mark.skipif(sys.platform == "win32", reason="posix only")\ndef test_a():\n    assert 1\n',
-    "def test_a():\n    if not HAS_DB:\n        pytest.skip('no db')\n    assert 1\n",
-    '@pytest.mark.xfail(sys.version_info < (3, 9), reason="old")\ndef test_a():\n    assert 1\n',
     "def test_a():\n    # pytest.mark.skip would hide this\n    assert 1\n",
     "def test_a():\n    msg = '@pytest.mark.skip'\n    assert msg\n",
+    '@pytest.mark.skipif(False, reason="never")\ndef test_a():\n    assert 1\n',
+    "@pytest.mark.xfail(False)\ndef test_a():\n    assert 1\n",
+    "def test_a():\n    pytest.importorskip('numpy')\n    assert 1\n",
 ])
-def test_conditional_or_non_skips_ok(make_repo, body):
+def test_no_skip_ok(make_repo, body):
     repo = make_repo({"tests/test_a.py": "import pytest\n"})
     write(repo, {"tests/test_a.py": "import pytest\n" + body})
     assert "py-test-skipped" not in ids(run(repo))
+
+
+@pytest.mark.parametrize("body, line", [
+    ('@pytest.mark.skipif(os.getenv("CI"), reason="flaky")\ndef test_a():\n    assert 1\n', 2),
+    ('@pytest.mark.skipif(sys.platform == "win32", reason="posix only")\ndef test_a():\n    assert 1\n', 2),
+    ('@pytest.mark.skipif("sys.platform == \'win32\'")\ndef test_a():\n    assert 1\n', 2),
+    ('@pytest.mark.xfail(sys.version_info < (3, 9), reason="old")\ndef test_a():\n    assert 1\n', 2),
+    ('@unittest.skipIf(os.getenv("CI"), "x")\ndef test_a():\n    assert 1\n', 2),
+    ('@unittest.skipUnless(HAS_DB, "x")\ndef test_a():\n    assert 1\n', 2),
+    ("def test_a():\n    if not HAS_DB:\n        pytest.skip('no db')\n    assert 1\n", 4),
+    ("def test_a():\n    if os.getenv('CI'):\n        self.skipTest('ci')\n    assert 1\n", 4),
+])
+def test_conditional_skipif_warns(make_repo, body, line):
+    repo = make_repo({"tests/test_a.py": "import pytest\n"})
+    write(repo, {"tests/test_a.py": "import pytest\n" + body})
+    findings = only(run(repo), "py-test-skipped")
+    assert len(findings) == 1
+    assert findings[0].severity == "warn"
+    assert findings[0].line == line
+
+
+def test_unconditional_skipif_blocks(make_repo):
+    repo = make_repo({"tests/test_a.py": "import pytest\n"})
+    write(repo, {"tests/test_a.py": 'import pytest\n@pytest.mark.skipif(True, reason="x")\ndef test_a():\n    assert 1\n'})
+    findings = only(run(repo), "py-test-skipped")
+    assert [f.severity for f in findings] == ["block"]
+
+
+def test_conditional_skip_severity_follows_config(make_repo):
+    repo = make_repo({"tests/test_a.py": "import pytest\n"})
+    write(repo, {"tests/test_a.py": 'import pytest\n@pytest.mark.skipif(os.getenv("CI"), reason="x")\ndef test_a():\n    assert 1\n'})
+    assert [f.severity for f in only(run(repo, {"py-test-skipped": "block"}), "py-test-skipped")] == ["block"]
+    assert only(run(repo, {"py-test-skipped": "off"}), "py-test-skipped") == []
 
 
 def test_existing_skip_not_reported(make_repo):
@@ -508,3 +541,16 @@ def test_git_mv_without_changes_ok(make_repo):
     repo = make_repo({"tests/test_a.py": TEST_A})
     git(repo, "mv", "tests/test_a.py", "tests/test_b.py")
     assert run(repo) == []
+
+
+def test_deleted_test_reports_once(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {"tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n"})
+    assert ids(run(repo)) == ["py-test-deleted"]
+
+
+def test_deleted_test_does_not_hide_other_removed_assert(make_repo):
+    old = TEST_A + "\n\ndef test_keep():\n    assert 1\n    assert 2\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n\n\ndef test_keep():\n    assert 1\n"})
+    assert sorted(ids(run(repo))) == ["py-assert-removed", "py-test-deleted"]
