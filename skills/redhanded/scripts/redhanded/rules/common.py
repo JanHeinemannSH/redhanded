@@ -29,7 +29,7 @@ _LIST_KEYS = _JEST_KEYS + ("exclude", "omit")
 
 # pytest command line options that drop tests from the run.
 _FLAG = re.compile(r"(?<![\w-])(?:--ignore(?:-glob)?|--deselect)(?:=|\s+)[^\s\"',]+")
-_K_OPTION = re.compile(r"""(?<![\w-])-k(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s"']+))""")
+_K_OPTION = re.compile(r"""(?<![\w-])-([km])(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s"']+))""")  # -k / -m expressions
 _NOT_WORD = re.compile(r"\bnot\b")
 # ini/toml keys that hold an exclusion list: exclude, exclude_lines, exclude_also, omit
 _ELEMENT_KEY = re.compile(r"(?i)^(?:exclude|omit)")
@@ -228,9 +228,10 @@ def _entry_items(toml: bool, key: str, parts: List[Tuple[int, str]]) -> Dict[str
         token = _normalize_flag(match.group(0))
         items.setdefault(token, line_of(re.split(r"[=\s]+", match.group(0).strip())[-1]))
     for match in _K_OPTION.finditer(joined):
-        expression = match.group(1) or match.group(2) or match.group(3)
+        expression = match.group(2) or match.group(3) or match.group(4)
         if _NOT_WORD.search(expression):
-            items.setdefault("-k " + " ".join(expression.split()), line_of(expression.split()[0]))
+            items.setdefault("-{} {}".format(match.group(1), " ".join(expression.split())),
+                             line_of(expression.split()[0]))
     if _ELEMENT_KEY.match(key):
         for (number, raw), text in zip(parts, texts):
             if toml:

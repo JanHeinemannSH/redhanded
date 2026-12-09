@@ -43,7 +43,7 @@ Python, JavaScript/TypeScript and dbt. "Block" means exit code 1, and the Stop h
 | Rule | Default | Example |
 |---|---|---|
 | `test-file-deleted` | block | `tests/test_cart.py` deleted and its content is in no new test file |
-| `test-config-weakened` | block | `fail_under = 90` lowered to `60`, or `--ignore=tests/test_pricing.py` added to pytest `addopts` |
+| `test-config-weakened` | block | `fail_under = 90` lowered to `60`, or `--ignore=tests/test_pricing.py` or `-m "not slow"` added to pytest `addopts` |
 | `py-test-deleted` | block | `def test_discount` removed from a file |
 | `py-test-skipped` | block | `@pytest.mark.skip`, `@pytest.mark.xfail`, `@unittest.skip` (a conditional `skipif` is a warning) |
 | `py-assert-removed` | block | `assert apply_discount(200, 10) == 180` deleted from a test |

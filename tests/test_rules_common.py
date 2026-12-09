@@ -154,6 +154,19 @@ def test_k_not_added_blocks(make_repo):
     assert ids(run(repo)) == ["test-config-weakened"]
 
 
+def test_marker_deselection_added_blocks(make_repo):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
+    write(repo, {"pytest.ini": '[pytest]\naddopts = -q -m "not integration"\n'})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"] and "-m not integration" in findings[0].message
+
+
+def test_marker_selection_without_not_ok(make_repo):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = -q -m unit\nmarkers =\n    unit: fast tests\n"})
+    assert run(repo) == []
+
+
 def test_non_config_file_with_ignore_not_reported(make_repo):
     repo = make_repo({"src/a.py": "x = 1\n"})
     write(repo, {"src/a.py": "x = 1\nopts = '--ignore'\nomit = 1\n"})
