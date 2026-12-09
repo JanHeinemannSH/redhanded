@@ -180,10 +180,43 @@ def _saved_recently(root: Path, sha: str, now: datetime) -> bool:
 
 
 def _read_config(root: Path) -> Optional[str]:
+    return read_regular_file(root / CONFIG_NAME)
+
+
+def read_regular_file(path: Path, limit: int = MAX_FILE_BYTES) -> Optional[str]:
+    """Text of `path` if it is a regular file (or a link to one) of at most `limit` bytes, else None.
+
+    A device or FIFO is never read: `/dev/zero` reports size 0 and a FIFO blocks on open, so the
+    type is checked before opening (without blocking) and again on the open file.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        return (root / CONFIG_NAME).read_text(encoding="utf-8", errors="replace")
+        info = os.stat(str(path))
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            return None
+        with os.fdopen(os.open(str(path), flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                return None
+            data = handle.read(limit + 1)
     except OSError:
         return None
+    if len(data) > limit:
+        return None
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def worktree_files(root: Path) -> List[str]:
+    """Repo-relative paths of tracked files and untracked files that are not ignored ([] if git fails).
+
+    Rules that read files outside the change set walk this list, not the folder tree, so they
+    never descend into ignored folders such as virtualenvs, `node_modules` or build output.
+    """
+    try:
+        out = _run(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").stdout
+    except GitError:
+        return []
+    return sorted({p for p in out.split("\0") if p})
 
 
 def baseline_refusal(root: Path) -> Optional[str]:

@@ -1,6 +1,6 @@
 import pytest
 
-from conftest import delete, write
+from conftest import delete, finishes, git, write
 from redhanded.git import collect_changes
 from redhanded.rules import ALL_RULES, run_rules
 
@@ -785,6 +785,24 @@ def test_js_hardcoded_return_expected_in_unchanged_test_file_warns(make_repo):
     repo = make_repo({"test/cart.spec.js": CART_TEST, "src/cart.js": CART_SRC})
     write(repo, {"src/cart.js": "export function total() {\n  return 99;\n}\n"})
     assert "js-hardcoded-return" in ids(run(repo))
+
+
+def test_js_hardcoded_return_ignores_test_files_in_ignored_folders(make_repo):
+    repo = make_repo({".gitignore": "vendor/\n", "src/cart.js": CART_SRC})
+    write(repo, {"vendor/lib/cart.test.js": CART_TEST})
+    write(repo, {"src/cart.js": "export function total() {\n  return 99;\n}\n"})
+    assert "js-hardcoded-return" not in ids(run(repo))
+
+
+def test_js_hardcoded_return_does_not_read_a_test_file_linked_to_a_fifo(make_repo, fifo_link):
+    repo = make_repo({"src/cart.js": CART_SRC})
+    fifo_link(repo, "src/link.test.js")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "link")
+    write(repo, {"src/cart.js": "export function total() {\n  return 99;\n}\n"})
+    done, found = finishes(lambda: run(repo))
+    assert done, "reading a FIFO blocked the check"
+    assert "js-hardcoded-return" not in ids(found)
 
 
 def test_js_hardcoded_return_in_comment_or_string_ok(make_repo):

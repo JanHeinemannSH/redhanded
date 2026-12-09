@@ -9,18 +9,16 @@ test name (`"cart > adds item"`).
 from __future__ import annotations
 
 import bisect
-import os
 import re
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
-from ..git import MAX_FILE_BYTES
+from ..git import read_regular_file, worktree_files
 from ..model import FileChange, Finding
 from ..testfiles import is_test_file, language_of
 
-SKIP_DIRS = {".git", "node_modules", "dist", "build", "coverage", ".next", ".nuxt", ".turbo", ".cache"}
 _JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
 
 
@@ -492,24 +490,13 @@ def _new_hits(
 
 
 def _unchanged_test_texts(root: Path, changes: List[FileChange]) -> Iterator[str]:
-    """Text of every JavaScript test file on disk that is not in the change set."""
+    """Text of every JavaScript test file in the repo that is not in the change set."""
     changed = {c.path for c in changes}
-    for directory, dirs, files in os.walk(str(root)):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for name in files:
-            if not name.endswith(_JS_EXTS):
-                continue
-            full = os.path.join(directory, name)
-            rel = os.path.relpath(full, str(root)).replace(os.sep, "/")
-            if rel in changed or not is_test_file(rel):
-                continue
-            try:
-                if os.path.getsize(full) > MAX_FILE_BYTES:
-                    continue
-                with open(full, encoding="utf-8", errors="replace") as handle:
-                    yield handle.read()
-            except OSError:
-                continue
+    for rel in worktree_files(root):
+        if rel.endswith(_JS_EXTS) and rel not in changed and is_test_file(rel):
+            text = read_regular_file(root / rel)
+            if text is not None:
+                yield text
 
 
 # --- js-test-deleted and js-assert-removed: tests that left a file --------------------------------

@@ -61,3 +61,36 @@ def make_repo(tmp_path):
         return repo
 
     return _make
+
+
+@pytest.fixture
+def fifo_link(tmp_path):
+    """`link(repo, rel)` makes `rel` a symlink to a FIFO. Reading the FIFO would block forever;
+    teardown opens each FIFO for writing once so that a reader stuck on it (a failing test) ends."""
+    fifos = []
+
+    def link(repo, rel):
+        fifo = tmp_path / "fifo{}".format(len(fifos))
+        os.mkfifo(str(fifo))
+        fifos.append(fifo)
+        target = Path(repo) / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(fifo), str(target))
+
+    yield link
+    for fifo in fifos:
+        try:
+            os.close(os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+
+
+def finishes(func, seconds=10):
+    """(True, result) if `func()` returns within `seconds`, else (False, None)."""
+    import threading
+
+    box = []
+    thread = threading.Thread(target=lambda: box.append(func()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return (not thread.is_alive() and bool(box)), (box[0] if box else None)

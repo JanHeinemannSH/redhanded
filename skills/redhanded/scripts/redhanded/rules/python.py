@@ -6,7 +6,6 @@ newer than the Python running redhanded) falls back to line patterns, so it is s
 from __future__ import annotations
 
 import ast
-import os
 import re
 import sys
 import tokenize
@@ -16,11 +15,9 @@ from io import StringIO
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
-from ..git import MAX_FILE_BYTES
+from ..git import read_regular_file, worktree_files
 from ..model import FileChange, Finding
 from ..testfiles import is_test_file, language_of
-
-SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__"}
 
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -72,24 +69,13 @@ def _added_lines(change: FileChange) -> Set[int]:
 
 
 def _unchanged_test_files(root: Path, changes: List[FileChange]) -> Iterator[Tuple[str, str]]:
-    """(relative path, text) of every Python test file on disk that is not in the change set."""
+    """(relative path, text) of every Python test file in the repo that is not in the change set."""
     changed = {c.path for c in changes}
-    for directory, dirs, files in os.walk(str(root)):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for name in files:
-            if not name.endswith(".py"):
-                continue
-            full = os.path.join(directory, name)
-            rel = os.path.relpath(full, str(root)).replace(os.sep, "/")
-            if rel in changed or not is_test_file(rel):
-                continue
-            try:
-                if os.path.getsize(full) > MAX_FILE_BYTES:
-                    continue
-                with open(full, encoding="utf-8", errors="replace") as handle:
-                    yield rel, handle.read()
-            except OSError:
-                continue
+    for rel in worktree_files(root):
+        if rel.endswith(".py") and rel not in changed and is_test_file(rel):
+            text = read_regular_file(root / rel)
+            if text is not None:
+                yield rel, text
 
 
 def _is_test_class(node: ast.ClassDef) -> bool:

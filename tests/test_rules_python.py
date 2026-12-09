@@ -1,6 +1,6 @@
 import pytest
 
-from conftest import delete, write
+from conftest import delete, finishes, git, write
 from redhanded.git import collect_changes
 from redhanded.rules import ALL_RULES, run_rules
 
@@ -485,6 +485,27 @@ def test_hardcoded_return_with_test_added_in_same_change_warns(make_repo):
     repo = make_repo({"src/shop.py": SHOP_OLD})
     write(repo, {"src/shop.py": "def price(n):\n    return 17.85\n", "tests/test_shop.py": SHOP_TEST})
     assert "py-hardcoded-return" in ids(run(repo))
+
+
+def test_hardcoded_return_ignores_test_files_in_ignored_folders(make_repo):
+    repo = make_repo({
+        ".gitignore": "env/\n",
+        "src/a.py": "def f():\n    return compute()\n",
+    })
+    write(repo, {"env/lib/pkg/tests/test_lib.py": "def test_lib():\n    assert f() == 4242\n"})
+    write(repo, {"src/a.py": "def f():\n    return 4242\n"})
+    assert "py-hardcoded-return" not in ids(run(repo))
+
+
+def test_hardcoded_return_does_not_read_a_test_file_linked_to_a_fifo(make_repo, fifo_link):
+    repo = make_repo({"src/a.py": "def f():\n    return compute()\n"})
+    fifo_link(repo, "tests/test_link.py")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "link")
+    write(repo, {"src/a.py": "def f():\n    return 42\n"})
+    done, found = finishes(lambda: run(repo))
+    assert done, "reading a FIFO blocked the check"
+    assert "py-hardcoded-return" not in ids(found)
 
 
 @pytest.mark.parametrize("assertion, ret", [

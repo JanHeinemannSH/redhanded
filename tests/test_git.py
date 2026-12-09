@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from conftest import clean_env, delete, git, write
+from conftest import clean_env, delete, finishes, git, write
 from redhanded import git as rgit
 from redhanded.git import GitError, collect_changes, load_baseline, repo_root, resolve_base, save_baseline
 from redhanded.testfiles import is_test_file, language_of
@@ -526,3 +526,36 @@ def test_refusal_ignores_the_last_json_output(make_repo):
     rgit.save_last_json(repo, "out/receipt.json")
     assert rgit.load_last_json(repo) == "out/receipt.json"
     assert rgit.baseline_refusal(repo) is None
+
+
+# --- reading working-tree files safely ----------------------------------------------------------
+
+
+def test_session_start_save_does_not_read_a_config_linked_to_a_fifo(make_repo, fifo_link):
+    repo = make_repo({"a.py": "x = 1\n"})
+    fifo_link(repo, "redhanded.config.json")
+    done, sha = finishes(lambda: save_baseline(repo, new_session=True))
+    assert done, "reading a FIFO blocked the baseline save"
+    assert rgit.load_baseline_config(repo) is None
+
+
+def test_read_regular_file_refuses_devices_fifos_and_large_files(tmp_path, fifo_link):
+    from redhanded.git import read_regular_file
+
+    (tmp_path / "ok.txt").write_text("a\r\nb\n", encoding="utf-8")
+    os.symlink(str(tmp_path / "ok.txt"), str(tmp_path / "link.txt"))
+    os.symlink("/dev/zero", str(tmp_path / "zero.txt"))
+    fifo_link(tmp_path, "fifo.txt")
+    (tmp_path / "big.txt").write_bytes(b"x" * (rgit.MAX_FILE_BYTES + 1))
+    assert read_regular_file(tmp_path / "ok.txt") == "a\nb\n"
+    assert read_regular_file(tmp_path / "link.txt") == "a\nb\n"  # a link to a regular file is fine
+    done, results = finishes(lambda: [read_regular_file(tmp_path / n) for n in ("zero.txt", "fifo.txt", "big.txt", "gone.txt")])
+    assert done and results == [None, None, None, None]
+
+
+def test_worktree_files_lists_tracked_and_untracked_but_not_ignored(make_repo):
+    from redhanded.git import worktree_files
+
+    repo = make_repo({".gitignore": "env/\n", "a.py": "x = 1\n"})
+    write(repo, {"b.py": "y = 2\n", "env/lib/c.py": "z = 3\n"})
+    assert worktree_files(repo) == [".gitignore", "a.py", "b.py"]

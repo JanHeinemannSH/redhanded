@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .git import read_at
+from .git import read_at, read_regular_file
 from .model import Finding
 from .rules import ALL_RULES
 
@@ -42,12 +42,12 @@ def _known(rule_id: str) -> bool:
 def load_config(root: Path) -> Dict[str, Any]:
     """Return {"rules": {rule_id: severity}, "allow": [{rule, path, reason}]}."""
     config_path = Path(root) / CONFIG_NAME
-    if not config_path.is_file():
+    if not config_path.is_file():  # follows links: a link to a device or FIFO is no config
         return {"rules": {}, "allow": []}
-    try:
-        return parse_config(config_path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise _fail("cannot read config: {}".format(exc))
+    text = read_regular_file(config_path)
+    if text is None:
+        raise _fail("cannot read config: unreadable, not a regular file or larger than 1 MB")
+    return parse_config(text)
 
 
 def parse_config(text: str) -> Dict[str, Any]:
