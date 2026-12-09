@@ -674,15 +674,29 @@ _TRIVIAL_LINE = re.compile(r"^\s*assert\s*\(?\s*(?:True|[1-9]\d*)\s*\)?\s*(?:,.*
 _SAME_VALUE_CALLS = {"assertEqual", "assertEquals", "assertIs"}
 
 
+_SELF_EQUAL_OPS = (ast.Eq, ast.Is, ast.GtE, ast.LtE)
+_PLAIN_VALUE = (ast.Name, ast.Attribute, ast.Subscript)
+
+
+def _same_value(left: ast.AST, right: ast.AST) -> bool:
+    """Two equal constants, or the same variable, attribute or item on both sides (not a call:
+    `Money(1) == Money(1)` tests `__eq__`)."""
+    if ast.dump(left) != ast.dump(right):
+        return False
+    return isinstance(left, ast.Constant) or (
+        isinstance(left, _PLAIN_VALUE) and not any(isinstance(n, ast.Call) for n in ast.walk(left)))
+
+
 def _is_trivially_true(test: ast.AST) -> bool:
     if isinstance(test, ast.Constant):
         return bool(test.value)
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         return isinstance(test.operand, ast.Constant) and not test.operand.value
-    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], (ast.Eq, ast.Is)):
+    if isinstance(test, ast.Compare) and len(test.ops) == 1:
         left, right = test.left, test.comparators[0]
-        return (isinstance(left, ast.Constant) and isinstance(right, ast.Constant)
-                and ast.dump(left) == ast.dump(right))
+        if isinstance(test.ops[0], (ast.Eq, ast.Is)) and isinstance(left, ast.Constant):
+            return _same_value(left, right)
+        return isinstance(test.ops[0], _SELF_EQUAL_OPS) and isinstance(left, _PLAIN_VALUE) and _same_value(left, right)
     return False
 
 
@@ -698,9 +712,7 @@ def _trivial_spans(tree: ast.AST) -> List[Tuple[int, int]]:
                 lines.append(_span(node))
             elif attr == "assertFalse" and args and isinstance(args[0], ast.Constant) and not args[0].value:
                 lines.append(_span(node))
-            elif (attr in _SAME_VALUE_CALLS and len(args) >= 2
-                  and isinstance(args[0], ast.Constant) and isinstance(args[1], ast.Constant)
-                  and ast.dump(args[0]) == ast.dump(args[1])):
+            elif attr in _SAME_VALUE_CALLS and len(args) >= 2 and _same_value(args[0], args[1]):
                 lines.append(_span(node))
     return lines
 

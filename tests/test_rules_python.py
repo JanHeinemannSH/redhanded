@@ -560,6 +560,32 @@ def test_pre_existing_trivial_assert_moved_between_files_ok(make_repo):
     assert "py-assert-trivial" not in ids(run(repo))
 
 
+@pytest.mark.parametrize("line", [
+    "assert result == result",
+    "assert result.items[0] is result.items[0]",
+    "assert total >= total",
+    "self.assertEqual(result, result)",
+    "self.assertIs(self.cart.total, self.cart.total)",
+])
+def test_value_compared_with_itself_blocks(make_repo, line):
+    repo = make_repo({"tests/test_a.py": "def test_a(self=None):\n    result = f()\n    assert result == 3\n"})
+    write(repo, {"tests/test_a.py": "def test_a(self=None):\n    result = f()\n    assert result == 3\n    {}\n".format(line)})
+    findings = only(run(repo), "py-assert-trivial")
+    assert len(findings) == 1 and findings[0].line == 4
+
+
+@pytest.mark.parametrize("line", [
+    "assert Money(1) == Money(1)",  # reflexivity of __eq__ is a real test
+    "assert f() == f()",
+    "assert result == expected",
+    "assert result != result",
+])
+def test_comparison_that_can_fail_is_not_trivial(make_repo, line):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    result = f()\n"})
+    write(repo, {"tests/test_a.py": "def test_a():\n    result = f()\n    {}\n".format(line)})
+    assert "py-assert-trivial" not in ids(run(repo))
+
+
 # --- py-error-swallowed ------------------------------------------------------------------------
 
 

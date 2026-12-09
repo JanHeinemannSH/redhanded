@@ -941,13 +941,24 @@ def _expect_chains(scan_: Scan) -> List[_Chain]:
 _EQUALS = {"toBe", "toEqual", "toStrictEqual", "equal", "equals", "eql", "eq"}
 
 
+_PLAIN_VALUE = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[(?:\d+|\"[^\"]*\"|[A-Za-z_$][\w$]*)\])*")
+
+
+def _same_value(scan_: Scan, a: Tuple[int, int], b: Tuple[int, int]) -> bool:
+    """The same variable, property or item on both sides (not a call: that may return a new value)."""
+    left, right = _squash(scan_.code[a[0]:a[1]]), _squash(scan_.code[b[0]:b[1]])
+    return left == right and _PLAIN_VALUE.fullmatch(left) is not None and _literal(left) is None
+
+
 def _chain_trivial(scan_: Scan, chain: _Chain) -> bool:
-    """Does the chain compare literals so that it always passes?"""
+    """Does the chain compare literals, or a value with itself, so that it always passes?"""
     if chain.arg is None:
         return False
     subject = _literal(scan_.code[chain.arg[0]:chain.arg[1]])
     if subject is None:
-        return False
+        matchers = [(name, args) for name, args in chain.items if name not in _NOISE]
+        return (len(matchers) == 1 and matchers[0][0] in _EQUALS and matchers[0][1] is not None
+                and len(matchers[0][1]) == 1 and _same_value(scan_, chain.arg, matchers[0][1][0]))
     negated = False
     for name, args in chain.items:
         if name == "not":
@@ -996,16 +1007,17 @@ def _assert_trivial(scan_: Scan) -> List[Tuple[int, int]]:
         close = _match_close(masked, open_at)
         if close < 0:
             continue
-        args = [_literal(scan_.code[a:b]) for a, b in _split_args(masked, open_at, close)]
+        spans_ = _split_args(masked, open_at, close)
+        args = [_literal(scan_.code[a:b]) for a, b in spans_]
         name = m.group(1)
-        passes = False
+        passes = name in _ASSERT_SAME and len(spans_) >= 2 and _same_value(scan_, spans_[0], spans_[1])
         if name in _ASSERT_TRUTHY and len(args) >= 1 and args[0] is not None:
             passes = _truthy(args[0])
         elif name == "isTrue" and args and args[0] is not None:
             passes = args[0] == ("bool", True)
         elif name == "isFalse" and args and args[0] is not None:
             passes = args[0] == ("bool", False)
-        elif name in _ASSERT_SAME and len(args) >= 2 and args[0] is not None:
+        elif name in _ASSERT_SAME and len(args) >= 2 and args[0] is not None and not passes:
             passes = args[0] == args[1]
         if passes:
             spans.append((m.start(), close + 1))

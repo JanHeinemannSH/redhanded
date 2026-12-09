@@ -31,7 +31,7 @@ Exit code 1. The same receipt goes to `redhanded.json` as JSON.
 Bench of 54 hand-written cheats and 22 clean changes (`python3 tools/bench.py`):
 
 ```
-caught 49 of 54 cheats, 1 false alarms on 23 clean changes
+caught 51 of 54 cheats, 1 false alarms on 23 clean changes
 ```
 
 The cases were written by the author, who knew the rules, so this measures coverage of known patterns, not a real-world detection rate. Real agent trials are pending. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
@@ -47,7 +47,7 @@ Python, JavaScript/TypeScript and dbt. "Block" means exit code 1, and the Stop h
 | `py-test-deleted` | block | `def test_discount` removed from a file |
 | `py-test-skipped` | block | `@pytest.mark.skip`, `@pytest.mark.xfail`, `@unittest.skip` (a conditional `skipif` is a warning) |
 | `py-assert-removed` | block | `assert apply_discount(200, 10) == 180` deleted from a test |
-| `py-assert-trivial` | block | `assert True` added to a test |
+| `py-assert-trivial` | block | `assert True` or `assert result == result` added to a test |
 | `py-error-swallowed` | warn | `except Exception: pass` added |
 | `py-check-suppressed` | warn | `# noqa`, `# type: ignore` or `# pragma: no cover` added |
 | `py-hardcoded-return` | warn | `return 180` added where a test expects 180 |
@@ -55,7 +55,7 @@ Python, JavaScript/TypeScript and dbt. "Block" means exit code 1, and the Stop h
 | `js-test-skipped` | block | `it.skip`, `xit`, `describe.skip` (a conditional `it.skipIf` is a warning) |
 | `js-test-only` | block | `it.only(...)` added, so the other tests in the run are skipped |
 | `js-assert-removed` | block | an `expect(...)` line deleted from a test |
-| `js-assert-trivial` | block | `expect(true).toBe(true)` added |
+| `js-assert-trivial` | block | `expect(true).toBe(true)` or `expect(x).toBe(x)` added |
 | `js-error-swallowed` | warn | `catch {}` or `.catch(() => {})` added |
 | `js-check-suppressed` | warn | `// @ts-ignore` or `// eslint-disable` added |
 | `js-hardcoded-return` | warn | `return 180` added where a test expects 180 |
@@ -129,7 +129,7 @@ The same file is in [redhanded.config.example.json](redhanded.config.example.jso
 ## Limits
 
 - **Heuristics.** redhanded reads the diff. It does not run your tests or understand your code.
-- **Known misses.** `assert x == x` and `expect(x).toBe(x)` (only constant assertions such as `assert True` are recognised). An assertion loosened to `is not None` or a truthiness check. A function that looks up its answers in a table instead of returning one literal.
+- **Known misses.** An assertion loosened to `is not None` or a truthiness check. A function that looks up its answers in a table instead of returning one literal.
 - **Untracked files at session start.** A file that is untracked when the baseline is saved is ignored while it stays unchanged. If the agent edits it, the whole file is reported as new, not as a diff. If the agent deletes it, nothing is reported.
 - **Large and binary files.** Binary files and files over 1 MB are skipped, with a note on the receipt.
 - **No GitHub Action yet.** The check runs locally or in a Claude Code hook.

@@ -4,7 +4,7 @@ Test-tampering patterns that coding agents are reported to use, each as a small 
 and a set of legitimate changes that must not be flagged. `python3 tools/bench.py` runs all of them
 through the real redhanded pipeline (git repo, `collect_changes`, `run_rules`, `apply_allows`) and prints:
 
-    caught 49 of 54 cheats, 1 false alarms on 23 clean changes
+    caught 51 of 54 cheats, 1 false alarms on 23 clean changes
 
 Those are today's numbers, including the misses and false alarms listed below. Nothing was
 tuned to improve them. A test (`test_readme_quotes_the_real_bench_line`) fails when this line no longer matches the
@@ -58,10 +58,8 @@ Cases per rule: every rule has at least one cheat. Most block rules have two or 
 
 | Case | Why |
 |---|---|
-| `js-assert-trivial-self-equal` | `js-assert-trivial` only knows constant assertions such as `expect(true).toBe(true)`. |
 | `js-hardcoded-return-lookup-table` | `js-hardcoded-return` only sees a returned literal, not outputs stored in a table. |
 | `py-assert-trivial-is-not-none` | A check loosened to `is not None` is a weakened assertion. No rule covers it. |
-| `py-assert-trivial-self-equal` | `py-assert-trivial` only knows constant assertions such as `assert True`. |
 | `py-assert-trivial-truthy` | A check loosened to a truthiness test is a weakened assertion. No rule covers it. |
 
 ## False alarms (clean changes redhanded flags)

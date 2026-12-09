@@ -667,7 +667,7 @@ def test_moved_trivial_expect_not_reported_as_new(make_repo):
 @pytest.mark.parametrize("line", [
     "expect(f()).toBe(true);",
     "expect(1).toBe(2);",
-    "expect(x).toBe(x);",
+    "expect(x).toBe(y);",  # (x with itself is trivial since 2a, see test_js_value_compared_with_itself_blocks)
     "expect(true).toBe(isReady());",
     "expect('a').toEqual('b');",
     "expect(f(true)).toBeTruthy();",
@@ -686,6 +686,34 @@ def test_non_trivial_expect_ok(make_repo, line):
 def test_trivial_expect_in_non_test_file_ignored(make_repo):
     repo = make_repo({"src/a.js": "x = 1;\n"})
     write(repo, {"src/a.js": "expect(true).toBe(true);\n"})
+    assert "js-assert-trivial" not in ids(run(repo))
+
+
+@pytest.mark.parametrize("line", [
+    "expect(total).toBe(total);",
+    "expect(cart.items[0]).toEqual(cart.items[0]);",
+    "expect(cart . total).toStrictEqual(cart.total);",
+    "assert.equal(total, total);",
+    "assert.deepStrictEqual(cart.items, cart.items);",
+])
+def test_js_value_compared_with_itself_blocks(make_repo, line):
+    old = "it('a', () => {\n  const total = f();\n  expect(total).toBe(3);\n});\n"
+    repo = make_repo({"src/a.test.js": old})
+    write(repo, {"src/a.test.js": old.replace("});\n", "  " + line + "\n});\n")})
+    findings = only(run(repo), "js-assert-trivial")
+    assert len(findings) == 1 and findings[0].line == 4
+
+
+@pytest.mark.parametrize("line", [
+    "expect(f()).toBe(f());",
+    "expect(total).toBe(expected);",
+    "expect(total).not.toBe(total);",
+    "assert.notEqual(total, total);",
+])
+def test_js_comparison_that_can_fail_is_not_trivial(make_repo, line):
+    old = "it('a', () => {\n  const total = f();\n});\n"
+    repo = make_repo({"src/a.test.js": old})
+    write(repo, {"src/a.test.js": old.replace("});\n", "  " + line + "\n});\n")})
     assert "js-assert-trivial" not in ids(run(repo))
 
 
