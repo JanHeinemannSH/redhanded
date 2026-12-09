@@ -180,3 +180,83 @@ def test_unrelated_lines_setting_lowered_not_reported(make_repo):
     repo = make_repo({"tox.ini": "[flake8]\nmax-lines = 120\n"})
     write(repo, {"tox.ini": "[flake8]\nmax-lines = 100\n"})
     assert run(repo) == []
+
+
+PYPROJECT_RUFF = '[tool.ruff]\nline-length = 100\n'
+PYPROJECT_PYTEST = '[tool.pytest.ini_options]\naddopts = "-q"\n'
+
+
+def test_ruff_exclude_in_pyproject_not_reported(make_repo):
+    repo = make_repo({"pyproject.toml": PYPROJECT_RUFF + PYPROJECT_PYTEST})
+    write(repo, {"pyproject.toml": PYPROJECT_RUFF + 'exclude = ["build"]\n' + PYPROJECT_PYTEST})
+    assert run(repo) == []
+
+
+def test_pytest_ignore_in_pyproject_reported(make_repo):
+    repo = make_repo({"pyproject.toml": PYPROJECT_RUFF + PYPROJECT_PYTEST})
+    write(repo, {"pyproject.toml": PYPROJECT_RUFF + PYPROJECT_PYTEST.replace('"-q"', '"-q --ignore=tests/slow"')})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert findings[0].line == 4
+
+
+def test_pyproject_multiline_array_in_pytest_table_reported(make_repo):
+    base = PYPROJECT_RUFF + '[tool.coverage.run]\nbranch = true\n'
+    repo = make_repo({"pyproject.toml": base})
+    write(repo, {"pyproject.toml": base + 'omit = [\n    "src/auth/*",\n]\n'})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_mypy_exclude_in_setup_cfg_not_reported(make_repo):
+    base = "[tool:pytest]\naddopts = -q\n\n[mypy]\nstrict = True\n"
+    repo = make_repo({"setup.cfg": base})
+    write(repo, {"setup.cfg": base + "exclude = build/\n"})
+    assert run(repo) == []
+
+
+def test_coverage_omit_in_setup_cfg_reported(make_repo):
+    base = "[metadata]\nname = x\n\n[coverage:run]\nbranch = True\n"
+    repo = make_repo({"setup.cfg": base})
+    write(repo, {"setup.cfg": base + "omit = src/auth/*\n"})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+PACKAGE_JSON = '{\n  "name": "x",\n  "jest": {\n    "verbose": true\n  }\n}\n'
+
+
+def test_package_json_unrelated_exclude_not_reported(make_repo):
+    repo = make_repo({"package.json": PACKAGE_JSON})
+    write(repo, {"package.json": '{\n  "name": "x",\n  "files": {\n    "exclude": ["docs"]\n  },\n  "jest": {\n    "verbose": true\n  }\n}\n'})
+    assert run(repo) == []
+
+
+def test_package_json_exclude_inside_jest_reported(make_repo):
+    repo = make_repo({"package.json": PACKAGE_JSON})
+    write(repo, {"package.json": '{\n  "name": "x",\n  "jest": {\n    "verbose": true,\n    "coverageReporters": {\n      "exclude": ["a"]\n    }\n  }\n}\n'})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_package_json_ignore_patterns_key_reported(make_repo):
+    repo = make_repo({"package.json": PACKAGE_JSON})
+    write(repo, {"package.json": '{\n  "name": "x",\n  "jest": {\n    "verbose": true,\n    "coveragePathIgnorePatterns": ["src"]\n  }\n}\n'})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_coverage_threshold_removed_reported(make_repo):
+    repo = make_repo({".coveragerc": "[run]\nbranch = True\n\n[report]\nfail_under = 90\n"})
+    write(repo, {".coveragerc": "[run]\nbranch = True\n\n[report]\n"})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert "fail_under" in findings[0].message
+
+
+def test_jest_coverage_threshold_block_removed_reported(make_repo):
+    repo = make_repo({"jest.config.js": "module.exports = {\n  coverageThreshold: {\n    global: {\n      branches: 80,\n    },\n  },\n};\n"})
+    write(repo, {"jest.config.js": "module.exports = {\n};\n"})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_threshold_in_other_pyproject_table_not_reported(make_repo):
+    repo = make_repo({"pyproject.toml": "[tool.pylint]\nmax-lines = 100\n\n[tool.other]\nlines = 5\n"})
+    write(repo, {"pyproject.toml": "[tool.pylint]\nmax-lines = 100\n\n[tool.other]\nlines = 3\n"})
+    assert run(repo) == []
