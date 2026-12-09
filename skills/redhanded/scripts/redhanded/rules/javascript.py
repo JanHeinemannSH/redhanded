@@ -1096,17 +1096,21 @@ def _expected_literals(text: str) -> Set[Literal]:
 def check_hardcoded_return(changes: List[FileChange], root: Path) -> List[Finding]:
     """An added `return <literal>` (or `=> <literal>`) in a non-test file when a test expects that value.
 
-    Literals are collected from `expect(x).toBe(lit)`-style and `assert.equal(x, lit)` calls of every
-    JavaScript test file (changed ones from their new text, the rest from disk). Common values (0, 1,
-    -1, strings shorter than 3 characters) are ignored.
+    Literals are collected from `expect(x).toBe(lit)`-style and `assert.equal(x, lit)` calls of the
+    base version of the tests: changed test files from their old text, the rest from disk. A test
+    added in the same change does not count, so new code and its new test agreeing on a constant
+    is quiet (the price: a hard-coded answer that only a new test expects is missed). Common values
+    (0, 1, -1, strings shorter than 3 characters) are ignored.
     """
     wanted = [c for c in _js_changes(changes, root) if not is_test_file(c.path)]
     candidates = _new_hits(changes, root, _return_hits, wanted)
     if not candidates:
         return []
     expected: Set[Literal] = set()
-    for change in _js_test_changes(changes, root):
-        expected |= _expected_literals(change.new_text or "")
+    for change in changes:
+        if (change.old_text is not None and is_test_file(change.path)
+                and language_of(change.path, root=root) == "javascript"):
+            expected |= _expected_literals(change.old_text)
     for text in _unchanged_test_texts(root, changes):
         expected |= _expected_literals(text)
     return [

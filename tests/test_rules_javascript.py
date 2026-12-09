@@ -774,9 +774,16 @@ def test_js_hardcoded_string_and_arrow_warn(make_repo):
     assert sorted(f.line for f in findings) == [1, 2]
 
 
-def test_js_hardcoded_return_expected_in_changed_test_warns(make_repo):
+def test_js_hardcoded_return_matching_only_a_test_added_in_the_same_change_ok(make_repo):
     repo = make_repo({"src/cart.ts": CART_SRC})
     write(repo, {"src/cart.test.ts": CART_TEST, "src/cart.ts": "export function total() {\n  return 99;\n}\n"})
+    assert "js-hardcoded-return" not in ids(run(repo))
+
+
+def test_js_hardcoded_return_expected_by_the_base_version_of_a_changed_test_warns(make_repo):
+    repo = make_repo({"src/cart.ts": CART_SRC, "src/cart.test.ts": CART_TEST})
+    write(repo, {"src/cart.test.ts": CART_TEST + "it('is cheap', () => {\n  expect(cheap()).toBe(5);\n});\n",
+                 "src/cart.ts": "export function total() {\n  return 99;\n}\n"})
     assert "js-hardcoded-return" in ids(run(repo))
 
 

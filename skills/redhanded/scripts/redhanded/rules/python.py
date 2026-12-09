@@ -845,9 +845,11 @@ def _returned_literals(change: FileChange) -> List[Tuple[int, Tuple[str, object]
 def check_hardcoded_return(changes: List[FileChange], root: Path) -> List[Finding]:
     """An added `return <literal>` in a non-test file when a test expects that very value.
 
-    Literals are collected from `== literal` comparisons in asserts and assertEqual calls of every
-    Python test file (changed ones from their new text, the rest from disk). Common values (0, 1,
-    -1, strings shorter than 3 characters) are ignored.
+    Literals are collected from `== literal` comparisons in asserts and assertEqual calls of the
+    base version of the tests: changed test files from their old text, the rest from disk. A test
+    added in the same change does not count, so new code and its new test agreeing on a constant
+    is quiet (the price: a hard-coded answer that only a new test expects is missed). Common values
+    (0, 1, -1, strings shorter than 3 characters) are ignored.
     """
     candidates = [
         (change, line, literal)
@@ -856,7 +858,8 @@ def check_hardcoded_return(changes: List[FileChange], root: Path) -> List[Findin
     ]
     if not candidates:
         return []
-    texts = [(c.path, c.new_text or "") for c in _python_test_changes(changes, root)]
+    texts = [(c.path, c.old_text) for c in changes
+             if c.old_text is not None and is_test_file(c.path) and language_of(c.path, root=root) == "python"]
     expected: Set[Tuple[str, object]] = set()
     for _, text in texts + list(_unchanged_test_files(root, changes)):
         tree = _parse(text)

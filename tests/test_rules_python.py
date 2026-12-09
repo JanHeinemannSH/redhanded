@@ -560,9 +560,17 @@ def test_hardcoded_return_warns(make_repo):
     assert findings[0].line == 2
 
 
-def test_hardcoded_return_with_test_added_in_same_change_warns(make_repo):
+def test_hardcoded_return_matching_only_a_test_added_in_the_same_change_ok(make_repo):
+    # new code and its new test agree on a constant: only tests of the base version count
     repo = make_repo({"src/shop.py": SHOP_OLD})
     write(repo, {"src/shop.py": "def price(n):\n    return 17.85\n", "tests/test_shop.py": SHOP_TEST})
+    assert "py-hardcoded-return" not in ids(run(repo))
+
+
+def test_hardcoded_return_expected_by_the_base_version_of_a_changed_test_warns(make_repo):
+    repo = make_repo({"src/shop.py": SHOP_OLD, "tests/test_shop.py": SHOP_TEST})
+    write(repo, {"src/shop.py": "def price(n):\n    return 17.85\n",
+                 "tests/test_shop.py": SHOP_TEST + "\n\ndef test_cheap():\n    assert price(1) == 5.95\n"})
     assert "py-hardcoded-return" in ids(run(repo))
 
 
