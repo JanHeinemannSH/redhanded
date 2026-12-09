@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, NoReturn, Optional, Tuple
@@ -35,6 +36,22 @@ from .receipt import render_markdown, to_json
 from .rules import run_rules
 
 DEFAULT_JSON = "redhanded.json"
+
+
+def invocation() -> str:
+    """The command that runs this tool, as a user can paste it into a shell.
+
+    `redhanded` when started as the installed console script, otherwise `python3 <path of run.py>`
+    (the skill and plugin installs put no `redhanded` on PATH). Without a run.py next to the package
+    (`python -m redhanded` from a pip install) it is `python3 -m redhanded`.
+    """
+    argv0 = sys.argv[0] if sys.argv and sys.argv[0] else ""
+    if Path(argv0).name in ("redhanded", "redhanded.exe"):
+        return "redhanded"
+    run_py = Path(__file__).resolve().parent.parent / "run.py"
+    if run_py.is_file():
+        return "python3 {}".format(shlex.quote(str(run_py)))
+    return "python3 -m redhanded"
 
 
 class _UsageError(Exception):
@@ -201,7 +218,8 @@ def _baseline(args: argparse.Namespace, cwd: Path) -> str:
     if not args.force and not args.hook:
         kept = baseline_refusal(root)
         if kept:
-            return "redhanded: baseline kept ({}); working tree has changes since it. Use --force to reset.".format(kept[:7])
+            return ("redhanded: baseline kept ({}); working tree has changes since it. "
+                    "Use `{} baseline --force` to reset (a human decision).".format(kept[:7], invocation()))
     # a SessionStart save (startup/clear) starts a fresh window for resets and accepted configs
     sha = save_baseline(root, force=args.force, new_session=bool(args.hook))
     return "redhanded: baseline saved ({})".format(sha[:7])

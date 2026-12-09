@@ -1,5 +1,6 @@
 """The gallery is the public proof: every cheat must be caught, every clean change must stay quiet."""
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -149,7 +150,11 @@ def test_front_readme_quotes_the_real_bench_line():
     assert "\n" + bench.evaluate()["line"] + "\n" in _front_readme()
 
 
-def test_front_readme_lists_every_rule_with_its_default_severity():
+def test_front_readme_lists_every_rule_once_with_its_default_severity():
     readme = _front_readme()
-    for rule_id, (severity, _func) in ALL_RULES.items():
-        assert "| `{}` | {} |".format(rule_id, severity) in readme, rule_id
+    rows = re.findall(r"^\| `([a-z0-9-]+)` \| (block|warn) \|", readme, re.MULTILINE)
+    ids = [rule_id for rule_id, _ in rows]
+    assert len(ids) == len(set(ids)), "duplicate rule row"
+    assert set(ids) == set(ALL_RULES)
+    for rule_id, severity in rows:
+        assert ALL_RULES[rule_id][0] == severity, rule_id

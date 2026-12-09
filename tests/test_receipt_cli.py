@@ -383,13 +383,36 @@ def saved_baseline(repo):
     return (repo / ".git" / "redhanded" / "baseline").read_text(encoding="utf-8").strip()
 
 
+def test_invocation_is_the_console_script_or_a_runnable_run_py(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["/usr/local/bin/redhanded", "check"])
+    assert cli.invocation() == "redhanded"
+    monkeypatch.setattr(sys, "argv", ["/x/skills/redhanded/scripts/run.py", "check"])
+    command = cli.invocation()
+    run_py = Path(command.split(" ", 1)[1].strip("'\""))
+    assert command.startswith("python3 ") and run_py.is_absolute() and run_py.name == "run.py" and run_py.is_file()
+
+
+def test_run_py_receipt_hint_names_a_pasteable_accept_config(skip_repo):
+    def run(*args):
+        return subprocess.run([sys.executable, str(RUN_PY), *args], cwd=str(skip_repo),
+                              capture_output=True, text=True, env=clean_env())
+
+    run("baseline")
+    edit_config_off(skip_repo)
+    out = run("check").stdout
+    assert "run: python3 " in out and "run.py accept-config. Agent: do not run it" in out
+    command = out.split("run: ", 1)[1].split(" accept-config", 1)[0]
+    assert command.split(" ", 1)[1].strip("'\"") == str(RUN_PY)
+
+
 def test_baseline_refuses_dirty_overwrite(monkeypatch, capsys, skip_repo):
     run_cli(monkeypatch, capsys, skip_repo, "baseline")
     first = saved_baseline(skip_repo)
     write(skip_repo, {"a.py": "x = 1\n"})
     code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline")
     assert code == 0 and saved_baseline(skip_repo) == first
-    assert out == "redhanded: baseline kept ({}); working tree has changes since it. Use --force to reset.\n".format(first[:7])
+    assert out.startswith("redhanded: baseline kept ({}); working tree has changes since it. Use `".format(first[:7]))
+    assert "run.py baseline --force` to reset (a human decision).\n" in out
     run_cli(monkeypatch, capsys, skip_repo, "check")
     assert config_findings(skip_repo, "baseline-reset") == []
 
@@ -634,9 +657,11 @@ def test_config_changed_hint_mentions_accept_config(monkeypatch, capsys, skip_re
     edit_config_off(skip_repo)
     _, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
     found = config_findings(skip_repo)
-    assert ("Human reviewer: if you approve this change, run: redhanded accept-config. "
-            "Agent: do not run it; report this to the user.") in found[0]["message"]
+    message = found[0]["message"]
+    assert "Human reviewer: if you approve this change, run: python3 " in message
+    assert "run.py accept-config. Agent: do not run it; report this to the user." in message
     assert not found[0]["message"].endswith("..")
+    assert "run: redhanded accept-config" not in found[0]["message"]
     assert "--force" not in found[0]["message"]
 
 

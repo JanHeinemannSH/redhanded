@@ -136,10 +136,12 @@ def config_changed_finding(
     severity = old["rules"].get("config-changed", META_RULES["config-changed"])
     if severity == "off":
         return None
+    from .cli import invocation  # late import: cli imports this module
+
     exists = (Path(root) / CONFIG_NAME).is_file()
     state = "deleted" if not exists else ("changed" if old_text else "added")
-    accept = ("Human reviewer: if you approve this change, run: redhanded accept-config. "
-              "Agent: do not run it; report this to the user." if at_baseline
+    accept = ("Human reviewer: if you approve this change, run: {} accept-config. "
+              "Agent: do not run it; report this to the user.".format(invocation()) if at_baseline
               else "Commit it to accept the change.")
     message = "{} {} since {}: {}. Review it. {}".format(CONFIG_NAME, state, label, "; ".join(changes), accept)
     return Finding("config-changed", severity, CONFIG_NAME, None, message)

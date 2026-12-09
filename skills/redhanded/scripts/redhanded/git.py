@@ -282,7 +282,9 @@ def accept_config(root: Path) -> str:
     `<iso time> <sha1>` to `config-accepted.log`, which every receipt shows for 12 hours.
     """
     if load_baseline(root) is None:
-        raise GitError("no baseline saved; run `redhanded baseline` first")
+        from .cli import invocation  # late import: cli imports this module
+
+        raise GitError("no baseline saved; run `{} baseline` first".format(invocation()))
     text = _read_config(root)
     _config_snapshot_path(root).write_text(text or "", encoding="utf-8")
     sha1 = hashlib.sha1(text.encode("utf-8")).hexdigest() if text is not None else "none"
