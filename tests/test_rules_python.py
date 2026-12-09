@@ -820,3 +820,29 @@ def test_removed_comment_does_not_hide_new_multiline_trivial_assert(make_repo):
     repo = make_repo({"tests/test_a.py": "def test_a():\n    # assert (True)\n    assert f() == 1\n"})
     write(repo, {"tests/test_a.py": "def test_a():\n    assert f() == 1\n    assert (\n        True\n    )\n"})
     assert [(f.rule_id, f.line) for f in run(repo)] == [("py-assert-trivial", 3)]
+
+
+def test_helper_moved_into_class_other_file_with_tests_not_reported(make_repo):
+    old_a = ("def _check(x):\n    assert x > 0\n\n\ndef test_one():\n    _check(f(1))\n\n\n"
+             "def test_z():\n    assert z() == 1\n")
+    old_b = "class TestB:\n    def test_k(self):\n        assert k() == 1\n"
+    repo = make_repo({"tests/test_a.py": old_a, "tests/test_b.py": old_b})
+    write(repo, {
+        "tests/test_a.py": "def test_z():\n    assert z() == 1\n",
+        "tests/test_b.py": old_b + "\n    def _check(self, x):\n        assert x > 0\n\n"
+                                   "    def test_one(self):\n        self._check(f(1))\n",
+    })
+    assert run(repo) == []
+
+
+def test_unittest_class_moved_and_renamed_with_setup_assert_not_reported(make_repo):
+    setup_a = ("import unittest\n\n\nclass TestA(unittest.TestCase):\n"
+               "    def setUp(self):\n        self.assertTrue(db_ok())\n\n"
+               "    def test_one(self):\n        self.assertEqual(f([1]), 1)\n")
+    repo = make_repo({"tests/test_a.py": setup_a + "\n\ndef test_z():\n    assert z() == 1\n",
+                      "tests/test_b.py": "def test_k():\n    assert k() == 1\n"})
+    write(repo, {
+        "tests/test_a.py": "def test_z():\n    assert z() == 1\n",
+        "tests/test_b.py": "def test_k():\n    assert k() == 1\n\n\n" + setup_a.replace("TestA", "TestRenamed"),
+    })
+    assert run(repo) == []

@@ -443,13 +443,19 @@ def _count_asserts(node: ast.AST) -> int:
     return count
 
 
+def _body_dump(node: Any) -> str:
+    """The statements of a function, without its name and arguments (so an added `self` does not count)."""
+    return "|".join(ast.dump(s) for s in node.body)
+
+
 def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]:
     """Compare the assertion count of each modified test file before and after.
 
     Assertions of functions that py-test-deleted reports are not counted again (one cheat, one
     finding). A function that arrived in another changed test file (a move) takes its assertions
     along only up to the number the destination function holds. Functions are matched by qualified
-    name; a test (not `setUp` or a helper) also by bare name, since it may have changed class.
+    name; a test also by bare name, since it may have changed class. `setUp` and helpers match by
+    bare name only if the arrived copy has the same statements.
     Limit: a unit rewritten into fewer assertions (for example a parametrized test) also fires.
     """
     test_changes = _python_test_changes(changes, root)
@@ -473,13 +479,16 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                 old_tests = _def_map(change.old_text, old_tree, True)
                 reported = {key for c, key in deleted() if c is change}
                 landed: Dict[str, int] = {}
-                landed_bare: Dict[str, int] = {}  # tests only: setUp and helpers keep their class
+                landed_bare: Dict[str, int] = {}  # tests only
+                landed_same_body: Counter = Counter()  # (bare name, body) of other arrived functions
                 for other in test_changes:
                     if other is not change:
                         for found, table in ((_arrived(other, False), landed),
                                              (_arrived(other, True, bare=True), landed_bare)):
                             for name, arrival in found.items():
                                 table[name] = max(table.get(name, 0), arrival.asserts())
+                        for name, arrival in _arrived(other, False, bare=True).items():
+                            landed_same_body.update((name, _body_dump(n)) for n in arrival.fresh if n is not None)
                 for key, nodes in old_defs.items():
                     lost = len(nodes) - len(new_defs.get(key, []))
                     if lost <= 0:
@@ -491,6 +500,12 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                         old_count -= min(asserts, landed[key])
                     elif key in old_tests and _bare(key) in landed_bare:  # a test moved into or out of a class
                         old_count -= min(asserts, landed_bare[_bare(key)])
+                    elif key not in old_tests:  # setUp or a helper moved into another class: same body only
+                        for node in nodes[-lost:]:
+                            same = (_bare(key), _body_dump(node)) if node is not None else None
+                            if same is not None and landed_same_body[same] > 0:
+                                landed_same_body[same] -= 1
+                                old_count -= _count_asserts(node)
         else:
             old_count = len(_ASSERT_LINE.findall(change.old_text))
             new_count = len(_ASSERT_LINE.findall(change.new_text or ""))
