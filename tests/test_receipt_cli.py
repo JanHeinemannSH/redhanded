@@ -94,10 +94,19 @@ def test_receipt_lists_rules_off():
     assert to_json([], "HEAD", 1, [])["rules_off"] == []
 
 
+def test_receipt_shows_accepted_configs():
+    accepted = [{"time": "2026-12-09T10:00:00+00:00", "sha1": "abcdef1234567890"}]
+    md = render_markdown([], "HEAD", 1, [], None, accepted)
+    assert "Config accepted at 2026-12-09T10:00:00+00:00" in md
+    assert "accepted" not in render_markdown([], "HEAD", 1, [])
+    assert to_json([], "HEAD", 1, [], None, accepted)["config_accepted"] == accepted
+    assert to_json([], "HEAD", 1, [])["config_accepted"] == []
+
+
 def test_to_json_shape():
     skipped = [FileChange("img.png", None, "A", [], [], None, None, "binary file")]
     data = to_json([f(), f("warn"), f(allowed=True, reason="why")], "abc123", 3, skipped)
-    assert set(data) == {"version", "base", "checked_files", "verdict", "findings", "skipped", "rules_off"}
+    assert set(data) == {"version", "base", "checked_files", "verdict", "findings", "skipped", "rules_off", "config_accepted"}
     assert data["verdict"] == "blocked" and data["base"] == "abc123" and data["checked_files"] == 3
     assert data["skipped"] == [{"path": "img.png", "reason": "binary file"}]
     assert data["findings"][2] == {
@@ -611,3 +620,105 @@ def test_config_created_after_baseline_reported(monkeypatch, capsys, make_repo):
     write(repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "off"}})})
     code, _, _ = run_cli(monkeypatch, capsys, repo, "check")
     assert code == 1 and len(config_findings(repo)) == 1
+
+
+# --- accept-config, fresh sessions, own json output --------------------------------------------
+
+
+def edit_config_off(repo):
+    write(repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "off"}})})
+
+
+def test_config_changed_hint_mentions_accept_config(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    edit_config_off(skip_repo)
+    _, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    found = config_findings(skip_repo)
+    assert "If you made this change yourself, run: redhanded accept-config" in found[0]["message"]
+    assert "--force" not in found[0]["message"]
+
+
+def test_accept_config_clears_config_changed_and_leaves_trace(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    edit_config_off(skip_repo)
+    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 1 and len(config_findings(skip_repo)) == 1
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "accept-config")
+    assert code == 0 and out.startswith("redhanded: config accepted")
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    data = receipt(skip_repo)
+    assert code == 0 and config_findings(skip_repo) == []
+    assert len(data["config_accepted"]) == 1 and set(data["config_accepted"][0]) == {"time", "sha1"}
+    assert "Config accepted at " + data["config_accepted"][0]["time"] in out
+    assert data["rules_off"] == ["py-test-skipped"]
+    # a further edit is reported again
+    write(skip_repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "off", "js-test-only": "off"}})})
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert len(config_findings(skip_repo)) == 1 and "js-test-only" in config_findings(skip_repo)[0]["message"]
+
+
+def test_accept_config_clears_config_changed_after_a_forced_reset_but_keeps_the_reset_warning(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    edit_config_off(skip_repo)
+    run_cli(monkeypatch, capsys, skip_repo, "baseline", "--force")
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert len(config_findings(skip_repo)) == 1
+    run_cli(monkeypatch, capsys, skip_repo, "accept-config")
+    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 0 and config_findings(skip_repo) == []
+    assert len(config_findings(skip_repo, "baseline-reset")) == 1
+
+
+def test_accept_config_of_a_deleted_config(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n", "redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "warn"}})})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    delete(repo, "redhanded.config.json")
+    run_cli(monkeypatch, capsys, repo, "check")
+    assert len(config_findings(repo)) == 1
+    run_cli(monkeypatch, capsys, repo, "accept-config")
+    code, _, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 0 and config_findings(repo) == []
+
+
+def test_accept_config_needs_a_baseline_and_never_runs_in_hook_mode(monkeypatch, capsys, skip_repo):
+    code, _, err = run_cli(monkeypatch, capsys, skip_repo, "accept-config")
+    assert code == 2 and "baseline" in err
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "accept-config", "--hook", "claude", stdin="{}")
+    assert code == 0 and "usage error" in json.loads(out)["systemMessage"]
+    assert not (skip_repo / ".git" / "redhanded" / "config-accepted.log").exists()
+
+
+def test_accept_config_help_says_for_humans(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["accept-config", "--help"])
+    assert "for humans" in capsys.readouterr().out.lower()
+
+
+def test_startup_save_ignores_older_resets(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    edit_config_off(skip_repo)
+    run_cli(monkeypatch, capsys, skip_repo, "baseline", "--force")
+    run_cli(monkeypatch, capsys, skip_repo, "accept-config")
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert len(config_findings(skip_repo, "baseline-reset")) == 1 and len(receipt(skip_repo)["config_accepted"]) == 1
+    run_cli(monkeypatch, capsys, skip_repo, "baseline", "--hook", "claude", stdin='{"source": "startup"}')
+    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 0 and config_findings(skip_repo, "baseline-reset") == []
+    assert receipt(skip_repo)["config_accepted"] == []
+    # a reset after the new session start is reported again
+    force_reset(monkeypatch, capsys, skip_repo, "a.py", "x = 3\n")
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert len(config_findings(skip_repo, "baseline-reset")) == 1
+
+
+def test_baseline_ignores_own_json_output(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    run_cli(monkeypatch, capsys, repo, "check", "--json", "out/receipt.json")
+    run_cli(monkeypatch, capsys, repo, "check")  # default redhanded.json too
+    _, out, _ = run_cli(monkeypatch, capsys, repo, "baseline")
+    assert out.startswith("redhanded: baseline saved (")
+    write(repo, {"b.py": "y = 1\n"})
+    _, out, _ = run_cli(monkeypatch, capsys, repo, "baseline")
+    assert "baseline kept" in out

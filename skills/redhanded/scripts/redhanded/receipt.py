@@ -31,6 +31,7 @@ def render_markdown(
     checked_files: int,
     skipped: List[FileChange],
     rules_off: Optional[List[str]] = None,
+    config_accepted: Optional[List[Dict[str, str]]] = None,
 ) -> str:
     open_findings = [f for f in findings if not f.allowed]
     blocks = sum(1 for f in open_findings if f.severity == "block")
@@ -54,6 +55,8 @@ def render_markdown(
     ]
     if rules_off:
         lines += ["Rules switched off: {}".format(", ".join(rules_off)), ""]
+    for entry in config_accepted or []:
+        lines += ["Config accepted at {} (sha1 {})".format(entry["time"], entry["sha1"][:7]), ""]
     if findings:
         lines += ["| Verdict | Rule | Location | Detail |", "|---|---|---|---|"]
         for f in findings:
@@ -78,6 +81,7 @@ def to_json(
     checked_files: int,
     skipped: List[FileChange],
     rules_off: Optional[List[str]] = None,
+    config_accepted: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     return {
         "version": __version__,
@@ -87,4 +91,5 @@ def to_json(
         "findings": [asdict(f) for f in findings],
         "skipped": [{"path": c.path, "reason": c.skipped_reason} for c in skipped],
         "rules_off": list(rules_off or []),
+        "config_accepted": list(config_accepted or []),
     }

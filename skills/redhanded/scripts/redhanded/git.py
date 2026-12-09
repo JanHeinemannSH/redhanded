@@ -114,6 +114,14 @@ class Reset:
     old_config: Optional[str]
 
 
+@dataclass
+class Accepted:
+    """A `redhanded accept-config`: when, and the SHA-1 of the config that was accepted."""
+
+    time: Optional[datetime]
+    sha1: str
+
+
 def _state_dir(root: Path) -> Path:
     return _baseline_path(root).parent
 
@@ -128,6 +136,18 @@ def _resets_path(root: Path) -> Path:
 
 def _reset_config_path(root: Path, index: int) -> Path:
     return _state_dir(root) / "reset-{}-config.json".format(index)
+
+
+def _accepted_path(root: Path) -> Path:
+    return _state_dir(root) / "config-accepted.log"
+
+
+def _session_path(root: Path) -> Path:
+    return _state_dir(root) / "session-start"
+
+
+def _last_json_path(root: Path) -> Path:
+    return _state_dir(root) / "last-json"
 
 
 def _config_snapshot_path(root: Path) -> Path:
@@ -176,15 +196,16 @@ def baseline_refusal(root: Path) -> Optional[str]:
     previous = load_baseline(root)
     if not previous or not _saved_recently(root, previous, datetime.now(timezone.utc)):
         return None
+    ignored = load_last_json(root)  # redhanded's own output is not a change of the agent's
     try:
-        if collect_changes(root, previous):
+        if [c for c in collect_changes(root, previous) if c.path != ignored]:
             return previous
     except GitError:  # the baseline commit is gone: nothing to compare with
         return None
-    return previous if _read_config(root) != load_baseline_config(root) else None
+    return previous if (_read_config(root) or "") != (load_baseline_config(root) or "") else None
 
 
-def save_baseline(root: Path, force: bool = False) -> str:
+def save_baseline(root: Path, force: bool = False, new_session: bool = False) -> str:
     """Snapshot the working tree and remember it as the baseline.
 
     Tracked changes are captured by `git stash create`. Untracked, non-ignored files
@@ -196,7 +217,8 @@ def save_baseline(root: Path, force: bool = False) -> str:
     `load_baseline_config`. `force=True` over an existing baseline also appends
     `<iso time> <old sha> <new sha>` to `resets.log` and keeps the old config next to it; that
     record is never deleted (see `load_recent_resets`). The refusal to overwrite a young, dirty
-    baseline is `baseline_refusal`, applied by the caller.
+    baseline is `baseline_refusal`, applied by the caller. `new_session=True` (the SessionStart
+    hook) starts a fresh window: resets and accepted configs from before it are ignored.
     """
     head = _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
     if head.returncode != 0:
@@ -222,6 +244,8 @@ def save_baseline(root: Path, force: bool = False) -> str:
     else:
         snapshot.write_text(config_text, encoding="utf-8")
     path.write_text(sha + "\n", encoding="utf-8")
+    if new_session:
+        _session_path(root).write_text(now.isoformat() + "\n", encoding="utf-8")
     with open(str(_log_path(root)), "a", encoding="utf-8") as log:
         log.write("{} {}\n".format(now.isoformat(timespec="seconds"), sha))
     return sha
@@ -237,7 +261,66 @@ def _record_reset(root: Path, old: str, new: str, now: datetime) -> None:
     if old_config is not None:
         _reset_config_path(root, index).write_text(old_config, encoding="utf-8")
     with open(str(log), "a", encoding="utf-8") as handle:
-        handle.write("{} {} {}\n".format(now.isoformat(timespec="seconds"), old, new))
+        handle.write("{} {} {}\n".format(now.isoformat(), old, new))
+
+
+def _session_start(root: Path) -> Optional[datetime]:
+    try:
+        return _parse_time(_session_path(root).read_text(encoding="utf-8").strip())
+    except (OSError, GitError):
+        return None
+
+
+def _before(when: Optional[datetime], start: Optional[datetime]) -> bool:
+    return when is not None and start is not None and when < start
+
+
+def accept_config(root: Path) -> str:
+    """Make the current config the one `check` compares with; returns its SHA-1 ("none" if absent).
+
+    Writes it as the baseline-time snapshot (an empty snapshot stands for "no config") and appends
+    `<iso time> <sha1>` to `config-accepted.log`, which every receipt shows for 12 hours.
+    """
+    if load_baseline(root) is None:
+        raise GitError("no baseline saved; run `redhanded baseline` first")
+    text = _read_config(root)
+    _config_snapshot_path(root).write_text(text or "", encoding="utf-8")
+    sha1 = hashlib.sha1(text.encode("utf-8")).hexdigest() if text is not None else "none"
+    with open(str(_accepted_path(root)), "a", encoding="utf-8") as handle:
+        handle.write("{} {}\n".format(datetime.now(timezone.utc).isoformat(), sha1))
+    return sha1
+
+
+def load_recent_accepted(root: Path) -> List[Accepted]:
+    """Accepted configs less than 12 hours old and not older than the last session start."""
+    try:
+        lines = _accepted_path(root).read_text(encoding="utf-8").splitlines()
+    except (OSError, GitError):
+        return []
+    now = datetime.now(timezone.utc)
+    start = _session_start(root)
+    accepted = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        when = _parse_time(parts[0])
+        if _is_recent(when, now) and not _before(when, start):
+            accepted.append(Accepted(when, parts[1]))
+    return accepted
+
+
+def save_last_json(root: Path, relative: str) -> None:
+    """Remember where `check --json` wrote its receipt inside the repo."""
+    _last_json_path(root).parent.mkdir(parents=True, exist_ok=True)
+    _last_json_path(root).write_text(relative + "\n", encoding="utf-8")
+
+
+def load_last_json(root: Path) -> Optional[str]:
+    try:
+        return _last_json_path(root).read_text(encoding="utf-8").strip() or None
+    except (OSError, GitError):
+        return None
 
 
 def load_recent_resets(root: Path) -> List[Reset]:
@@ -247,13 +330,14 @@ def load_recent_resets(root: Path) -> List[Reset]:
     except (OSError, GitError):
         return []
     now = datetime.now(timezone.utc)
+    start = _session_start(root)
     resets = []
     for index, line in enumerate(lines):
         parts = line.split()
         if len(parts) != 3:
             continue
         when = _parse_time(parts[0])
-        if not _is_recent(when, now):
+        if not _is_recent(when, now) or _before(when, start):
             continue
         try:
             old_config = _reset_config_path(root, index).read_text(encoding="utf-8")

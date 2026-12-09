@@ -483,3 +483,46 @@ def test_baseline_snapshots_the_config(make_repo):
     delete(repo, "redhanded.config.json")
     save_baseline(repo)
     assert rgit.load_baseline_config(repo) is None
+
+
+def test_accept_config_writes_snapshot_and_log(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    save_baseline(repo)
+    write(repo, {"redhanded.config.json": '{"rules": {}}'})
+    sha1 = rgit.accept_config(repo)
+    assert rgit.load_baseline_config(repo) == '{"rules": {}}'
+    accepted = rgit.load_recent_accepted(repo)
+    assert len(accepted) == 1 and accepted[0].sha1 == sha1
+    assert rgit.baseline_refusal(repo) is None  # the config now matches its snapshot
+    delete(repo, "redhanded.config.json")
+    rgit.accept_config(repo)
+    assert rgit.load_baseline_config(repo) == ""
+    assert rgit.baseline_refusal(repo) is None
+
+
+def test_accept_config_without_a_baseline_raises(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    with pytest.raises(GitError, match="baseline"):
+        rgit.accept_config(repo)
+
+
+def test_new_session_save_starts_a_fresh_window(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    save_baseline(repo)
+    save_baseline(repo, force=True)
+    rgit.accept_config(repo)
+    assert len(rgit.load_recent_resets(repo)) == 1 and len(rgit.load_recent_accepted(repo)) == 1
+    save_baseline(repo, new_session=True)
+    assert rgit.load_recent_resets(repo) == [] and rgit.load_recent_accepted(repo) == []
+    save_baseline(repo, force=True)
+    assert len(rgit.load_recent_resets(repo)) == 1
+
+
+def test_refusal_ignores_the_last_json_output(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    save_baseline(repo)
+    write(repo, {"out/receipt.json": "{}\n"})
+    assert rgit.baseline_refusal(repo) == load_baseline(repo)
+    rgit.save_last_json(repo, "out/receipt.json")
+    assert rgit.load_last_json(repo) == "out/receipt.json"
+    assert rgit.baseline_refusal(repo) is None

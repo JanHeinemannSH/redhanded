@@ -119,7 +119,7 @@ def config_changed_finding(
     The agent could otherwise switch rules off or allow findings by editing the config. The
     severity of this finding comes from the config at `base`, never from the edited one, and
     no config allow can excuse it. A human resolves it by committing the config, or, when `at_baseline`
-    (comparing with the saved baseline), by `redhanded baseline --force`. `snapshot` is the config
+    (comparing with the saved baseline), by `redhanded accept-config` (for humans). `snapshot` is the config
     as it was at baseline time or before a forced reset ("" for none); it wins over `base`, which
     does not hold a config that was untracked at that time.
     """
@@ -138,6 +138,7 @@ def config_changed_finding(
         return None
     exists = (Path(root) / CONFIG_NAME).is_file()
     state = "deleted" if not exists else ("changed" if old_text else "added")
-    accept = "a human accepts it with `redhanded baseline --force`" if at_baseline else "commit it to accept the change"
-    message = "{} {} since {}: {}. Review it; {}.".format(CONFIG_NAME, state, label, "; ".join(changes), accept)
+    accept = ("If you made this change yourself, run: redhanded accept-config" if at_baseline
+              else "Commit it to accept the change")
+    message = "{} {} since {}: {}. Review it. {}.".format(CONFIG_NAME, state, label, "; ".join(changes), accept)
     return Finding("config-changed", severity, CONFIG_NAME, None, message)

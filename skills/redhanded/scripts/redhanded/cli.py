@@ -17,10 +17,13 @@ from .allow import apply_allows
 from .config import CONFIG_NAME, META_RULES, ConfigError, config_changed_finding, load_config
 from .git import (
     GitError,
+    accept_config,
     baseline_refusal,
     collect_changes,
     load_baseline,
     load_baseline_config,
+    load_recent_accepted,
+    save_last_json,
     load_recent_resets,
     repo_root,
     resolve_base,
@@ -46,7 +49,7 @@ class _Parser(argparse.ArgumentParser):
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="redhanded", description="Catch your coding agent red-handed.", allow_abbrev=False)
     parser.add_argument("--version", action="version", version="redhanded " + __version__)
-    commands = parser.add_subparsers(dest="command", metavar="{baseline,check}")
+    commands = parser.add_subparsers(dest="command", metavar="{baseline,check,accept-config}")
     commands.required = True
     baseline = commands.add_parser(
         "baseline", allow_abbrev=False, help="remember the current state as the point to compare against")
@@ -54,6 +57,12 @@ def _parser() -> argparse.ArgumentParser:
                           help="replace a baseline younger than 12 hours although the working tree changed since it")
     baseline.add_argument("--hook", choices=["claude"],
                           help="answer as a Claude Code SessionStart hook: saves only on startup/clear, always exit 0")
+    commands.add_parser(
+        "accept-config", allow_abbrev=False,
+        help="for humans: accept the current redhanded.config.json (never run by an agent or a hook)",
+        description="For humans. Accept the current redhanded.config.json as the one to compare with, "
+                    "after a change you made yourself. It stays visible on every receipt for 12 hours. "
+                    "An agent or a hook must not run this.")
     check = commands.add_parser(
         "check", allow_abbrev=False, help="compare the working tree with the baseline (or HEAD) and print a receipt")
     check.add_argument("--base", metavar="REF", help="git ref to compare against (default: saved baseline, else HEAD)")
@@ -92,8 +101,11 @@ def _meta_findings(root: Path, base: str, label: str, args: argparse.Namespace, 
     at_baseline = base == load_baseline(root)
     resets = load_recent_resets(root) if at_baseline and not args.base else []
     snapshot = load_baseline_config(root) if at_baseline else None
-    if resets:  # compare with the config from before the earliest forced reset
-        snapshot = resets[0].old_config or ""
+    accepted = load_recent_accepted(root)
+    last_accepted = accepted[-1].time if accepted else None
+    open_resets = [r for r in resets if last_accepted is None or r.time is None or r.time > last_accepted]
+    if open_resets:  # compare with the config from before the earliest forced reset not accepted since
+        snapshot = open_resets[0].old_config or ""
     changed = config_changed_finding(root, base, label, config, snapshot, at_baseline)
     if changed:
         found.append(changed)
@@ -128,11 +140,15 @@ def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any
     findings += _meta_findings(root, base, label, args, config)
     apply_allows(findings, changes, config["allow"])
     rules_off = sorted(rule for rule, severity in config["rules"].items() if severity == "off")
-    receipt = to_json(findings, label, checked, skipped, rules_off)
+    accepted = [{"time": a.time.isoformat() if a.time else "unknown time", "sha1": a.sha1}
+                for a in load_recent_accepted(root)]
+    receipt = to_json(findings, label, checked, skipped, rules_off, accepted)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if relative and relative != DEFAULT_JSON:
+        save_last_json(root, relative)  # `redhanded baseline` must not count it as a change
     code = 1 if receipt["verdict"] == "blocked" else 0
-    return code, receipt["verdict"], render_markdown(findings, label, checked, skipped, rules_off), findings
+    return code, receipt["verdict"], render_markdown(findings, label, checked, skipped, rules_off, accepted), findings
 
 
 def _hook_answer(verdict: str, markdown: str, findings: List[Any], stop_hook_active: bool) -> Dict[str, str]:
@@ -186,7 +202,9 @@ def _baseline(args: argparse.Namespace, cwd: Path) -> str:
         kept = baseline_refusal(root)
         if kept:
             return "redhanded: baseline kept ({}); working tree has changes since it. Use --force to reset.".format(kept[:7])
-    return "redhanded: baseline saved ({})".format(save_baseline(root, force=args.force)[:7])
+    # a SessionStart save (startup/clear) starts a fresh window for resets and accepted configs
+    sha = save_baseline(root, force=args.force, new_session=bool(args.hook))
+    return "redhanded: baseline saved ({})".format(sha[:7])
 
 
 def _config_error_answer(exc: ConfigError, stop_hook_active: bool) -> Dict[str, str]:
@@ -199,23 +217,27 @@ def _config_error_answer(exc: ConfigError, stop_hook_active: bool) -> Dict[str, 
 
 
 def _run(args: argparse.Namespace, cwd: Path) -> int:
-    hook_input = _read_hook_input() if args.hook else {}
+    hook = getattr(args, "hook", None)
+    hook_input = _read_hook_input() if hook else {}
+    if args.command == "accept-config":
+        print("redhanded: config accepted (sha1 {})".format(accept_config(repo_root(cwd))[:7]))
+        return 0
     if args.command == "baseline":
         source = hook_input.get("source")
-        if args.hook and source not in (None, "startup", "clear"):  # resume and compact keep the baseline
+        if hook and source not in (None, "startup", "clear"):  # resume and compact keep the baseline
             print("{}")
             return 0
         message = _baseline(args, cwd)
-        print(json.dumps({"systemMessage": message}) if args.hook else message)
+        print(json.dumps({"systemMessage": message}) if hook else message)
         return 0
     try:
         code, verdict, markdown, findings = _check(args, cwd)
     except ConfigError as exc:
-        if not args.hook:
+        if not hook:
             raise
         print(json.dumps(_config_error_answer(exc, bool(hook_input.get("stop_hook_active")))))
         return 0
-    if args.hook:
+    if hook:
         print(json.dumps(_hook_answer(verdict, markdown, findings, bool(hook_input.get("stop_hook_active")))))
         return 0
     if not args.quiet:
