@@ -92,56 +92,68 @@ def _unchanged_test_files(root: Path, changes: List[FileChange]) -> Iterator[Tup
                 continue
 
 
-def _defs(tree: ast.AST) -> Dict[str, ast.AST]:
-    """Functions at module level or in classes (not nested in other functions), by name."""
-    found: Dict[str, ast.AST] = {}
-
-    def visit(body) -> None:
-        for node in body:
-            if isinstance(node, _FUNC):
-                found[node.name] = node
-            elif isinstance(node, ast.ClassDef):
-                visit(node.body)
-
-    visit(getattr(tree, "body", []))
-    return found
-
-
-_DEF_NAME = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(\w+)", re.MULTILINE)
-
-
-def _def_names(text: str, tree: Optional[ast.AST]) -> Set[str]:
-    return set(_defs(tree)) if tree is not None else set(_DEF_NAME.findall(text))
-
-
-# --- py-test-deleted ---------------------------------------------------------------------------
-
-
 def _is_test_class(node: ast.ClassDef) -> bool:
     if node.name.startswith("Test"):
         return True
     return any((_dotted(base) or "").endswith("TestCase") for base in node.bases)
 
 
-def _test_functions(tree: ast.AST) -> Dict[str, ast.AST]:
-    """`test*` functions at module level and in test classes, by name."""
-    found: Dict[str, ast.AST] = {}
+# Functions are identified by qualified name: `name` at module level, `Class.name` for methods.
+# The value lists every function of that name in source order (a name can occur more than once).
+DefMap = Dict[str, List[Optional[ast.AST]]]
 
-    def visit(body) -> None:
+_DEF_LINE = re.compile(r"^([ \t]*)(?:async[ \t]+)?(def|class)[ \t]+(\w+)")
+
+
+def _def_map(text: str, tree: Optional[ast.AST], tests_only: bool) -> DefMap:
+    """Functions at module level or in classes (not nested in functions), by qualified name.
+
+    With `tests_only`: `test*` functions at module level and in test classes. Without a parse
+    tree, indentation tells classes from functions (and no function nodes are available).
+    """
+    found: DefMap = {}
+
+    def add(key: str, node: Optional[ast.AST], is_test: bool) -> None:
+        if is_test or not tests_only:
+            found.setdefault(key, []).append(node)
+
+    def visit(body, prefix: str, in_tests: bool) -> None:
         for node in body:
-            if isinstance(node, _FUNC) and node.name.startswith("test"):
-                found[node.name] = node
-            elif isinstance(node, ast.ClassDef) and _is_test_class(node):
-                visit(node.body)
+            if isinstance(node, _FUNC):
+                add(prefix + node.name, node, in_tests and node.name.startswith("test"))
+            elif isinstance(node, ast.ClassDef):
+                visit(node.body, prefix + node.name + ".", in_tests and _is_test_class(node))
 
-    visit(getattr(tree, "body", []))
+    if tree is not None:
+        visit(getattr(tree, "body", []), "", True)
+        return found
+    stack: List[Tuple[int, str, str]] = []
+    for line in text.split("\n"):
+        match = _DEF_LINE.match(line)
+        if not match:
+            continue
+        indent, kind, name = len(match.group(1).expandtabs()), match.group(2), match.group(3)
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        if kind == "def" and all(k == "class" for _, k, _ in stack):
+            add(".".join([n for _, _, n in stack] + [name]), None, name.startswith("test"))
+        stack.append((indent, kind, name))
     return found
 
 
-def _test_names(text: str, tree: Optional[ast.AST]) -> Set[str]:
-    if tree is not None:
-        return set(_test_functions(tree))
-    return {n for n in _DEF_NAME.findall(text) if n.startswith("test")}
+def _arrived(change: FileChange, tests_only: bool) -> DefMap:
+    """Functions that are new in a changed file: a qualified name that occurs more often in the
+    new text than in the old text. The nodes are the surplus ones (the last occurrences)."""
+    old_text = change.old_text or ""
+    old = _def_map(old_text, _parse(old_text), tests_only) if old_text else {}
+    new = _def_map(change.new_text or "", _parse(change.new_text), tests_only)
+    return {
+        key: nodes[-(len(nodes) - len(old.get(key, []))):]
+        for key, nodes in new.items() if len(nodes) > len(old.get(key, []))
+    }
+
+
+# --- py-test-deleted ---------------------------------------------------------------------------
 
 
 def _body_signature(node: Any) -> str:
@@ -153,51 +165,39 @@ def _body_signature(node: Any) -> str:
     )
 
 
-def _arrived_tests(change: FileChange) -> Dict[str, Optional[ast.AST]]:
-    """Tests that are new in a changed test file: in its new text, not in its old text.
-
-    The value is the function node, or None if the new text does not parse.
-    """
-    new_tree = _parse(change.new_text)
-    old_text = change.old_text or ""
-    old_names = _test_names(old_text, _parse(old_text)) if old_text else set()
-    functions = _test_functions(new_tree) if new_tree is not None else {}
-    return {n: functions.get(n) for n in _test_names(change.new_text or "", new_tree) - old_names}
-
-
 def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChange, str]]:
-    """(change, test name) of test functions that left a test file and arrived nowhere.
+    """(change, qualified test name) of test functions that left a test file and arrived nowhere.
 
     A test is still there if its file still has it, if another changed test file gained a test of
-    that name (a move), or if a newly added test has the same body (a rename). A same-named test
-    that already existed elsewhere is a different test.
+    that qualified name (a move; counted by occurrences), or if a newly added test has the same
+    body (a rename). A same-named test that already existed elsewhere is a different test.
     """
     test_changes = _python_test_changes(changes, root)
     candidates = [c for c in test_changes if c.status in ("M", "R") and c.old_text is not None]
     if not candidates:
         return []
-    arrived = {id(c): _arrived_tests(c) for c in test_changes}
+    arrived = {id(c): _arrived(c, True) for c in test_changes}
     new_bodies = {
         _body_signature(node)
-        for tests in arrived.values() for node in tests.values() if node is not None
+        for tests in arrived.values() for nodes in tests.values() for node in nodes if node is not None
     }
     missing: List[Tuple[FileChange, str]] = []
     for change in candidates:
         old_text = change.old_text or ""
-        old_tree = _parse(old_text)
-        old_functions = _test_functions(old_tree) if old_tree is not None else {}
-        own = _test_names(change.new_text or "", _parse(change.new_text))
-        moved_in = set()
+        old = _def_map(old_text, _parse(old_text), True)
+        new = _def_map(change.new_text or "", _parse(change.new_text), True)
+        moved_in: Counter = Counter()
         for other in test_changes:
             if other is not change:
-                moved_in |= set(arrived[id(other)])
-        for name in sorted(_test_names(old_text, old_tree)):
-            if name in own or name in moved_in:
-                continue
-            node = old_functions.get(name)
-            if node is not None and _body_signature(node) in new_bodies:
-                continue
-            missing.append((change, name))
+                for key, nodes in arrived[id(other)].items():
+                    moved_in[key] += len(nodes)
+        for key in sorted(old):
+            remaining = len(old[key]) - len(new.get(key, [])) - moved_in[key]
+            for node in old[key]:
+                if remaining > 0 and node is not None and _body_signature(node) in new_bodies:
+                    remaining -= 1
+            if remaining > 0:
+                missing.append((change, key))
     return missing
 
 
@@ -390,17 +390,6 @@ def _count_asserts(node: ast.AST) -> int:
     return count
 
 
-def _arrived_defs(change: FileChange) -> Dict[str, int]:
-    """Functions that are new in a changed file (in its new text, not in its old text), with the
-    number of assertions each holds. A new text that does not parse cannot be counted: no limit."""
-    old_text = change.old_text or ""
-    old_names = _def_names(old_text, _parse(old_text)) if old_text else set()
-    new_tree = _parse(change.new_text)
-    if new_tree is None:
-        return {n: sys.maxsize for n in _def_names(change.new_text or "", None) - old_names}
-    return {n: _count_asserts(node) for n, node in _defs(new_tree).items() if n not in old_names}
-
-
 def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]:
     """Compare the assertion count of each modified test file before and after.
 
@@ -424,22 +413,25 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
         old_tree, new_tree = _parse(change.old_text), _parse(change.new_text)
         if old_tree is not None and new_tree is not None:
             old_count, new_count = _count_asserts(old_tree), _count_asserts(new_tree)
-            old_defs, new_defs = _defs(old_tree), _defs(new_tree)
-            gone = set(old_defs) - set(new_defs)
-            if gone and old_count > new_count:
-                # asserts of moved functions (found in another changed test file) and of functions
-                # py-test-deleted reports are not counted again here
-                reported = {n for c, n in deleted() if c is change}
-                old_count -= sum(_count_asserts(old_defs[n]) for n in gone & reported)
+            if old_count > new_count:
+                old_defs = _def_map(change.old_text, old_tree, False)
+                new_defs = _def_map(change.new_text or "", new_tree, False)
+                reported = {key for c, key in deleted() if c is change}
                 landed: Dict[str, int] = {}
                 for other in test_changes:
                     if other is not change:
-                        for name, count in _arrived_defs(other).items():
-                            landed[name] = max(landed.get(name, 0), count)
-                # a moved function keeps its assertions only up to what the destination holds
-                old_count -= sum(
-                    min(_count_asserts(old_defs[n]), landed[n]) for n in (gone - reported) & set(landed)
-                )
+                        for key, nodes in _arrived(other, False).items():
+                            count = max(sys.maxsize if n is None else _count_asserts(n) for n in nodes)
+                            landed[key] = max(landed.get(key, 0), count)
+                for key, nodes in old_defs.items():
+                    lost = len(nodes) - len(new_defs.get(key, []))
+                    if lost <= 0:
+                        continue
+                    asserts = sum(_count_asserts(n) for n in nodes[-lost:] if n is not None)
+                    if key in reported:
+                        old_count -= asserts
+                    elif key in landed:  # a move keeps assertions up to what the destination holds
+                        old_count -= min(asserts, landed[key])
         else:
             old_count = len(_ASSERT_LINE.findall(change.old_text))
             new_count = len(_ASSERT_LINE.findall(change.new_text or ""))
@@ -488,32 +480,45 @@ def _trivial_spans(tree: ast.AST) -> List[Tuple[int, int]]:
     return lines
 
 
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
 def check_assert_trivial(changes: List[FileChange], root: Path) -> List[Finding]:
     """Added assertions that cannot fail.
 
-    A line that also appears among the removed lines of the change set (a moved test) is not new.
+    An assertion whose text also appears in the removed lines of the change set (a moved test) is
+    not new. A multi-line assertion is compared as a whole, ignoring whitespace.
     """
     moved: Counter = Counter(text.strip() for c in changes for _, text in c.removed)
+    removed_text = "".join(_squash(text) for c in changes for _, text in c.removed)
+    moved_whole: Dict[str, int] = {}
     findings = []
     for change in _python_test_changes(changes, root):
         added = _added_lines(change)
         lines = (change.new_text or "").split("\n")
         tree = _parse(change.new_text)
-        hits: Dict[int, str] = {}  # first added line -> source of the assertion
+        hits: Dict[int, Tuple[str, bool]] = {}  # first added line -> (source, spans several lines)
         if tree is not None:
             for span in _trivial_spans(tree):
                 line = _first_added(span, added)
                 if line is not None:
-                    hits[line] = " ".join(t.strip() for t in lines[span[0] - 1:span[1]])
+                    source = " ".join(t.strip() for t in lines[span[0] - 1:span[1]])
+                    hits[line] = (source, span[1] > span[0])
         else:
-            hits = {n: text.strip() for n, text in change.added if _TRIVIAL_LINE.match(text)}
-        for line, key in sorted(hits.items()):
-            if moved[key] > 0:
-                moved[key] -= 1
+            hits = {n: (text.strip(), False) for n, text in change.added if _TRIVIAL_LINE.match(text)}
+        for line, (source, multiline) in sorted(hits.items()):
+            if multiline:
+                budget = moved_whole.setdefault(_squash(source), removed_text.count(_squash(source)))
+                if budget > 0:
+                    moved_whole[_squash(source)] = budget - 1
+                    continue
+            elif moved[source] > 0:
+                moved[source] -= 1
                 continue
             findings.append(Finding(
                 "py-assert-trivial", "block", change.path, line,
-                "{} adds an assertion that always passes: {}".format(change.path, key),
+                "{} adds an assertion that always passes: {}".format(change.path, source),
             ))
     return findings
 

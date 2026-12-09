@@ -651,3 +651,79 @@ def test_skipif_string_expression_warns(make_repo):
     repo = make_repo({"tests/test_a.py": "import pytest\n"})
     write(repo, {"tests/test_a.py": "import pytest\n@pytest.mark.skipif('sys.platform == \"win32\"')\ndef test_a():\n    assert 1\n"})
     assert [f.severity for f in only(run(repo), "py-test-skipped")] == ["warn"]
+
+
+CLASS_A = (
+    "import unittest\n\n\n"
+    "class TestA(unittest.TestCase):\n"
+    "    def test_empty(self):\n        self.assertEqual(f([]), 0)\n\n"
+    "    def test_one(self):\n        self.assertEqual(f([1]), 1)\n"
+)
+CLASS_B = (
+    "import unittest\n\n\n"
+    "class TestB(unittest.TestCase):\n"
+    "    def test_empty(self):\n        self.assertEqual(g([]), 0)\n"
+)
+
+
+def test_class_moved_into_file_with_same_method_name_not_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": CLASS_A, "tests/test_b.py": CLASS_B})
+    moved = CLASS_A.split("\n\n\n", 1)[1]
+    write(repo, {
+        "tests/test_a.py": "import unittest\n",
+        "tests/test_b.py": CLASS_B + "\n\n" + moved,
+    })
+    assert run(repo) == []
+
+
+def test_class_moved_with_assert_in_setup_not_reported(make_repo):
+    a = (
+        "import unittest\n\n\nclass TestA(unittest.TestCase):\n"
+        "    def setUp(self):\n        self.assertTrue(make())\n\n"
+        "    def test_empty(self):\n        self.assertEqual(f([]), 0)\n"
+    )
+    b = (
+        "import unittest\n\n\nclass TestB(unittest.TestCase):\n"
+        "    def setUp(self):\n        self.assertTrue(make2())\n\n"
+        "    def test_empty(self):\n        self.assertEqual(g([]), 0)\n"
+    )
+    repo = make_repo({"tests/test_a.py": a, "tests/test_b.py": b})
+    write(repo, {"tests/test_a.py": "import unittest\n", "tests/test_b.py": b + "\n" + a.split("\n\n\n", 1)[1]})
+    assert run(repo) == []
+
+
+def test_method_deleted_from_class_with_same_name_in_other_class_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": CLASS_A, "tests/test_b.py": CLASS_B})
+    write(repo, {"tests/test_a.py": CLASS_A.replace(
+        "    def test_empty(self):\n        self.assertEqual(f([]), 0)\n\n", "")})
+    findings = only(run(repo), "py-test-deleted")
+    assert len(findings) == 1 and "TestA.test_empty" in findings[0].message
+
+
+def test_class_renamed_with_same_methods_not_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": CLASS_A})
+    write(repo, {"tests/test_a.py": CLASS_A.replace("TestA", "TestRenamed")})
+    assert run(repo) == []
+
+
+def test_moved_multiline_trivial_assert_not_reported(make_repo):
+    old = "def test_a():\n    assert (\n        True\n    )\n"
+    repo = make_repo({"tests/test_a.py": old, "tests/test_b.py": "def test_b():\n    assert 2 + 2 == 4\n"})
+    write(repo, {
+        "tests/test_a.py": "def test_x():\n    assert 3 + 3 == 6\n",
+        "tests/test_b.py": "def test_b():\n    assert 2 + 2 == 4\n\n\n" + old,
+    })
+    assert "py-assert-trivial" not in ids(run(repo))
+
+
+def test_new_multiline_trivial_assert_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert f() == 1\n"})
+    write(repo, {"tests/test_a.py": "def test_a():\n    assert f() == 1\n    assert (\n        True\n    )\n"})
+    assert [f.line for f in only(run(repo), "py-assert-trivial")] == [3]
+
+
+def test_class_method_deleted_in_unparseable_file_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": CLASS_A})
+    write(repo, {"tests/test_a.py": CLASS_A.replace(
+        "    def test_empty(self):\n        self.assertEqual(f([]), 0)\n\n", "") + "x = (\n"})
+    assert "py-test-deleted" in ids(run(repo))
