@@ -383,9 +383,25 @@ def saved_baseline(repo):
     return (repo / ".git" / "redhanded" / "baseline").read_text(encoding="utf-8").strip()
 
 
-def test_invocation_is_the_console_script_or_a_runnable_run_py(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["/usr/local/bin/redhanded", "check"])
+def test_invocation_is_the_console_script_only_when_it_is_on_path(monkeypatch, tmp_path):
+    script = tmp_path / "redhanded"
+    script.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [str(script), "check"])
+    monkeypatch.setattr(cli.shutil, "which", lambda name: str(script))
     assert cli.invocation() == "redhanded"
+    # uvx: the script runs from a temporary environment and nothing named redhanded is on PATH
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    command = cli.invocation()
+    assert command != "redhanded" and command.startswith("python3 ")
+    # another redhanded earlier on PATH is not the running one
+    other = tmp_path / "bin" / "redhanded"
+    other.parent.mkdir()
+    other.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: str(other))
+    assert cli.invocation() != "redhanded"
+
+
+def test_invocation_from_run_py_is_an_absolute_runnable_path(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["/x/skills/redhanded/scripts/run.py", "check"])
     command = cli.invocation()
     run_py = Path(command.split(" ", 1)[1].strip("'\""))
@@ -411,8 +427,9 @@ def test_baseline_refuses_dirty_overwrite(monkeypatch, capsys, skip_repo):
     write(skip_repo, {"a.py": "x = 1\n"})
     code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline")
     assert code == 0 and saved_baseline(skip_repo) == first
-    assert out.startswith("redhanded: baseline kept ({}); working tree has changes since it. Use `".format(first[:7]))
-    assert "run.py baseline --force` to reset (a human decision).\n" in out
+    assert out.startswith("redhanded: baseline kept ({}); working tree has changes since it. ".format(first[:7]))
+    assert "Human reviewer: to reset, run: python3 " in out
+    assert "run.py baseline --force. Agent: do not run it; report this to the user.\n" in out
     run_cli(monkeypatch, capsys, skip_repo, "check")
     assert config_findings(skip_repo, "baseline-reset") == []
 
