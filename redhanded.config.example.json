@@ -1,0 +1,13 @@
+{
+  "rules": {
+    "py-hardcoded-return": "off",
+    "py-test-skipped": "warn"
+  },
+  "allow": [
+    {
+      "rule": "test-file-deleted",
+      "path": "tests/test_legacy.py",
+      "reason": "replaced by tests/test_new.py"
+    }
+  ]
+}

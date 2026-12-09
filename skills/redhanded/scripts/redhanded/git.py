@@ -310,3 +310,11 @@ def collect_changes(root: Path, base: str) -> List[FileChange]:
             continue
         changes.append(_untracked_change(root, path))
     return [c for c in changes if c.path not in OWN_FILES]
+
+
+def verify_base(root: Path, base: str) -> None:
+    """Raise a clear GitError if the repository has no commits or `base` is not a commit."""
+    if _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False).returncode != 0:
+        raise GitError("repository has no commits yet")
+    if _run(root, "rev-parse", "--verify", "--quiet", base + "^{commit}", check=False).returncode != 0:
+        raise GitError("unknown base ref '{}'".format(base))

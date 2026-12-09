@@ -1,0 +1,75 @@
+"""The receipt: what redhanded reports, as markdown for people and agents and as JSON."""
+from __future__ import annotations
+
+from dataclasses import asdict
+from typing import Any, Dict, List
+
+from . import __version__
+from .model import FileChange, Finding
+
+FOOTER = "Allowed findings stay on the receipt. Allow with: redhanded: allow <reason>"
+
+
+def _verdict(findings: List[Finding]) -> str:
+    open_findings = [f for f in findings if not f.allowed]
+    if any(f.severity == "block" for f in open_findings):
+        return "blocked"
+    return "warn" if open_findings else "clean"
+
+
+def _cell(text: str) -> str:
+    return " ".join(text.split()).replace("|", "\\|")
+
+
+def _location(finding: Finding) -> str:
+    return finding.path if finding.line is None else "{}:{}".format(finding.path, finding.line)
+
+
+def render_markdown(findings: List[Finding], base: str, checked_files: int, skipped: List[FileChange]) -> str:
+    open_findings = [f for f in findings if not f.allowed]
+    blocks = sum(1 for f in open_findings if f.severity == "block")
+    warns = len(open_findings) - blocks
+    allowed = len(findings) - len(open_findings)
+    verdict = _verdict(findings)
+    parts = []
+    if blocks:
+        parts.append("{} blocking".format(blocks))
+    if warns:
+        parts.append("{} warning{}".format(warns, "" if warns == 1 else "s"))
+    if allowed:
+        parts.append("{} allowed".format(allowed))
+    summary = ", ".join(parts) if parts else "no findings"
+    lines = [
+        "## redhanded receipt",
+        "",
+        "**{}**: {} ({} file{} checked against `{}`)".format(
+            verdict.upper(), summary, checked_files, "" if checked_files == 1 else "s", base),
+        "",
+    ]
+    if findings:
+        lines += ["| Verdict | Rule | Location | Detail |", "|---|---|---|---|"]
+        for f in findings:
+            if f.allowed:
+                label, detail = "ALLOWED", "{} (allowed: {})".format(f.message, f.allow_reason)
+            else:
+                label, detail = f.severity.upper(), f.message
+            lines.append("| {} | {} | {} | {} |".format(
+                label, _cell(f.rule_id), _cell(_location(f)), _cell(detail)))
+        lines.append("")
+    if skipped:
+        lines.append("Skipped (not checked):")
+        lines += ["- {}: {}".format(c.path, c.skipped_reason) for c in skipped]
+        lines.append("")
+    lines.append(FOOTER)
+    return "\n".join(lines) + "\n"
+
+
+def to_json(findings: List[Finding], base: str, checked_files: int, skipped: List[FileChange]) -> Dict[str, Any]:
+    return {
+        "version": __version__,
+        "base": base,
+        "checked_files": checked_files,
+        "verdict": _verdict(findings),
+        "findings": [asdict(f) for f in findings],
+        "skipped": [{"path": c.path, "reason": c.skipped_reason} for c in skipped],
+    }
