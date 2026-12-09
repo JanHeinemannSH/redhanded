@@ -427,6 +427,81 @@ def test_helper_weakened_on_its_way_into_a_class_blocks(make_repo):
     assert "py-assert-removed" in ids(run(repo))
 
 
+# --- tests consolidated into parametrize -------------------------------------------------------
+
+THREE = (
+    "from pricing import apply_discount\n\n\n"
+    "def test_ten():\n    assert apply_discount(200, 10) == 180\n\n\n"
+    "def test_zero():\n    assert apply_discount(50, 0) == 50\n\n\n"
+    "def test_full():\n    assert apply_discount(80, 100) == 0\n"
+)
+PARAM_HEAD = "import pytest\n\nfrom pricing import apply_discount\n\n\n"
+PARAM_BODY = "def test_discount(price, percent, expected):\n    assert apply_discount(price, percent) == expected\n"
+
+
+def param(rows, head=PARAM_HEAD):
+    return head + "@pytest.mark.parametrize(\"price, percent, expected\", {})\n".format(rows) + PARAM_BODY
+
+
+@pytest.mark.parametrize("new", [
+    param("[(200, 10, 180), (50, 0, 50), (80, 100, 0)]"),
+    param("CASES", PARAM_HEAD + "CASES = [\n    (200, 10, 180),\n    (50, 0, 50),\n    (80, 100, 0),\n]\n\n\n"),
+    PARAM_HEAD + "@pytest.mark.parametrize(\"price\", [200, 50])\n@pytest.mark.parametrize(\"percent, expected\", "
+                 "[(10, None), (0, None)])\n" + PARAM_BODY,  # 2 x 2 rows
+], ids=["literal", "module-constant", "stacked"])
+def test_tests_consolidated_into_parametrize_ok(make_repo, new):
+    repo = make_repo({"tests/test_discount.py": THREE})
+    write(repo, {"tests/test_discount.py": new})
+    assert run(repo) == []
+
+
+def test_tests_consolidated_into_parametrize_in_another_file_ok(make_repo):
+    repo = make_repo({"tests/test_discount.py": THREE, "tests/test_other.py": "def test_o():\n    assert o() == 1\n"})
+    write(repo, {"tests/test_discount.py": "from pricing import apply_discount\n",
+                 "tests/test_other.py": param("[(200, 10, 180), (50, 0, 50), (80, 100, 0)]")
+                 + "\n\ndef test_o():\n    assert o() == 1\n"})
+    assert run(repo) == []
+
+
+def test_consolidation_that_drops_a_case_blocks(make_repo):
+    repo = make_repo({"tests/test_discount.py": THREE})
+    write(repo, {"tests/test_discount.py": param("[(200, 10, 180), (50, 0, 50)]")})
+    assert ids(run(repo)) == ["py-test-deleted"]
+
+
+def test_consolidation_with_rows_that_are_not_literal_blocks(make_repo):
+    repo = make_repo({"tests/test_discount.py": THREE})
+    write(repo, {"tests/test_discount.py": param("load_cases()")})
+    assert "py-test-deleted" in ids(run(repo))
+
+
+def test_consolidation_that_drops_assertions_blocks(make_repo):
+    two_each = THREE.replace("== 180\n", "== 180\n    assert x()\n").replace("== 50\n", "== 50\n    assert x()\n")
+    two_each = two_each.replace("== 0\n", "== 0\n    assert x()\n")
+    repo = make_repo({"tests/test_discount.py": two_each})
+    write(repo, {"tests/test_discount.py": param("[(200, 10, 180), (50, 0, 50), (80, 100, 0)]")})
+    assert ids(run(repo)) == ["py-assert-removed"]
+
+
+def test_moved_parametrized_test_does_not_hide_a_deleted_test(make_repo):
+    rows = param("[(200, 10, 180), (50, 0, 50), (80, 100, 0)]")
+    repo = make_repo({"tests/test_a.py": rows, "tests/test_b.py": TEST_A})
+    delete(repo, "tests/test_a.py")
+    write(repo, {"tests/unit/test_a.py": rows,
+                 "tests/test_b.py": "def test_logout():\n    assert logout('a') is True\n"})
+    assert "py-test-deleted" in ids(run(repo))
+
+
+def test_parametrized_test_wrapped_into_a_class_does_not_hide_a_deleted_test(make_repo):
+    rows = "@pytest.mark.parametrize(\"price, percent, expected\", [(200, 10, 180), (50, 0, 50)])\n"
+    old = PARAM_HEAD + rows + PARAM_BODY + "\n\ndef test_other():\n    assert other() == 2\n"
+    new = PARAM_HEAD + "class TestDiscount:\n    " + rows + "    " + PARAM_BODY.replace("(price", "(self, price").replace(
+        "\n    assert", "\n        assert")
+    repo = make_repo({"tests/test_discount.py": old})
+    write(repo, {"tests/test_discount.py": new})
+    assert "py-test-deleted" in ids(run(repo))
+
+
 # --- py-assert-trivial -------------------------------------------------------------------------
 
 

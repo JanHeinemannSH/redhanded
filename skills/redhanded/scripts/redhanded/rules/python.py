@@ -31,9 +31,49 @@ def _parse(text: Optional[str]) -> Optional[ast.AST]:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            return ast.parse(text)
+            tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
+    _annotate_rows(tree)
+    return tree
+
+
+_PARAMETRIZE = ("pytest.mark.parametrize", "mark.parametrize")
+
+
+def _annotate_rows(tree: ast.AST) -> None:
+    """Set `rh_rows` on every function: how many cases its `pytest.mark.parametrize` decorators
+    make (the product of their row counts), 1 without them. Rows count only when they are a literal
+    list or tuple, or a module-level name bound to one; otherwise the function counts as 1."""
+    tables: Dict[str, int] = {}
+    for statement in getattr(tree, "body", []):
+        targets = statement.targets if isinstance(statement, ast.Assign) else (
+            [statement.target] if isinstance(statement, ast.AnnAssign) else [])
+        value = getattr(statement, "value", None)
+        for target in targets:
+            if isinstance(target, ast.Name) and isinstance(value, (ast.List, ast.Tuple)):
+                tables[target.id] = len(value.elts)
+    for node in ast.walk(tree):
+        if not isinstance(node, _FUNC):
+            continue
+        rows: Optional[int] = 1
+        for decorator in node.decorator_list:
+            if not (isinstance(decorator, ast.Call) and _dotted(decorator.func) in _PARAMETRIZE):
+                continue
+            values = decorator.args[1] if len(decorator.args) >= 2 else next(
+                (k.value for k in decorator.keywords if k.arg == "argvalues"), None)
+            if isinstance(values, (ast.List, ast.Tuple)):
+                count: Optional[int] = len(values.elts)
+            elif isinstance(values, ast.Name):
+                count = tables.get(values.id)
+            else:
+                count = None
+            rows = rows * count if rows is not None and count is not None else None
+        setattr(node, "rh_rows", rows if rows is not None else 1)
+
+
+def _rows(node: Optional[ast.AST]) -> int:
+    return getattr(node, "rh_rows", 1) if node is not None else 1
 
 
 def _dotted(node: ast.AST) -> Optional[str]:
@@ -190,8 +230,52 @@ def _body_signature(node: Any) -> str:
     )
 
 
-def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChange, str]]:
-    """(change, qualified test name) of test functions that left a test file and arrived nowhere.
+class _RowPool(NamedTuple):
+    """Parametrize cases gained across the changed test files, which can stand in for removed tests."""
+
+    size: int
+    files: Set[int]  # ids of the changes whose own parametrized tests gained cases
+    per_case: int  # most assertions one gained case holds
+
+
+def _row_pool(changes: List[FileChange], root: Path) -> _RowPool:
+    """Cases that parametrized tests gained, by test name, summed over every changed Python test
+    file (deleted ones included, so a moved file gains nothing). Only names with a parametrized
+    test count, so an ordinary new test never stands in for a removed one."""
+    gained: Counter = Counter()
+    by_file: Dict[int, Counter] = {}
+    parametrized: Dict[str, List[Tuple[int, ast.AST]]] = {}
+    for change in changes:
+        if not is_test_file(change.path) or language_of(change.path, root=root) != "python":
+            continue
+        local: Counter = Counter()
+        for text, sign in ((change.old_text, -1), (change.new_text, 1)):
+            if text is None:
+                continue
+            for key, nodes in _def_map(text, _parse(text), True).items():
+                local[_bare(key)] += sign * sum(_rows(n) for n in nodes)
+                if sign > 0:
+                    for node in nodes:
+                        if _rows(node) > 1:
+                            parametrized.setdefault(_bare(key), []).append((id(change), node))
+        gained.update(local)
+        by_file[id(change)] = local
+    size, files, per_case = 0, set(), 0
+    for name, entries in parametrized.items():
+        if gained[name] <= 0:
+            continue
+        size += gained[name]
+        for change_id, node in entries:
+            if by_file[change_id][name] > 0:
+                files.add(change_id)
+            per_case = max(per_case, _plain_asserts(node))
+    return _RowPool(size, files, per_case)
+
+
+def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChange, str, bool]]:
+    """(change, qualified test name, absorbed) of test functions that left a test file and
+    arrived nowhere. `absorbed`: a case that a parametrized test gained stands in for it (tests
+    consolidated into `pytest.mark.parametrize`); it is not reported as deleted.
 
     A test is still there if its file still has it, if another changed test file gained a test of
     that qualified name (a move; counted by occurrences), or if a newly added test has the same
@@ -237,7 +321,12 @@ def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChan
             if bare_deficit[name] > 0:
                 bare_deficit[name] -= remaining
                 missing.append((change, key))
-    return missing
+    pool = _row_pool(changes, root).size if missing else 0
+    result = []
+    for change, key in missing:
+        result.append((change, key, pool > 0))
+        pool -= 1
+    return result
 
 
 def holds_tests(text: str) -> bool:
@@ -251,13 +340,14 @@ def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
 
     Whole deleted files belong to `test-file-deleted`. Tests are compared by name only. A test of
     the same name that already existed in another file does not count: it is a different test.
-    A test renamed without changing its body counts as present.
+    A test renamed without changing its body counts as present, and so do tests merged into
+    `pytest.mark.parametrize` cases (as many as the parametrized tests gained, with literal rows).
     """
     return [
         Finding("py-test-deleted", "block", change.path, None,
                 "Test {} was removed from {} and was not added to another test file.".format(
                     name, change.path))
-        for change, name in _deleted_tests(changes, root)
+        for change, name, absorbed in _deleted_tests(changes, root) if not absorbed
     ]
 
 
@@ -467,6 +557,13 @@ _RAISES = {"pytest.raises", "pytest.warns", "pytest.deprecated_call"}
 
 
 def _count_asserts(node: ast.AST) -> int:
+    """Assertions of `node` (see `_plain_asserts`); those of a parametrized function count once per case."""
+    extra = sum((_rows(sub) - 1) * _plain_asserts(sub) for sub in ast.walk(node)
+                if isinstance(sub, _FUNC) and _rows(sub) > 1)
+    return _plain_asserts(node) + extra
+
+
+def _plain_asserts(node: ast.AST) -> int:
     """`assert` statements, `.assert*(...)`, `self.fail*(...)` and `pytest.raises` blocks."""
     count = 0
     for sub in ast.walk(node):
@@ -498,12 +595,13 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
     along only up to the number the destination function holds. Functions are matched by qualified
     name; a test also by bare name, since it may have changed class. `setUp` and helpers match by
     bare name only if the arrived copy has the same statements.
-    Limit: a unit rewritten into fewer assertions (for example a parametrized test) also fires.
+    A parametrized test counts its assertions once per case, and tests absorbed by gained cases
+    (see `_deleted_tests`) are not subtracted where the cases were gained.
     """
     test_changes = _python_test_changes(changes, root)
-    cache: List[List[Tuple[FileChange, str]]] = []
+    cache: List[List[Tuple[FileChange, str, bool]]] = []
 
-    def deleted() -> List[Tuple[FileChange, str]]:
+    def deleted() -> List[Tuple[FileChange, str, bool]]:
         if not cache:
             cache.append(_deleted_tests(changes, root))
         return cache[0]
@@ -519,7 +617,9 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                 old_defs = _def_map(change.old_text, old_tree, False)
                 new_defs = _def_map(change.new_text or "", new_tree, False)
                 old_tests = _def_map(change.old_text, old_tree, True)
-                reported = {key for c, key in deleted() if c is change}
+                reported = {key for c, key, absorbed in deleted() if c is change and not absorbed}
+                absorbed_keys = {key for c, key, absorbed in deleted() if c is change and absorbed}
+                case_pool = _row_pool(changes, root) if absorbed_keys else None
                 landed: Dict[str, int] = {}
                 landed_bare: Dict[str, int] = {}  # tests only
                 landed_same_body: Counter = Counter()  # (bare name, body) of other arrived functions
@@ -542,6 +642,11 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                     asserts = sum(_count_asserts(n) for n in nodes[-lost:] if n is not None)
                     if key in reported:
                         old_count -= asserts
+                    elif key in absorbed_keys and case_pool is not None:
+                        # cases gained in this file are in new_count already; cases gained in
+                        # another file take along what one case asserts there
+                        if id(change) not in case_pool.files:
+                            old_count -= min(asserts, case_pool.per_case * lost)
                     elif key in landed:  # a move keeps assertions up to what the destination holds
                         old_count -= min(asserts, landed[key])
                     elif key in old_tests and _bare(key) in landed_bare:  # a test moved into or out of a class
