@@ -43,6 +43,8 @@ def _run(cwd: Path, *args: str, check: bool = True) -> "subprocess.CompletedProc
 
 
 def repo_root(cwd: Path) -> Path:
+    if not Path(cwd).is_dir():
+        raise GitError("not a git repository")
     try:
         proc = _run(cwd, "rev-parse", "--show-toplevel", check=False)
     except GitError as exc:
@@ -160,7 +162,7 @@ def _parse_hunks(lines: List[str]) -> Tuple[List[Tuple[int, str]], List[Tuple[in
 
 def _name_status(root: Path, base: str) -> List[Tuple[str, Optional[str], str]]:
     """Tracked changes as (status, old_path, path), in `git diff` order."""
-    out = _run(root, "diff", "--name-status", "-z", "--find-renames", base).stdout
+    out = _run(root, "diff", "--name-status", "-z", "--no-ext-diff", "--no-textconv", "--find-renames", base).stdout
     fields = out.split("\0")
     entries: List[Tuple[str, Optional[str], str]] = []
     i = 0
@@ -170,14 +172,14 @@ def _name_status(root: Path, base: str) -> List[Tuple[str, Optional[str], str]]:
             entries.append(("R", fields[i + 1], fields[i + 2]))
             i += 3
         else:
-            status = code if code in ("A", "D") else "M"
+            status = code if code in ("A", "D", "T") else "M"
             entries.append((status, None, fields[i + 1]))
             i += 2
     return entries
 
 
 def _diff_sections(root: Path, base: str) -> List[List[str]]:
-    out = _run(root, "diff", "--no-color", "--find-renames", "-U0", base).stdout
+    out = _run(root, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "-U0", base).stdout
     sections: List[List[str]] = []
     for line in out.split("\n"):
         if line.startswith("diff --git "):
@@ -185,6 +187,27 @@ def _diff_sections(root: Path, base: str) -> List[List[str]]:
         elif sections:
             sections[-1].append(line)
     return sections
+
+
+def _type_change(root: Path, base: str, path: str, sections: List[List[str]]) -> FileChange:
+    """A type change (file <-> symlink) is one name-status entry but two patch sections.
+
+    If the path is a regular file now, the old content is gone and the file is new
+    ("A"). Otherwise (now a symlink or similar) it counts as the old file deleted
+    ("D"), so a test replaced by a symlink still shows its removed lines.
+    """
+    def has(section: List[str], marker: str) -> bool:
+        return any(line.startswith(marker) for line in section)
+
+    old_sec = next((sec for sec in sections if has(sec, "deleted file mode")), sections[0])
+    new_sec = next((sec for sec in sections if has(sec, "new file mode")), sections[-1])
+    try:
+        is_regular = stat.S_ISREG(os.lstat(str(root / path)).st_mode)
+    except OSError:
+        is_regular = False
+    if is_regular:
+        return _tracked_change(root, base, "A", None, path, new_sec)
+    return _tracked_change(root, base, "D", None, path, old_sec)
 
 
 def _show(root: Path, base: str, path: str) -> Optional[str]:
@@ -258,12 +281,22 @@ def collect_changes(root: Path, base: str) -> List[FileChange]:
     """Changes of the working tree versus `base`, including untracked files."""
     entries = _name_status(root, base)
     sections = _diff_sections(root, base)
-    if len(entries) != len(sections):
+    changes = []
+    i = 0
+    for status, old_path, path in entries:
+        if i >= len(sections):
+            raise GitError("unexpected git diff output")
+        if status == "T":
+            width = 2 if i + 1 < len(sections) and any(
+                line.startswith(("deleted file mode", "new file mode")) for line in sections[i]
+            ) else 1
+            changes.append(_type_change(root, base, path, sections[i : i + width]))
+            i += width
+        else:
+            changes.append(_tracked_change(root, base, status, old_path, path, sections[i]))
+            i += 1
+    if i != len(sections):
         raise GitError("unexpected git diff output")
-    changes = [
-        _tracked_change(root, base, status, old_path, path, section)
-        for (status, old_path, path), section in zip(entries, sections)
-    ]
     # Untracked files that existed (with the same content) when the baseline was saved
     # are not the agent's work. Limit: a file that was untracked at baseline and has
     # changed since is reported as "A" with all its lines, not diffed against the old

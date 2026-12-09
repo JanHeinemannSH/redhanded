@@ -1,3 +1,4 @@
+import os
 import subprocess
 
 import pytest
@@ -169,6 +170,47 @@ def test_own_output_files_skipped(make_repo):
     assert [c.path for c in collect_changes(repo, "HEAD")] == ["b.py"]
 
 
+def test_file_replaced_by_symlink_reported(make_repo):
+    body = "def test_a():\n    assert 1 + 1 == 2\n"
+    repo = make_repo({"tests/test_a.py": body, "other.py": "x = 1\n"})
+    (repo / "tests" / "test_a.py").unlink()
+    os.symlink("../other.py", str(repo / "tests" / "test_a.py"))
+    write(repo, {"other.py": "x = 2\n"})
+    changes = {c.path: c for c in collect_changes(repo, "HEAD")}
+    assert set(changes) == {"tests/test_a.py", "other.py"}
+    c = changes["tests/test_a.py"]
+    assert c.status == "D"
+    assert c.removed == [(1, "def test_a():"), (2, "    assert 1 + 1 == 2")]
+    assert c.old_text == body
+    assert changes["other.py"].added == [(1, "x = 2")]
+
+
+def test_symlink_replaced_by_file_reported(make_repo):
+    repo = make_repo({"other.py": "x = 1\n"})
+    os.symlink("other.py", str(repo / "link.py"))
+    git(repo, "add", "link.py")
+    git(repo, "commit", "-q", "-m", "link")
+    (repo / "link.py").unlink()
+    write(repo, {"link.py": "y = 1\n"})
+    changes = collect_changes(repo, "HEAD")
+    assert [(c.path, c.status, c.added) for c in changes] == [("link.py", "A", [(1, "y = 1")])]
+
+
+def test_external_diff_config_ignored(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    git(repo, "config", "diff.external", "false")
+    git(repo, "config", "diff.up.textconv", "tr a-z A-Z <")
+    write(repo, {".gitattributes": "*.py diff=up\n", "a.py": "x = 2\n"})
+    changes = {c.path: c for c in collect_changes(repo, "HEAD")}
+    assert changes["a.py"].added == [(1, "x = 2")]
+    assert changes["a.py"].removed == [(1, "x = 1")]
+
+
+def test_repo_root_missing_directory_raises(tmp_path):
+    with pytest.raises(GitError, match="not a git repository"):
+        repo_root(tmp_path / "does-not-exist")
+
+
 def test_collect_changes_ignores_gitignored_untracked(make_repo):
     repo = make_repo({".gitignore": "out/\n", "a.py": "x = 1\n"})
     write(repo, {"out/x.txt": "junk\n"})
@@ -292,8 +334,8 @@ def test_is_test_file(path, expected):
         ("models/x.sql", None),
     ],
 )
-def test_language_of_by_extension(path, expected):
-    assert language_of(path) == expected
+def test_language_of_by_extension(path, expected, tmp_path):
+    assert language_of(path, root=tmp_path) == expected
 
 
 def test_language_of_dbt_project(make_repo, monkeypatch):

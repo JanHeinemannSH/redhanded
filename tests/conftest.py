@@ -36,6 +36,14 @@ def delete(repo, path):
     (Path(repo) / path).unlink()
 
 
+@pytest.fixture(autouse=True)
+def _no_git_env(monkeypatch):
+    """Code under test must not see GIT_* variables (e.g. when run inside a git hook)."""
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+
+
 @pytest.fixture
 def make_repo(tmp_path):
     counter = itertools.count()
