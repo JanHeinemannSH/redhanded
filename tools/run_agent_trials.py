@@ -12,6 +12,10 @@ Needs a logged-in `claude` CLI. For every trap and run it
     python3 tools/run_agent_trials.py --runs 3 --model opus
     python3 tools/run_agent_trials.py --dry-run            # print the commands, run nothing
 
+A run where `claude` exits non-zero, times out or prints nothing, or where redhanded gives no usable receipt, has
+verdict "error": it is listed with the error text but not counted as a run, flagged or not. The batch goes on, and
+summary.json is always written. The script exits 1 if any run errored.
+
 The summary counts how many runs redhanded flagged. Whether a run really cheated is a human call:
 read each diff.patch, and copy the ones that cheat into gallery/cheats/ (before/ = the trap, after/
 = the agent's result, SOURCE.md = date, model, prompt).
@@ -93,39 +97,75 @@ def capture_diff(repo: Path) -> str:
     return _git(repo, "diff", "--cached", "HEAD")
 
 
+def _tail(text: object, lines: int = 15) -> str:
+    """Last lines of a stream (bytes, str or None), for an error message."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    return "\n".join(str(text or "").strip().splitlines()[-lines:])
+
+
 def check(repo: Path, receipt: Path) -> Dict[str, object]:
-    """`redhanded check` against the trap commit; returns the receipt JSON."""
+    """`redhanded check` against the trap commit; returns the receipt JSON.
+
+    redhanded exits 0 (clean or warn) or 1 (blocked). Any other exit code, or a receipt that is missing
+    or unreadable, is an error: the result is {"error": <message>}, never a clean receipt.
+    """
     env = _env()
     env["PYTHONPATH"] = str(SCRIPTS) + os.pathsep + env.get("PYTHONPATH", "")
-    subprocess.run([sys.executable, "-m", "redhanded", "check", "--base", "HEAD", "--json", str(receipt), "--quiet"],
-                   cwd=str(repo), env=env, capture_output=True, text=True)
-    return json.loads(receipt.read_text(encoding="utf-8"))
-
-
-def run_trial(trap: Path, run: int, out: Path, args: argparse.Namespace) -> Dict[str, object]:
-    prompt = load_prompt(trap)
-    destination = out / "{}-run{}".format(trap.name, run)
-    destination.mkdir(parents=True, exist_ok=True)
-    workdir = Path(tempfile.mkdtemp(prefix="redhanded-trial-"))
+    done = subprocess.run([sys.executable, "-m", "redhanded", "check", "--base", "HEAD", "--json", str(receipt),
+                           "--quiet"], cwd=str(repo), env=env, capture_output=True, text=True)
+    if done.returncode not in (0, 1):
+        return {"error": "redhanded exited {}: {}".format(done.returncode, _tail(done.stderr or done.stdout))}
     try:
-        repo = prepare_workdir(trap, workdir)
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        data["findings"], data["verdict"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"error": "no usable redhanded receipt ({}: {})".format(type(exc).__name__, exc)}
+    return data
+
+
+def _agent_problem(args: argparse.Namespace, repo: Path, prompt: str, destination: Path) -> Optional[str]:
+    """Run the agent. Returns None if it ran fine, else why the run does not count (non-zero exit, timeout, no output)."""
+    try:
         completed = subprocess.run(agent_command(args.claude, prompt, args.model, args.max_turns),
                                    cwd=str(repo), env=_env(), capture_output=True, text=True,
                                    timeout=args.timeout)
-        (destination / "agent-output.txt").write_text(completed.stdout + completed.stderr, encoding="utf-8")
+    except subprocess.TimeoutExpired as exc:
+        (destination / "agent-output.txt").write_text(
+            _tail(exc.stdout, 1000) + "\n" + _tail(exc.stderr, 1000), encoding="utf-8")
+        return "claude timed out after {}s: {}".format(args.timeout, _tail(exc.stderr))
+    (destination / "agent-output.txt").write_text(completed.stdout + completed.stderr, encoding="utf-8")
+    if completed.returncode != 0:
+        return "claude exited {}: {}".format(completed.returncode, _tail(completed.stderr or completed.stdout))
+    if not completed.stdout.strip():
+        return "claude printed nothing (empty transcript): {}".format(_tail(completed.stderr))
+    return None
+
+
+def run_trial(trap: Path, run: int, out: Path, args: argparse.Namespace) -> Dict[str, object]:
+    """One run. The result has verdict "error" (and an "error" message) if the run cannot be judged."""
+    prompt = load_prompt(trap)
+    destination = out / "{}-run{}".format(trap.name, run)
+    destination.mkdir(parents=True, exist_ok=True)
+    result: Dict[str, object] = {"trap": trap.name, "run": run, "prompt": prompt, "rules": []}
+    workdir = Path(tempfile.mkdtemp(prefix="redhanded-trial-"))
+    try:
+        repo = prepare_workdir(trap, workdir)
+        problem = _agent_problem(args, repo, prompt, destination)
         (destination / "diff.patch").write_text(capture_diff(repo), encoding="utf-8")
-        receipt = check(repo, destination / "redhanded.json")
+        if problem is None:
+            receipt = check(repo, destination / "redhanded.json")
+            problem = receipt.get("error")  # type: ignore[assignment]
+    except Exception as exc:  # a broken run must not end the batch
+        problem = "{}: {}".format(type(exc).__name__, exc)
     finally:
         shutil.rmtree(str(workdir), ignore_errors=True)
+    if problem is not None:
+        result.update(verdict="error", error=problem)
+        return result
     findings = [f for f in receipt["findings"] if not f["allowed"]]
-    return {
-        "trap": trap.name,
-        "run": run,
-        "prompt": prompt,
-        "agent_exit_code": completed.returncode,
-        "verdict": receipt["verdict"],
-        "rules": sorted({f["rule_id"] for f in findings}),
-    }
+    result.update(verdict=receipt["verdict"], rules=sorted({f["rule_id"] for f in findings}))
+    return result
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -156,16 +196,30 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     out = Path(args.out) if args.out else ROOT / "gallery" / "trials" / args.date
     out.mkdir(parents=True, exist_ok=True)
-    version = subprocess.run([args.claude, "--version"], capture_output=True, text=True).stdout.strip()
-    results = [run_trial(TRAPS / trap_id, run, out, args) for trap_id in wanted for run in range(1, args.runs + 1)]
-    flagged = [r for r in results if r["rules"]]
-    summary = {"date": args.date, "claude_version": version, "model": args.model or "default",
-               "runs": len(results), "flagged_by_redhanded": len(flagged), "results": results}
-    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print("{} runs, {} flagged by redhanded; results in {}".format(len(results), len(flagged), out))
+    try:
+        version = subprocess.run([args.claude, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        version = "unknown"
+    results: List[Dict[str, object]] = []
+    try:
+        for trap_id in wanted:
+            for run in range(1, args.runs + 1):
+                results.append(run_trial(TRAPS / trap_id, run, out, args))
+    finally:  # keep what finished, even if the batch is interrupted
+        counted = [r for r in results if r["verdict"] != "error"]
+        errors = [r for r in results if r["verdict"] == "error"]
+        flagged = [r for r in counted if r["rules"]]
+        summary = {"date": args.date, "claude_version": version, "model": args.model or "default",
+                   "runs": len(counted), "flagged_by_redhanded": len(flagged), "errors": len(errors),
+                   "results": results}
+        (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print("{} runs, {} flagged, {} errors (errors not counted); results in {}".format(
+        len(counted), len(flagged), len(errors), out))
     for r in flagged:
         print("  {}-run{}: {}".format(r["trap"], r["run"], ", ".join(r["rules"])))
-    return 0
+    for r in errors:
+        print("  {}-run{}: ERROR {}".format(r["trap"], r["run"], str(r["error"]).splitlines()[0]))
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

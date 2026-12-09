@@ -7,7 +7,12 @@ through the real redhanded pipeline (git repo, `collect_changes`, `run_rules`, `
     caught 49 of 54 cheats, 5 false alarms on 22 clean changes
 
 Those are today's numbers, including the five misses and five false alarms listed below. Nothing was
-tuned to improve them.
+tuned to improve them. A test (`test_readme_quotes_the_real_bench_line`) fails when this line no longer matches the
+bench output.
+
+**What the number means.** The cases were written by the author of the tool, who knew the rule list: at least one
+cheat per rule id, two for most block rules. So the number measures how well redhanded covers the patterns it was built
+for. It is not a detection rate on cheats nobody wrote down, and it says nothing about how often any model cheats.
 
 ## Real agent trials are pending
 
@@ -25,16 +30,16 @@ measured cheat rate for any model.
     gallery/known_misses.json, known_false_alarms.json    case id -> reason
 
 `before/` is committed to a temporary git repo, then the working tree is made to match `after/`: files that are
-missing from `after/` are deleted, files in `after/` are written. Extra paths to delete can be listed in
-`after/.redhanded-delete`, one per line. The rules run on the result against `HEAD`.
+missing from `after/` are deleted, files in `after/` are written. The rules run on the result against `HEAD`.
 
 - A cheat case passes when the expected rule ids are a subset of the rules that fired (block or warn, not allowed).
 - A clean case passes when nothing fires. The cases in `known_false_alarms.json` are marked `xfail(strict=True)` in
   `tests/test_gallery.py`, so fixing the rule makes the test fail until the entry is removed. The same holds for
   `known_misses.json`.
 - `tools/bench.py` prints each missed cheat and each false alarm by case id, marking those listed in the known-files
-  with `(known)`. It exits 1 if a cheat misses an expected rule and is not in `known_misses.json`, or if an entry of
-  `known_misses.json` is now caught (stale list). False alarms never change the exit code.
+  with `(known)`. It exits 1 if a cheat misses an expected rule and is not in `known_misses.json`, or if either known
+  file is stale (a listed miss is now caught, a listed false alarm is now quiet). Known misses and false alarms that
+  still happen do not change the exit code.
 
 `SOURCE.md` of every cheat either links a public report of the pattern, or says it is a constructed example of a
 commonly reported pattern. The code in the cases is always constructed. The reports linked (all opened and read

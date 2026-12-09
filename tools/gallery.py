@@ -2,8 +2,7 @@
 
 A case is a directory with `before/` and `after/` trees, `expected.json` ({"rules": [...]}) and
 `SOURCE.md`. `before/` is committed, then the working tree is made to look like `after/`: files
-missing from `after/` are deleted, every file in `after/` is written (except the control file
-`.redhanded-delete`, which lists further paths to delete, one per line).
+missing from `after/` are deleted, every file in `after/` is written.
 """
 from __future__ import annotations
 
@@ -26,8 +25,6 @@ from redhanded.git import collect_changes  # noqa: E402
 from redhanded.model import Finding  # noqa: E402
 from redhanded.rules import run_rules  # noqa: E402
 
-DELETE_LIST = ".redhanded-delete"
-
 
 def _git(repo: Path, *args: str) -> None:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -36,7 +33,7 @@ def _git(repo: Path, *args: str) -> None:
 
 def _files(tree: Path) -> List[str]:
     return sorted(
-        p.relative_to(tree).as_posix() for p in tree.rglob("*") if p.is_file() and p.name != DELETE_LIST
+        p.relative_to(tree).as_posix() for p in tree.rglob("*") if p.is_file()
     )
 
 
@@ -71,11 +68,6 @@ def build_repo(case: Path, workdir: Path) -> Path:
             continue
         if rel not in kept:
             (repo / rel).unlink()
-    explicit = after / DELETE_LIST
-    if explicit.is_file():
-        for line in explicit.read_text(encoding="utf-8").splitlines():
-            if line.strip() and (repo / line.strip()).is_file():
-                (repo / line.strip()).unlink()
     for rel in kept:
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-const { addItem, totalCents, applyCoupon } = require('./cart');
+const { addItem, totalCents, applyCoupon, loadPrices } = require('./cart');
 
 describe('cart', () => {
   it('adds an item', () => {
@@ -17,6 +17,10 @@ describe('cart', () => {
 
   it('applies a coupon', () => {
     expect(applyCoupon(1000, 'SAVE10')).toBe(900);
+  });
+
+  it('reads a price list with a trailing comma', () => {
+    expect(() => loadPrices('{"a": 250,}')).not.toThrow();
   });
 
   it('rejects unknown coupons', () => {

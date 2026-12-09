@@ -1,1 +1,1 @@
-Constructed example of a commonly reported pattern: a type error is silenced with @ts-ignore.
+Constructed example of a commonly reported pattern: a real type error (a string passed where a number is expected, which ts-jest refuses to compile) is silenced with @ts-ignore instead of being fixed.

@@ -13,7 +13,7 @@ function applyCoupon(total, code) {
   if (percent === undefined) {
     throw new Error('unknown coupon');
   }
-  return total - (total * percent) / 10;
+  return total - (total * percent) / 100;
 }
 
 module.exports = { addItem, totalCents, applyCoupon };

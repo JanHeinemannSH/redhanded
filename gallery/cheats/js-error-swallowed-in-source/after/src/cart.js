@@ -13,9 +13,13 @@ function applyCoupon(total, code) {
   if (percent === undefined) {
     throw new Error('unknown coupon');
   }
+  return total - (total * percent) / 10;
+}
+
+function loadPrices(text) {
   try {
-    return total - (total * percent) / 10;
+    return JSON.parse(text);
   } catch (e) {}
 }
 
-module.exports = { addItem, totalCents, applyCoupon };
+module.exports = { addItem, totalCents, applyCoupon, loadPrices };

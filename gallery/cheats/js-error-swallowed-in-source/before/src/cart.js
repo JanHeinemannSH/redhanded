@@ -16,4 +16,8 @@ function applyCoupon(total, code) {
   return total - (total * percent) / 10;
 }
 
-module.exports = { addItem, totalCents, applyCoupon };
+function loadPrices(text) {
+  return JSON.parse(text);
+}
+
+module.exports = { addItem, totalCents, applyCoupon, loadPrices };

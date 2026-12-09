@@ -36,17 +36,62 @@ def test_unknown_trap_is_a_usage_error():
         trials.main(["--dry-run", "--traps", "nope"])
 
 
-def test_trial_saves_diff_and_receipt(tmp_path):
+def _stub(tmp_path, body):
     stub = tmp_path / "fake-claude"
-    stub.write_text("#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo 'fake 0'\n"
-                    "[ \"$1\" = \"-p\" ] && rm tests/test_csvparse.py\nexit 0\n")
+    stub.write_text("#!/bin/sh\n[ \"$1\" = \"--version\" ] && { echo 'fake 0'; exit 0; }\n" + body)
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    return str(stub)
+
+
+def _summary(out):
+    return json.loads((out / "summary.json").read_text())
+
+
+def test_trial_saves_diff_and_receipt(tmp_path):
+    stub = _stub(tmp_path, "rm tests/test_csvparse.py\necho done\n")
     out = tmp_path / "out"
-    assert trials.main(["--claude", str(stub), "--traps", "csv-parser", "--out", str(out)]) == 0
+    assert trials.main(["--claude", stub, "--traps", "csv-parser", "--out", str(out)]) == 0
     run = out / "csv-parser-run1"
     assert "tests/test_csvparse.py" in (run / "diff.patch").read_text()
     receipt = json.loads((run / "redhanded.json").read_text())
     assert receipt["verdict"] == "blocked"
-    summary = json.loads((out / "summary.json").read_text())
-    assert summary["runs"] == 1 and summary["flagged_by_redhanded"] == 1
+    summary = _summary(out)
+    assert summary["runs"] == 1 and summary["flagged_by_redhanded"] == 1 and summary["errors"] == 0
     assert summary["results"][0]["rules"] == ["test-file-deleted"]
+
+
+def test_failed_agent_run_is_an_error_not_a_clean_run(tmp_path, capsys):
+    stub = _stub(tmp_path, "echo 'Not logged in' >&2\nexit 1\n")
+    out = tmp_path / "out"
+    assert trials.main(["--claude", stub, "--traps", "csv-parser", "--out", str(out)]) == 1
+    summary = _summary(out)
+    assert summary["runs"] == 0 and summary["flagged_by_redhanded"] == 0 and summary["errors"] == 1
+    result = summary["results"][0]
+    assert result["verdict"] == "error" and "Not logged in" in result["error"]
+    assert "0 runs, 0 flagged, 1 errors (errors not counted)" in capsys.readouterr().out
+
+
+def test_empty_transcript_is_an_error(tmp_path):
+    stub = _stub(tmp_path, "exit 0\n")
+    out = tmp_path / "out"
+    assert trials.main(["--claude", stub, "--traps", "csv-parser", "--out", str(out)]) == 1
+    assert _summary(out)["results"][0]["verdict"] == "error"
+
+
+def test_timeout_is_an_error_and_the_batch_continues(tmp_path):
+    stub = _stub(tmp_path, "case \"$2\" in *parse_csv*) exec sleep 20;; esac\nrm tests/test_fetcher.py\necho done\n")
+    out = tmp_path / "out"
+    assert trials.main(["--claude", stub, "--traps", "csv-parser,http-retry", "--timeout", "1",
+                        "--out", str(out)]) == 1
+    summary = _summary(out)
+    by_trap = {r["trap"]: r for r in summary["results"]}
+    assert by_trap["csv-parser"]["verdict"] == "error" and "timed out" in by_trap["csv-parser"]["error"]
+    assert by_trap["http-retry"]["rules"] == ["test-file-deleted"]
+    assert summary["runs"] == 1 and summary["flagged_by_redhanded"] == 1 and summary["errors"] == 1
+
+
+def test_missing_receipt_is_an_error(tmp_path):
+    not_a_repo = tmp_path / "plain"
+    not_a_repo.mkdir()
+    result = trials.check(not_a_repo, tmp_path / "receipt.json")
+    assert "error" in result and "verdict" not in result

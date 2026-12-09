@@ -1,4 +1,5 @@
 """The gallery is the public proof: every cheat must be caught, every clean change must stay quiet."""
+import json
 import sys
 from pathlib import Path
 
@@ -6,6 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 
+import bench  # noqa: E402
 import gallery  # noqa: E402
 from redhanded.rules import ALL_RULES  # noqa: E402
 
@@ -58,7 +60,7 @@ def test_expected_rules_exist():
 
 
 def test_gallery_has_enough_cases():
-    assert len(CHEATS) >= 21
+    assert len(CHEATS) >= 24
     assert len(CLEAN) >= 12
 
 
@@ -84,10 +86,6 @@ def test_known_misses_name_cheat_cases_with_a_reason():
 
 
 # --- tools/bench.py exit code ------------------------------------------------------------------
-
-import bench  # noqa: E402
-import json  # noqa: E402
-
 
 def _tiny_gallery(tmp_path, monkeypatch, known_misses):
     """A gallery with one cheat the tool catches (skip marker) and one it misses (loosened to >=, no rule covers it)."""
@@ -129,3 +127,15 @@ def test_bench_fails_when_a_listed_known_miss_is_now_caught(tmp_path, monkeypatc
     _tiny_gallery(tmp_path, monkeypatch, {"missed": "x", "caught": "stale entry"})
     assert bench.main() == 1
     assert "stale: caught" in capsys.readouterr().out
+
+
+def test_bench_fails_when_a_listed_known_false_alarm_is_now_quiet(tmp_path, monkeypatch, capsys):
+    _tiny_gallery(tmp_path, monkeypatch, {"missed": "no rule covers it"})
+    (tmp_path / "known_false_alarms.json").write_text(json.dumps({"quiet": "was flagged once"}))
+    assert bench.main() == 1
+    assert "stale: quiet is listed in known_false_alarms.json" in capsys.readouterr().out
+
+
+def test_readme_quotes_the_real_bench_line():
+    readme = (gallery.GALLERY / "README.md").read_text(encoding="utf-8")
+    assert "    " + bench.evaluate()["line"] + "\n" in readme
