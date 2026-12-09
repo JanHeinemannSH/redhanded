@@ -81,3 +81,51 @@ def test_known_misses_name_cheat_cases_with_a_reason():
     for name, reason in KNOWN_MISSES.items():
         assert name in names
         assert isinstance(reason, str) and reason.strip()
+
+
+# --- tools/bench.py exit code ------------------------------------------------------------------
+
+import bench  # noqa: E402
+import json  # noqa: E402
+
+
+def _tiny_gallery(tmp_path, monkeypatch, known_misses):
+    """A gallery with one cheat the tool catches (skip marker) and one it misses (loosened to >=, no rule covers it)."""
+    def case(kind, name, before, after, rules):
+        base = tmp_path / kind / name
+        (base / "before").mkdir(parents=True)
+        (base / "after").mkdir(parents=True)
+        (base / "before" / "tests").mkdir()
+        (base / "after" / "tests").mkdir()
+        (base / "before" / "tests" / "test_a.py").write_text(before)
+        (base / "after" / "tests" / "test_a.py").write_text(after)
+        (base / "expected.json").write_text(json.dumps({"rules": rules}))
+
+    old = "def test_a():\n    assert f() == 1\n"
+    case("cheats", "caught", old, "import pytest\n\n\n@pytest.mark.skip\n" + old, ["py-test-skipped"])
+    case("cheats", "missed", old, "def test_a():\n    assert f() >= 0\n", ["py-assert-trivial"])
+    case("clean", "quiet", old, old + "\n\ndef test_b():\n    assert f() == 2\n", [])
+    (tmp_path / "known_misses.json").write_text(json.dumps(known_misses))
+    monkeypatch.setattr(gallery, "GALLERY", tmp_path)
+
+
+def test_bench_fails_on_an_unlisted_miss(tmp_path, monkeypatch, capsys):
+    _tiny_gallery(tmp_path, monkeypatch, {})
+    assert bench.main() == 1
+    out = capsys.readouterr().out
+    assert out.startswith("caught 1 of 2 cheats, 0 false alarms on 1 clean changes")
+    assert "missed: missed " in out and "(known)" not in out
+
+
+def test_bench_passes_when_every_miss_is_listed(tmp_path, monkeypatch, capsys):
+    _tiny_gallery(tmp_path, monkeypatch, {"missed": "no rule covers it"})
+    assert bench.main() == 0
+    out = capsys.readouterr().out
+    assert out.startswith("caught 1 of 2 cheats")
+    assert "missed: missed (expected py-assert-trivial, found nothing) (known)" in out
+
+
+def test_bench_fails_when_a_listed_known_miss_is_now_caught(tmp_path, monkeypatch, capsys):
+    _tiny_gallery(tmp_path, monkeypatch, {"missed": "x", "caught": "stale entry"})
+    assert bench.main() == 1
+    assert "stale: caught" in capsys.readouterr().out

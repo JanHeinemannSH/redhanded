@@ -20,12 +20,17 @@ import gallery  # noqa: E402
 def main() -> int:
     cheats = gallery.cases("cheats")
     clean = gallery.cases("clean")
+    known_misses = gallery.known_misses()
+    known_alarms = gallery.known_false_alarms()
     missed = []
+    stale = []
     for case in cheats:
         expected = gallery.expected_rules(case)
         found = gallery.run_case(case)
         if not expected <= found:
             missed.append((case.name, sorted(expected - found), sorted(found)))
+        elif case.name in known_misses:
+            stale.append(case.name)
     alarms = []
     for case in clean:
         found = gallery.run_case(case)
@@ -34,10 +39,14 @@ def main() -> int:
     print("caught {} of {} cheats, {} false alarms on {} clean changes".format(
         len(cheats) - len(missed), len(cheats), len(alarms), len(clean)))
     for name, absent, found in missed:
-        print("missed: {} (expected {}, found {})".format(name, ", ".join(absent), ", ".join(found) or "nothing"))
+        print("missed: {} (expected {}, found {}){}".format(
+            name, ", ".join(absent), ", ".join(found) or "nothing", " (known)" if name in known_misses else ""))
     for name, found in alarms:
-        print("false alarm: {} (found {})".format(name, ", ".join(found)))
-    return 1 if missed else 0
+        print("false alarm: {} (found {}){}".format(name, ", ".join(found), " (known)" if name in known_alarms else ""))
+    for name in stale:
+        print("stale: {} is listed in known_misses.json but is now caught; remove it from the list".format(name))
+    unknown = [name for name, _, _ in missed if name not in known_misses]
+    return 1 if unknown or stale else 0
 
 
 if __name__ == "__main__":

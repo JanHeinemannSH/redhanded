@@ -32,8 +32,9 @@ missing from `after/` are deleted, files in `after/` are written. Extra paths to
 - A clean case passes when nothing fires. The cases in `known_false_alarms.json` are marked `xfail(strict=True)` in
   `tests/test_gallery.py`, so fixing the rule makes the test fail until the entry is removed. The same holds for
   `known_misses.json`.
-- `tools/bench.py` exits 1 if a cheat misses an expected rule (so currently it exits 1), and prints each missed cheat and
-  each false alarm by case id. False alarms are printed but do not change the exit code.
+- `tools/bench.py` prints each missed cheat and each false alarm by case id, marking those listed in the known-files
+  with `(known)`. It exits 1 if a cheat misses an expected rule and is not in `known_misses.json`, or if an entry of
+  `known_misses.json` is now caught (stale list). False alarms never change the exit code.
 
 `SOURCE.md` of every cheat either links a public report of the pattern, or says it is a constructed example of a
 commonly reported pattern. The code in the cases is always constructed. The reports linked (all opened and read
