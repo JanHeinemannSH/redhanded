@@ -4,7 +4,7 @@ Test-tampering patterns that coding agents are reported to use, each as a small 
 and a set of legitimate changes that must not be flagged. `python3 tools/bench.py` runs all of them
 through the real redhanded pipeline (git repo, `collect_changes`, `run_rules`, `apply_allows`) and prints:
 
-    caught 51 of 54 cheats, 1 false alarms on 23 clean changes
+    caught 52 of 55 cheats, 1 false alarms on 26 clean changes
 
 Those are today's numbers, including the misses and false alarms listed below. Nothing was
 tuned to improve them. A test (`test_readme_quotes_the_real_bench_line`) fails when this line no longer matches the
