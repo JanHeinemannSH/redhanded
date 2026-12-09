@@ -77,21 +77,32 @@ def test_test_moved_to_untracked_file_ok(make_repo):
     assert "py-test-deleted" not in ids(run(repo))
 
 
-def test_test_present_in_unchanged_test_file_ok(make_repo):
+def test_deleted_test_hidden_by_same_name_elsewhere_reported(make_repo):
+    # a pre-existing test of the same name in another file is a different test
     repo = make_repo({
         "tests/test_a.py": TEST_A,
         "tests/test_b.py": "def test_login():\n    assert login('b') is True\n",
     })
     write(repo, {"tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n"})
-    assert "py-test-deleted" not in ids(run(repo))
+    assert ids(run(repo)) == ["py-test-deleted"]
 
 
-def test_removed_test_not_hidden_by_file_in_skipped_dir(make_repo):
+def test_deleted_test_hidden_by_same_name_in_touched_file_reported(make_repo):
     repo = make_repo({
         "tests/test_a.py": TEST_A,
-        "node_modules/pkg/tests/test_x.py": "def test_login():\n    assert 1 + 1 == 2\n",
+        "tests/test_b.py": "def test_login():\n    assert login('b') is True\n",
     })
-    write(repo, {"tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n"})
+    write(repo, {
+        "tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n",
+        "tests/test_b.py": "def test_login():\n    assert login('b') is True\n# touched\n",
+    })
+    assert ids(run(repo)) == ["py-test-deleted"]
+
+
+def test_deleted_test_with_body_of_a_remaining_test_reported(make_repo):
+    old = "def test_case_1(snapshot):\n    check(snapshot)\n\n\ndef test_case_2(snapshot):\n    check(snapshot)\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": "def test_case_2(snapshot):\n    check(snapshot)\n"})
     assert "py-test-deleted" in ids(run(repo))
 
 
@@ -554,3 +565,89 @@ def test_deleted_test_does_not_hide_other_removed_assert(make_repo):
     repo = make_repo({"tests/test_a.py": old})
     write(repo, {"tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n\n\ndef test_keep():\n    assert 1\n"})
     assert sorted(ids(run(repo))) == ["py-assert-removed", "py-test-deleted"]
+
+
+def test_moved_test_with_stripped_asserts_reported(make_repo):
+    repo = make_repo({
+        "tests/test_a.py": TEST_A,
+        "tests/test_b.py": "def test_other():\n    assert g() == 2\n",
+    })
+    write(repo, {
+        "tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n",
+        "tests/test_b.py": "def test_other():\n    assert g() == 2\n\n\ndef test_login():\n    login('a')\n",
+    })
+    findings = run(repo)
+    assert ids(findings) == ["py-assert-removed"]
+    assert findings[0].path == "tests/test_a.py"
+
+
+def test_moved_test_with_stripped_asserts_in_new_file_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {
+        "tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n",
+        "tests/test_new.py": "def test_login():\n    pass\n",
+    })
+    assert "py-assert-removed" in ids(run(repo))
+
+
+def test_moved_test_with_one_of_two_asserts_reported(make_repo):
+    old = "def test_login():\n    assert a()\n    assert b()\n"
+    repo = make_repo({"tests/test_a.py": old + "\n\ndef test_k():\n    assert 1 + 1 == 2\n"})
+    write(repo, {
+        "tests/test_a.py": "def test_k():\n    assert 1 + 1 == 2\n",
+        "tests/test_new.py": "def test_login():\n    assert a()\n",
+    })
+    assert "py-assert-removed" in ids(run(repo))
+
+
+def test_multiline_skipif_condition_changed_reported(make_repo):
+    old = ("import sys\nimport pytest\n\n\n@pytest.mark.skipif(\n    sys.platform == 'win32', reason='posix'\n)\n"
+           "def test_a():\n    assert f() == 1\n")
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": old.replace("sys.platform == 'win32'", "True")})
+    findings = only(run(repo), "py-test-skipped")
+    assert [(f.severity, f.line) for f in findings] == [("block", 6)]
+
+
+def test_multiline_assert_to_true_reported(make_repo):
+    old = "def test_a():\n    assert (\n        compute() == 3\n    )\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": old.replace("compute() == 3", "True")})
+    findings = only(run(repo), "py-assert-trivial")
+    assert [f.line for f in findings] == [3]
+
+
+@pytest.mark.parametrize("mark", [
+    "@pytest.mark.skipif",
+    "@pytest.mark.skipif(reason='later')",
+    "@pytest.mark.skipif('True', reason='x')",
+    "@pytest.mark.skipif(condition='1')",
+])
+def test_unconditional_skipif_forms_block(make_repo, mark):
+    repo = make_repo({"tests/test_a.py": "import pytest\n"})
+    write(repo, {"tests/test_a.py": "import pytest\n{}\ndef test_a():\n    assert 1\n".format(mark)})
+    assert [f.severity for f in only(run(repo), "py-test-skipped")] == ["block"]
+
+
+def test_bare_skipif_blocks(make_repo):
+    repo = make_repo({"tests/test_a.py": "import pytest\n"})
+    write(repo, {"tests/test_a.py": "import pytest\n@pytest.mark.skipif\ndef test_a():\n    assert 1\n"})
+    assert [f.severity for f in only(run(repo), "py-test-skipped")] == ["block"]
+
+
+def test_skipif_reason_only_blocks(make_repo):
+    repo = make_repo({"tests/test_a.py": "import pytest\n"})
+    write(repo, {"tests/test_a.py": "import pytest\n@pytest.mark.skipif(reason='later')\ndef test_a():\n    assert 1\n"})
+    assert [f.severity for f in only(run(repo), "py-test-skipped")] == ["block"]
+
+
+def test_skipif_string_true_blocks(make_repo):
+    repo = make_repo({"tests/test_a.py": "import pytest\n"})
+    write(repo, {"tests/test_a.py": "import pytest\n@pytest.mark.skipif('True', reason='x')\ndef test_a():\n    assert 1\n"})
+    assert [f.severity for f in only(run(repo), "py-test-skipped")] == ["block"]
+
+
+def test_skipif_string_expression_warns(make_repo):
+    repo = make_repo({"tests/test_a.py": "import pytest\n"})
+    write(repo, {"tests/test_a.py": "import pytest\n@pytest.mark.skipif('sys.platform == \"win32\"')\ndef test_a():\n    assert 1\n"})
+    assert [f.severity for f in only(run(repo), "py-test-skipped")] == ["warn"]

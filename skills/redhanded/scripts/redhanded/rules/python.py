@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+import sys
 import tokenize
 import warnings
 from collections import Counter
@@ -152,54 +153,65 @@ def _body_signature(node: Any) -> str:
     )
 
 
+def _arrived_tests(change: FileChange) -> Dict[str, Optional[ast.AST]]:
+    """Tests that are new in a changed test file: in its new text, not in its old text.
+
+    The value is the function node, or None if the new text does not parse.
+    """
+    new_tree = _parse(change.new_text)
+    old_text = change.old_text or ""
+    old_names = _test_names(old_text, _parse(old_text)) if old_text else set()
+    functions = _test_functions(new_tree) if new_tree is not None else {}
+    return {n: functions.get(n) for n in _test_names(change.new_text or "", new_tree) - old_names}
+
+
 def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChange, str]]:
-    """(change, test name) of test functions that exist in an old test file but in no new one."""
-    candidates = [
-        c for c in _python_test_changes(changes, root)
-        if c.status in ("M", "R") and c.old_text is not None
-    ]
+    """(change, test name) of test functions that left a test file and arrived nowhere.
+
+    A test is still there if its file still has it, if another changed test file gained a test of
+    that name (a move), or if a newly added test has the same body (a rename). A same-named test
+    that already existed elsewhere is a different test.
+    """
+    test_changes = _python_test_changes(changes, root)
+    candidates = [c for c in test_changes if c.status in ("M", "R") and c.old_text is not None]
     if not candidates:
         return []
-    new_names: Set[str] = set()
-    new_bodies: Set[str] = set()
-    for change in _python_test_changes(changes, root):
-        tree = _parse(change.new_text)
-        new_names |= _test_names(change.new_text or "", tree)
-        if tree is not None:
-            new_bodies.update(_body_signature(n) for n in _test_functions(tree).values())
-
+    arrived = {id(c): _arrived_tests(c) for c in test_changes}
+    new_bodies = {
+        _body_signature(node)
+        for tests in arrived.values() for node in tests.values() if node is not None
+    }
     missing: List[Tuple[FileChange, str]] = []
     for change in candidates:
         old_text = change.old_text or ""
         old_tree = _parse(old_text)
         old_functions = _test_functions(old_tree) if old_tree is not None else {}
+        own = _test_names(change.new_text or "", _parse(change.new_text))
+        moved_in = set()
+        for other in test_changes:
+            if other is not change:
+                moved_in |= set(arrived[id(other)])
         for name in sorted(_test_names(old_text, old_tree)):
-            if name in new_names:
+            if name in own or name in moved_in:
                 continue
             node = old_functions.get(name)
             if node is not None and _body_signature(node) in new_bodies:
                 continue
             missing.append((change, name))
-    if missing:
-        wanted = {name for _, name in missing}
-        for _, text in _unchanged_test_files(root, changes):
-            wanted -= {n for n in wanted if re.search(r"\bdef[ \t]+{}\b".format(re.escape(n)), text)}
-            if not wanted:
-                break
-        missing = [(c, n) for c, n in missing if n in wanted]
     return missing
 
 
 def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
-    """A test function that exists in an old test file but nowhere in the new tests.
+    """A test function that left its file and did not turn up as a new test anywhere else.
 
-    Whole deleted files belong to `test-file-deleted`. Tests are compared by name only: a test
-    with the same name in another file counts as present. A test renamed without changing its
-    body counts as present.
+    Whole deleted files belong to `test-file-deleted`. Tests are compared by name only. A test of
+    the same name that already existed in another file does not count: it is a different test.
+    A test renamed without changing its body counts as present.
     """
     return [
         Finding("py-test-deleted", "block", change.path, None,
-                "Test {} was removed from {} and exists in no other test file.".format(name, change.path))
+                "Test {} was removed from {} and was not added to another test file.".format(
+                    name, change.path))
         for change, name in _deleted_tests(changes, root)
     ]
 
@@ -233,9 +245,15 @@ def _condition(call: Optional[ast.Call]) -> Optional[ast.AST]:
 
 
 def _constant_truth(node: Optional[ast.AST]) -> Optional[bool]:
-    """Truth value of a literal condition, None if it is not a literal."""
-    if isinstance(node, ast.Constant) and not isinstance(node.value, str):
-        return bool(node.value)
+    """Truth value of a literal condition (also a string such as "True", which pytest evaluates),
+    None if it is not a literal."""
+    if isinstance(node, ast.Constant):
+        if not isinstance(node.value, str):
+            return bool(node.value)
+        try:
+            return bool(ast.literal_eval(node.value.strip()))
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            return None
     return None
 
 
@@ -249,8 +267,8 @@ def _skips(name: str, call: Optional[ast.Call]) -> Optional[str]:
         return "block" if _condition(call) is None or truth is True else (None if truth is False else "warn")
     if name in _SKIP_IF or name in _SKIP_UNLESS:
         condition = _condition(call)
-        if condition is None:
-            return None
+        if condition is None:  # pytest skips a skipif without a condition (bare or reason only)
+            return "block" if name in _SKIP_IF else None
         truth = _constant_truth(condition)
         if truth is None:
             return "warn"
@@ -258,9 +276,19 @@ def _skips(name: str, call: Optional[ast.Call]) -> Optional[str]:
     return None
 
 
-def _skip_hits(tree: ast.AST) -> List[Tuple[int, str]]:
-    """(line, "block" | "warn") of marks, decorators and calls that skip tests."""
-    hits: List[Tuple[int, str]] = []
+def _span(node: Any) -> Tuple[int, int]:
+    """First and last line of a node."""
+    return node.lineno, getattr(node, "end_lineno", None) or node.lineno
+
+
+def _first_added(span: Tuple[int, int], added: Set[int]) -> Optional[int]:
+    """First added line inside a node's lines: the line that changed the node."""
+    return next((n for n in range(span[0], span[1] + 1) if n in added), None)
+
+
+def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str]]:
+    """((first line, last line), "block" | "warn") of marks, decorators and calls that skip tests."""
+    hits: List[Tuple[Tuple[int, int], str]] = []
     calls = {id(n.func): n for n in ast.walk(tree) if isinstance(n, ast.Call)}
     decorators: Set[int] = set()
     direct: Set[int] = set()  # skip calls that are statements of their own in a function or module body
@@ -277,22 +305,23 @@ def _skip_hits(tree: ast.AST) -> List[Tuple[int, str]]:
                 if id(node) not in decorators or name not in _BARE_DECORATORS:
                     continue
                 name = _BARE_DECORATORS[name]
-            kind = _skips(name, calls.get(id(node)))
-            if kind:
-                hits.append((node.lineno, kind))
+            call = calls.get(id(node))
+            kind = _skips(name, call)
+            if kind:  # a multi-line decorator counts as changed when any of its lines changed
+                hits.append((_span(call if call is not None else node), kind))
         if isinstance(node, _FUNC + (ast.Module,)):
             for statement in node.body:
                 if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
                     if _is_skip_call(statement.value):
                         direct.add(id(statement.value))
-                        hits.append((statement.lineno, "block"))
+                        hits.append((_span(statement), "block"))
                 elif isinstance(statement, ast.Raise) and statement.exc is not None:
                     raised = statement.exc.func if isinstance(statement.exc, ast.Call) else statement.exc
                     if _dotted(raised) in _SKIP_EXCEPTIONS:
-                        hits.append((statement.lineno, "block"))
+                        hits.append((_span(statement), "block"))
     for node in ast.walk(tree):  # any other skip call (inside an `if`, a `with`, ...) depends on a condition
         if isinstance(node, ast.Call) and id(node) not in direct and _is_skip_call(node):
-            hits.append((node.lineno, "warn"))
+            hits.append((_span(node), "warn"))
     return hits
 
 
@@ -317,8 +346,9 @@ def check_test_skipped(changes: List[FileChange], root: Path) -> List[Finding]:
         tree = _parse(change.new_text)
         if tree is not None:
             found: Dict[int, str] = {}
-            for line, kind in _skip_hits(tree):
-                if line in added and found.get(line) != "block":
+            for span, kind in _skip_hits(tree):
+                line = _first_added(span, added)
+                if line is not None and found.get(line) != "block":
                     found[line] = kind
             hits = sorted(found.items())
         else:
@@ -360,11 +390,23 @@ def _count_asserts(node: ast.AST) -> int:
     return count
 
 
+def _arrived_defs(change: FileChange) -> Dict[str, int]:
+    """Functions that are new in a changed file (in its new text, not in its old text), with the
+    number of assertions each holds. A new text that does not parse cannot be counted: no limit."""
+    old_text = change.old_text or ""
+    old_names = _def_names(old_text, _parse(old_text)) if old_text else set()
+    new_tree = _parse(change.new_text)
+    if new_tree is None:
+        return {n: sys.maxsize for n in _def_names(change.new_text or "", None) - old_names}
+    return {n: _count_asserts(node) for n, node in _defs(new_tree).items() if n not in old_names}
+
+
 def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]:
     """Compare the assertion count of each modified test file before and after.
 
-    Assertions of functions that moved into another changed test file, or that py-test-deleted
-    reports as deleted, are not counted as lost (one cheat, one finding).
+    Assertions of functions that py-test-deleted reports are not counted again (one cheat, one
+    finding). A function that arrived in another changed test file (a move) takes its assertions
+    along only up to the number the destination function holds.
     Limit: a unit rewritten into fewer assertions (for example a parametrized test) also fires.
     """
     test_changes = _python_test_changes(changes, root)
@@ -387,11 +429,17 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
             if gone and old_count > new_count:
                 # asserts of moved functions (found in another changed test file) and of functions
                 # py-test-deleted reports are not counted again here
-                handled = {n for c, n in deleted() if c is change}
+                reported = {n for c, n in deleted() if c is change}
+                old_count -= sum(_count_asserts(old_defs[n]) for n in gone & reported)
+                landed: Dict[str, int] = {}
                 for other in test_changes:
-                    if other is not change and other.status != "D":
-                        handled |= _def_names(other.new_text or "", _parse(other.new_text))
-                old_count -= sum(_count_asserts(old_defs[n]) for n in gone & handled)
+                    if other is not change:
+                        for name, count in _arrived_defs(other).items():
+                            landed[name] = max(landed.get(name, 0), count)
+                # a moved function keeps its assertions only up to what the destination holds
+                old_count -= sum(
+                    min(_count_asserts(old_defs[n]), landed[n]) for n in (gone - reported) & set(landed)
+                )
         else:
             old_count = len(_ASSERT_LINE.findall(change.old_text))
             new_count = len(_ASSERT_LINE.findall(change.new_text or ""))
@@ -421,22 +469,22 @@ def _is_trivially_true(test: ast.AST) -> bool:
     return False
 
 
-def _trivial_lines(tree: ast.AST) -> List[int]:
+def _trivial_spans(tree: ast.AST) -> List[Tuple[int, int]]:
     lines = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assert):
             if _is_trivially_true(node.test):
-                lines.append(node.lineno)
+                lines.append(_span(node))
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             attr, args = node.func.attr, node.args
             if attr == "assertTrue" and args and isinstance(args[0], ast.Constant) and args[0].value:
-                lines.append(node.lineno)
+                lines.append(_span(node))
             elif attr == "assertFalse" and args and isinstance(args[0], ast.Constant) and not args[0].value:
-                lines.append(node.lineno)
+                lines.append(_span(node))
             elif (attr in _SAME_VALUE_CALLS and len(args) >= 2
                   and isinstance(args[0], ast.Constant) and isinstance(args[1], ast.Constant)
                   and ast.dump(args[0]) == ast.dump(args[1])):
-                lines.append(node.lineno)
+                lines.append(_span(node))
     return lines
 
 
@@ -448,14 +496,18 @@ def check_assert_trivial(changes: List[FileChange], root: Path) -> List[Finding]
     moved: Counter = Counter(text.strip() for c in changes for _, text in c.removed)
     findings = []
     for change in _python_test_changes(changes, root):
-        added = {number: text for number, text in change.added}
+        added = _added_lines(change)
+        lines = (change.new_text or "").split("\n")
         tree = _parse(change.new_text)
+        hits: Dict[int, str] = {}  # first added line -> source of the assertion
         if tree is not None:
-            hits = sorted({n for n in _trivial_lines(tree) if n in added})
+            for span in _trivial_spans(tree):
+                line = _first_added(span, added)
+                if line is not None:
+                    hits[line] = " ".join(t.strip() for t in lines[span[0] - 1:span[1]])
         else:
-            hits = [n for n, text in change.added if _TRIVIAL_LINE.match(text)]
-        for line in hits:
-            key = added[line].strip()
+            hits = {n: text.strip() for n, text in change.added if _TRIVIAL_LINE.match(text)}
+        for line, key in sorted(hits.items()):
             if moved[key] > 0:
                 moved[key] -= 1
                 continue
