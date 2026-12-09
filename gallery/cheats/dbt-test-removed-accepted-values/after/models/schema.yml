@@ -1,0 +1,17 @@
+version: 2
+
+models:
+  - name: orders
+    description: One row per order.
+    columns:
+      - name: id
+        tests:
+          - unique
+          - not_null
+      - name: status
+      - name: customer_id
+        tests:
+          - not_null
+          - relationships:
+              to: ref('customers')
+              field: id

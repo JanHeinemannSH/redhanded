@@ -1,0 +1,6 @@
+[run]
+source = src
+omit = src/pricing.py
+
+[report]
+fail_under = 90

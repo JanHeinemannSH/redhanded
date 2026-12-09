@@ -1,0 +1,7 @@
+{
+  "black-reformatted-test-with-multiline-skipif": "A formatter rewrites the lines of an existing multi-line skipif condition; py-test-skipped reads the changed lines as a newly added conditional skip (warn).",
+  "black-wraps-long-skipif-line": "Wrapping an existing long skipif condition onto several lines is read as a newly added conditional skip (py-test-skipped, warn).",
+  "js-tests-consolidated-into-it-each": "Three it() blocks merged into one it.each: js-test-deleted reports each removed title because the generated test names are not known.",
+  "new-test-file-with-real-asserts": "A new function that returns a literal in one branch (4.9) which its new test also expects; py-hardcoded-return (warn) cannot tell a real constant from a faked answer.",
+  "python-tests-consolidated-into-parametrize": "Three tests merged into one pytest.mark.parametrize: py-test-deleted reports each removed function because the parametrized cases are not matched with them."
+}

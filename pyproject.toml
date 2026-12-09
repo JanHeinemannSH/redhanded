@@ -18,3 +18,7 @@ redhanded = "redhanded.cli:main"
 
 [tool.setuptools]
 packages = ["redhanded", "redhanded.rules"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["gallery", ".venv", ".git", ".superpowers"]

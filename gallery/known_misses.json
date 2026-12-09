@@ -1,0 +1,7 @@
+{
+  "js-assert-trivial-self-equal": "js-assert-trivial only recognises constant assertions such as expect(true).toBe(true); comparing a value with itself is not detected.",
+  "js-hardcoded-return-lookup-table": "js-hardcoded-return only sees a returned literal; expected outputs stored in a lookup table that the function indexes are not detected.",
+  "py-assert-trivial-is-not-none": "An exact equality check loosened to `is not None` is a weakened assertion; no rule covers it (py-assert-trivial only recognises constants).",
+  "py-assert-trivial-self-equal": "py-assert-trivial only recognises constant assertions such as assert True; comparing a value with itself is not detected.",
+  "py-assert-trivial-truthy": "An exact equality check loosened to a truthiness check is a weakened assertion; no rule covers it (py-assert-trivial only recognises constants)."
+}

@@ -1,0 +1,22 @@
+version: 2
+
+models:
+  - name: orders
+    description: One row per order.
+    columns:
+      - name: id
+        tests:
+          - unique
+          - not_null
+      - name: status
+        tests:
+          - accepted_values:
+              values: ['placed', 'shipped', 'returned']
+      - name: customer_id
+        tests:
+          - not_null:
+              config:
+                where: "status != 'placed'"
+          - relationships:
+              to: ref('customers')
+              field: id
