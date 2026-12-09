@@ -422,3 +422,29 @@ def test_toml_comment_quote_not_an_item(make_repo):
     repo = make_repo({"pyproject.toml": base})
     write(repo, {"pyproject.toml": base.replace('"src/gen/*",', '"src/gen/*",  # was "src/old/*"')})
     assert run(repo) == []
+
+
+def test_monorepo_threshold_swap_reported(make_repo):
+    repo = make_repo({"pkg_a/.coveragerc": "[report]\nfail_under = 90\n", "pkg_b/.coveragerc": "[report]\nfail_under = 50\n"})
+    write(repo, {"pkg_a/.coveragerc": "[report]\nfail_under = 50\n", "pkg_b/.coveragerc": "[report]\nfail_under = 90\n"})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert findings[0].path == "pkg_a/.coveragerc"
+
+
+def test_monorepo_deleted_config_other_pkg_reported(make_repo):
+    repo = make_repo({"pkg_a/.coveragerc": "[report]\nfail_under = 90\n", "pkg_b/pyproject.toml": "[tool.ruff]\nline-length = 100\n"})
+    delete(repo, "pkg_a/.coveragerc")
+    write(repo, {"pkg_b/pyproject.toml": "[tool.ruff]\nline-length = 100\n\n[tool.coverage.report]\nfail_under = 95\n"})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert findings[0].path == "pkg_a/.coveragerc"
+
+
+def test_monorepo_jest_item_other_pkg_reported(make_repo):
+    with_item = "module.exports = {\n  testPathIgnorePatterns: ['integration'],\n};\n"
+    repo = make_repo({"packages/a/jest.config.js": "module.exports = {\n};\n", "packages/b/jest.config.js": with_item})
+    write(repo, {"packages/a/jest.config.js": with_item, "packages/b/jest.config.js": with_item + "// edited\n"})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert findings[0].path == "packages/a/jest.config.js"

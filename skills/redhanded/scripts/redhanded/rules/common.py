@@ -351,11 +351,13 @@ def _thresholds(name: str, text: str) -> Dict[str, List[Tuple[float, int]]]:
     return found
 
 
-def _family(name: str) -> str:
-    """Config files of one tool family can take over each other's settings."""
-    if name == "package.json" or name.startswith(CONFIG_PREFIXES):
-        return "javascript"
-    return "python"
+def _family(path: str) -> Tuple[str, str]:
+    """(tool family, directory): only config files of one tool in one folder take over each other's settings."""
+    normalized = path.replace("\\", "/")
+    directory = normalized.rsplit("/", 1)[0] if "/" in normalized else ""
+    name = _basename(path)
+    tool = "javascript" if name == "package.json" or name.startswith(CONFIG_PREFIXES) else "python"
+    return tool, directory
 
 
 def _threshold_findings(group: List[FileChange]) -> List[Finding]:
@@ -399,12 +401,12 @@ def check_test_config_weakened(changes: List[FileChange], root: Path) -> List[Fi
     """Compare config files with their old versions, family by family.
 
     A deleted file counts as an empty new version. An item or threshold that moves to another
-    config file of the same family is not a change.
+    config file of the same tool family in the same folder is not a change.
     """
-    families: Dict[str, List[FileChange]] = {}
+    families: Dict[Tuple[str, str], List[FileChange]] = {}
     for change in changes:
         if _is_config_file(change.path):
-            families.setdefault(_family(_basename(change.path)), []).append(change)
+            families.setdefault(_family(change.path), []).append(change)
     findings = []
     for group in families.values():
         known = set()
