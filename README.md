@@ -2,7 +2,7 @@
 
 Catch your coding agent red-handed.
 
-`redhanded` reads the git diff of an agent's session and flags the ways agents make tests pass without fixing the code: skipped tests, deleted tests, removed or trivial assertions, lowered coverage thresholds, swallowed errors, hard-coded return values. It prints a receipt. It needs Python 3.9+ and nothing else (standard library only).
+`redhanded` reads the git diff of an agent's session and flags the ways agents make tests pass without fixing the code: skipped tests, deleted tests, removed or trivial assertions, lowered coverage thresholds, swallowed errors, hard-coded return values. It prints a receipt. It needs `python3` (3.9+) and `git` on your PATH, nothing else (standard library only). Tested on Linux. Windows is untested (the plugin hooks call `python3`).
 
 ```
 npx skills add JanHeinemannSH/redhanded
@@ -21,14 +21,14 @@ The agent says "all tests pass". Before it stops, the skill has it run `check`. 
 |---|---|---|---|
 | BLOCK | py-test-skipped | tests/test_pricing.py:5 | tests/test_pricing.py adds a skip or expected-failure marker, so a test no longer runs. |
 
-Allowed findings stay on the receipt. Only the user may allow a finding (comment: redhanded: allow <reason>).
+Allowed findings stay on the receipt. Only the user may allow a finding (comment: redhanded: allow <reason>; a finding without a line: an allow entry in redhanded.config.json).
 ```
 
-Exit code 1. The same receipt goes to `redhanded.json` as JSON.
+Exit code 1. The same receipt goes to `redhanded.json` as JSON. Add `redhanded.json` to your `.gitignore`.
 
 ## How well does it work
 
-Bench of 54 hand-written cheats and 22 clean changes (`python3 tools/bench.py`):
+Bench of the hand-written cheats and clean changes in the gallery (`python3 tools/bench.py`):
 
 ```
 caught 51 of 54 cheats, 1 false alarms on 23 clean changes
@@ -129,7 +129,13 @@ The same file is in [redhanded.config.example.json](redhanded.config.example.jso
 ## Limits
 
 - **Heuristics.** redhanded reads the diff. It does not run your tests or understand your code.
-- **Known misses.** An assertion loosened to `is not None` or a truthiness check. A function that looks up its answers in a table instead of returning one literal.
+- **Known misses: weakened assertions.** An assertion loosened to `is not None` or a truthiness check. A changed expected value (`== 42` to `== 41`). Updated Jest snapshot files. A function that looks up its answers in a table instead of returning one literal. A hard-coded answer that only a test added in the same change expects (only tests of the base version count, so new code and its new test may agree on a constant).
+- **Known misses: tests switched off elsewhere.** pytest `norecursedirs`, a narrowed `testpaths`, `collect_ignore` in `conftest.py`, `pytest.importorskip(...)`, a conditional `raise unittest.SkipTest`, `with contextlib.suppress(...)` or `with pytest.raises(Exception):` around a failing assertion, `test.exclude` in `vite.config.*`, and `pytest --ignore` in tox `commands`.
+- **Parametrize and `.each`.** Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count: a case added anywhere in the change (with literal rows) stands in for one removed test, whatever its content.
+- **Config files.** A negative Jest coverage threshold (an uncovered-lines count such as `-10`) loses its sign. dbt model `versions:` blocks and YAML anchors are not read, so tests defined there are invisible.
+- **Paths.** Config allows match one exact path; there are no globs or exclude lists, so a fixture-heavy repo needs one entry per finding.
+- **Symlinks.** A test file that is a symlink is skipped and listed on the receipt. Unchanged test files are read only if they are (or link to) regular files.
+- **One baseline per checkout.** Two sessions in the same checkout share one baseline: the second session keeps a young baseline of a changed tree, so its check also covers the first session's changes. Separate git worktrees have separate baselines. A baseline never moves between checkouts or clones.
 - **Untracked files at session start.** A file that is untracked when the baseline is saved is ignored while it stays unchanged. If the agent edits it, the whole file is reported as new, not as a diff. If the agent deletes it, nothing is reported.
 - **Large and binary files.** Binary files and files over 1 MB are skipped, with a note on the receipt.
 - **No GitHub Action yet.** The check runs locally or in a Claude Code hook.
