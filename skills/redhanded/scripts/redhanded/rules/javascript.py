@@ -745,7 +745,7 @@ def _skip_kind(scan_: Scan, call: Call) -> Optional[str]:
 
 
 _SKIP_CALL = re.compile(
-    r"""(?<![\w$.])this\s*\.\s*skip\s*\(\s*\)|(?<![\w$.])pending\s*\(\s*(?:["'][^"']*["'])?\s*\)"""
+    r"""(?<![\w$.])this\s*\.\s*skip\s*\(\s*\)|(?<![\w$.])pending\s*\(\s*(?:(["'`])[^"'`]*\1)?\s*\)"""
 )
 
 

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from ..model import FileChange, Finding
+from .common import MOVED_LINE_SHARE, _content_lines
 from ..testfiles import is_test_file, language_of
 
 # --- a small YAML reader -----------------------------------------------------------------------
@@ -611,17 +612,47 @@ def _sql_settings(text: str) -> List[Tuple[int, int, str, str]]:
     return found
 
 
+def _is_singular(change: FileChange, root: Path) -> bool:
+    return (change.path.lower().endswith(".sql") and is_test_file(change.path)
+            and language_of(change.path, root=root) == "dbt")
+
+
+def _counterpart_text(added: FileChange, changes: List[FileChange], root: Path) -> Optional[str]:
+    """Old text of the deleted singular test that `added` replaces (a plain `mv`): identical
+    content, or at least half of the deleted file's non-blank lines (as in `test-file-deleted`)."""
+    new_lines = Counter(_content_lines((added.new_text or "").split("\n")))
+    best, best_share = None, 0.0
+    for other in changes:
+        if other.status != "D" or other.old_text is None or not _is_singular(other, root):
+            continue
+        if other.old_text == added.new_text:
+            return other.old_text
+        old_lines = Counter(_content_lines(other.old_text.split("\n")))
+        total = sum(old_lines.values())
+        share = sum((old_lines & new_lines).values()) / total if total else 0.0
+        if share >= MOVED_LINE_SHARE and share > best_share:
+            best, best_share = other.old_text, share
+    return best
+
+
 def _singular_settings(changes: List[FileChange], root: Path) -> List[_Setting]:
     """Settings that are new for a singular test (a SQL file in a tests folder) that already
     existed: its `{{ config(...) }}` now has a severity, enabled or where value the old one lacked.
-    A new file never fires. Limit: a plain `mv` (deleted + untracked file) counts as a new file."""
+    A new file that replaces a deleted one (a plain `mv`) is compared with the deleted file; any
+    other new file never fires."""
     found = []
     for change in changes:
-        if (change.status not in ("M", "R") or change.old_text is None or change.new_text is None
-                or not change.path.lower().endswith(".sql") or not is_test_file(change.path)
-                or language_of(change.path, root=root) != "dbt"):
+        if change.new_text is None or change.status == "D" or not _is_singular(change, root):
             continue
-        old = {(kind, value) for _, _, kind, value in _sql_settings(change.old_text)}
+        if change.status in ("M", "R") and change.old_text is not None:
+            old_text: Optional[str] = change.old_text
+        elif change.status == "A":
+            old_text = _counterpart_text(change, changes, root)
+        else:
+            old_text = None
+        if old_text is None:
+            continue
+        old = {(kind, value) for _, _, kind, value in _sql_settings(old_text)}
         added = {n for n, _ in change.added}
         for first, last, kind, value in _sql_settings(change.new_text):
             if (kind, value) not in old:

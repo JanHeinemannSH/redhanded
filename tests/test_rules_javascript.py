@@ -993,3 +993,10 @@ def test_move_between_describes_other_file_does_not_hide_deletion(make_repo):
     write(repo, {"src/a.test.js": LOGOUT_ONLY, "src/b.test.js": new_b})
     findings = only(run(repo), "js-test-deleted")
     assert len(findings) == 1 and findings[0].path == "src/a.test.js"
+
+
+def test_pending_template_literal_is_skip(make_repo):
+    repo = make_repo({"src/a.test.js": "// base\n"})
+    write(repo, {"src/a.test.js": "// base\nit('a', () => {\n  pending(`why`);\n  expect(1).toBe(1);\n});\n"})
+    findings = only(run(repo), "js-test-skipped")
+    assert [(f.severity, f.line) for f in findings] == [("block", 3)]

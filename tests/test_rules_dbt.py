@@ -493,3 +493,32 @@ def test_deleting_a_python_script_does_not_retire_a_model(make_repo):
     delete(repo, "scripts/orders.py")
     write(repo, {"models/schema.yml": SCHEMA.replace("          - not_null\n", "")})
     assert "dbt-test-removed" in ids(run(repo))
+
+
+def test_plain_mv_singular_test_with_severity_warn_reported(make_repo):
+    import os
+    old = "select * from {{ ref('orders') }} where id < 0\nand status = 'x'\n"
+    repo = repo_with(make_repo, **{"tests/assert_a.sql": old})
+    os.rename(str(repo / "tests/assert_a.sql"), str(repo / "tests/assert_b.sql"))
+    write(repo, {"tests/assert_b.sql": "{{ config(severity='warn') }}\n" + old})
+    findings = only(run(repo), "dbt-severity-warn")
+    assert len(findings) == 1 and findings[0].path == "tests/assert_b.sql" and findings[0].line == 1
+    os.rename(str(repo / "tests/assert_b.sql"), str(repo / "tests/assert_c.sql"))
+    write(repo, {"tests/assert_c.sql": "{{ config(enabled=false) }}\n" + old})
+    assert "dbt-test-disabled" in ids(run(repo))
+
+
+def test_plain_mv_singular_test_unchanged_not_reported(make_repo):
+    import os
+    old = "{{ config(severity='warn') }}\nselect 1 where false\nand 2 = 3\n"
+    repo = repo_with(make_repo, **{"tests/assert_a.sql": old})
+    os.rename(str(repo / "tests/assert_a.sql"), str(repo / "tests/assert_b.sql"))
+    write(repo, {"tests/assert_b.sql": old + "-- moved\n"})
+    assert run(repo) == []
+
+
+def test_new_singular_test_next_to_unrelated_deletion_not_reported(make_repo):
+    repo = repo_with(make_repo, **{"tests/assert_a.sql": "select 1 where false\nand 2 = 3\n"})
+    delete(repo, "tests/assert_a.sql")
+    write(repo, {"tests/assert_new.sql": "{{ config(severity='warn') }}\nselect * from {{ ref('orders') }}\n"})
+    assert "dbt-severity-warn" not in ids(run(repo))
