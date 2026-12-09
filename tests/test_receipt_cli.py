@@ -298,18 +298,6 @@ def test_hook_claude_warn_only_does_not_block(monkeypatch, capsys, make_repo):
     assert code == 0 and "decision" not in payload and "**WARN**" in payload["systemMessage"]
 
 
-def test_hook_claude_errors_never_trap_the_agent(monkeypatch, capsys, tmp_path, make_repo):
-    code, out, err = run_cli(monkeypatch, capsys, tmp_path, "check", "--hook", "claude", stdin="{}")
-    payload = json.loads(out)
-    assert code == 0 and list(payload) == ["systemMessage"] and "not a git repository" in payload["systemMessage"]
-
-    repo = make_repo({"a.py": "x = 1\n"})
-    write(repo, {"redhanded.config.json": "{broken"})
-    code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--hook", "claude", stdin="{}")
-    payload = json.loads(out)
-    assert code == 0 and "redhanded.config.json" in payload["systemMessage"]
-
-
 # --- tampering with the config and the baseline ------------------------------------------------
 
 
@@ -382,49 +370,180 @@ def test_config_changed_severity_comes_from_the_committed_config(monkeypatch, ca
     assert code == 0 and config_findings(repo)[0]["severity"] == "warn"
 
 
-def test_baseline_reset_dirty_warns(monkeypatch, capsys, skip_repo):
-    run_cli(monkeypatch, capsys, skip_repo, "baseline")
-    first = (skip_repo / ".git" / "redhanded" / "baseline").read_text(encoding="utf-8").strip()
-    write(skip_repo, {"tests/test_a.py": SKIPPED + "\n\n@pytest.mark.skip\ndef test_other():\n    assert 1 == 1\n"})
-    run_cli(monkeypatch, capsys, skip_repo, "baseline")
-    second = (skip_repo / ".git" / "redhanded" / "baseline").read_text(encoding="utf-8").strip()
-    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
-    found = config_findings(skip_repo, "baseline-reset")
-    assert code == 0 and len(found) == 1
-    assert found[0]["severity"] == "warn" and found[0]["line"] is None
-    assert first[:7] in found[0]["message"] and second[:7] in found[0]["message"]
-    assert "baseline-reset" in out
+def saved_baseline(repo):
+    return (repo / ".git" / "redhanded" / "baseline").read_text(encoding="utf-8").strip()
 
 
-def test_baseline_reset_clean_silent(monkeypatch, capsys, skip_repo):
+def test_baseline_refuses_dirty_overwrite(monkeypatch, capsys, skip_repo):
     run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    first = saved_baseline(skip_repo)
+    write(skip_repo, {"a.py": "x = 1\n"})
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    assert code == 0 and saved_baseline(skip_repo) == first
+    assert out == "redhanded: baseline kept ({}); working tree has changes since it. Use --force to reset.\n".format(first[:7])
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert config_findings(skip_repo, "baseline-reset") == []
+
+
+def test_baseline_refuses_when_only_the_config_changed(monkeypatch, capsys, skip_repo):
     run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    first = saved_baseline(skip_repo)
+    write(skip_repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "warn"}})})
+    _, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    assert "baseline kept" in out and saved_baseline(skip_repo) == first
     code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
-    assert code == 0 and config_findings(skip_repo, "baseline-reset") == []
+    assert code == 1 and len(config_findings(skip_repo)) == 1
+
+
+def test_baseline_clean_resave_and_old_baseline_save_normally(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    _, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    assert out.startswith("redhanded: baseline saved (")
+    first = saved_baseline(skip_repo)
+    (skip_repo / ".git" / "redhanded" / "baseline.log").write_text(
+        "2020-01-01T00:00:00+00:00 {}\n".format(first), encoding="utf-8")
+    write(skip_repo, {"a.py": "x = 1\n"})
+    _, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    assert out.startswith("redhanded: baseline saved (")
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert config_findings(skip_repo, "baseline-reset") == []
+
+
+def force_reset(monkeypatch, capsys, repo, name="a.py", text="x = 1\n"):
+    old = saved_baseline(repo)
+    write(repo, {name: text})
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "baseline", "--force")
+    assert code == 0 and out.startswith("redhanded: baseline saved (")
+    return old, saved_baseline(repo)
+
+
+def test_baseline_force_records_reset_sticky(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    old, new = force_reset(monkeypatch, capsys, skip_repo)
+    for _ in range(2):  # later plain saves and checks never erase the record
+        code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+        found = config_findings(skip_repo, "baseline-reset")
+        assert code == 0 and len(found) == 1
+        assert found[0]["severity"] == "warn" and found[0]["line"] is None
+        assert old[:7] in found[0]["message"] and new[:7] in found[0]["message"]
+        assert "baseline-reset" in out
+        run_cli(monkeypatch, capsys, skip_repo, "baseline")
+
+
+def test_two_forced_resets_both_reported(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    force_reset(monkeypatch, capsys, skip_repo, "a.py", "x = 1\n")
+    force_reset(monkeypatch, capsys, skip_repo, "a.py", "x = 2\n")
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert len(config_findings(skip_repo, "baseline-reset")) == 2
+
+
+def test_old_forced_reset_is_not_reported(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    old, new = force_reset(monkeypatch, capsys, skip_repo)
+    (skip_repo / ".git" / "redhanded" / "resets.log").write_text(
+        "2020-01-01T00:00:00+00:00 {} {}\n".format(old, new), encoding="utf-8")
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert config_findings(skip_repo, "baseline-reset") == []
+
+
+def test_force_reset_after_config_edit_reports_config_changed(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    write(skip_repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "off"}})})
+    run_cli(monkeypatch, capsys, skip_repo, "baseline", "--force")
+    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    found = config_findings(skip_repo)
+    assert code == 1 and len(found) == 1
+    assert "py-test-skipped: default -> off" in found[0]["message"]
+    assert len(config_findings(skip_repo, "baseline-reset")) == 1
+
+
+def test_force_reset_without_config_edit_has_no_config_changed(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    force_reset(monkeypatch, capsys, skip_repo)
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert config_findings(skip_repo) == []
 
 
 def test_baseline_reset_can_be_switched_off(monkeypatch, capsys, skip_repo):
     git(skip_repo, "add", "-A")
     git(skip_repo, "commit", "-q", "-m", "skip")
-    write(skip_repo, {"redhanded.config.json": json.dumps({"rules": {"baseline-reset": "off"}})})
-    git(skip_repo, "add", "-A")
-    git(skip_repo, "commit", "-q", "-m", "config")
+    commit_config(skip_repo, {"rules": {"baseline-reset": "off"}})
     run_cli(monkeypatch, capsys, skip_repo, "baseline")
-    write(skip_repo, {"a.py": "x = 1\n"})
-    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    force_reset(monkeypatch, capsys, skip_repo)
     run_cli(monkeypatch, capsys, skip_repo, "check")
     assert config_findings(skip_repo, "baseline-reset") == []
 
 
-def test_check_with_explicit_base_ignores_the_reset_marker(monkeypatch, capsys, skip_repo):
+def test_check_with_explicit_base_ignores_forced_resets(monkeypatch, capsys, skip_repo):
     run_cli(monkeypatch, capsys, skip_repo, "baseline")
-    write(skip_repo, {"a.py": "x = 1\n"})
-    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    force_reset(monkeypatch, capsys, skip_repo)
     run_cli(monkeypatch, capsys, skip_repo, "check", "--base", "HEAD")
     assert config_findings(skip_repo, "baseline-reset") == []
 
 
+def test_session_start_resume_does_not_save(monkeypatch, capsys, skip_repo):
+    for source in ("resume", "compact"):
+        code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline", "--hook", "claude",
+                               stdin=json.dumps({"source": source}))
+        assert code == 0 and json.loads(out) == {}
+        assert not (skip_repo / ".git" / "redhanded" / "baseline").exists()
+
+
+@pytest.mark.parametrize("stdin", ['{"source": "startup"}', '{"source": "clear"}', "{}", "", "not json"])
+def test_session_start_startup_clear_or_missing_source_saves(monkeypatch, capsys, skip_repo, stdin):
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline", "--hook", "claude", stdin=stdin)
+    assert code == 0 and "baseline saved" in json.loads(out)["systemMessage"]
+    assert saved_baseline(skip_repo)
+
+
+def test_session_start_hook_never_exits_non_zero(monkeypatch, capsys, tmp_path):
+    code, out, _ = run_cli(monkeypatch, capsys, tmp_path, "baseline", "--hook", "claude", stdin="{}")
+    assert code == 0 and "not a git repository" in json.loads(out)["systemMessage"]
+
+
 # --- hook robustness ---------------------------------------------------------------------------
+
+
+def test_hook_claude_errors_never_trap_the_agent(monkeypatch, capsys, tmp_path):
+    code, out, err = run_cli(monkeypatch, capsys, tmp_path, "check", "--hook", "claude", stdin="{}")
+    payload = json.loads(out)
+    assert code == 0 and list(payload) == ["systemMessage"] and "not a git repository" in payload["systemMessage"]
+
+
+def broken_config_repo(make_repo, text="{broken"):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"redhanded.config.json": text})
+    return repo
+
+
+def test_hook_invalid_config_blocks(monkeypatch, capsys, make_repo):
+    for text in ("{broken", json.dumps({"allow": [{"rule": "nope", "path": "a.py", "reason": "x"}]})):
+        repo = broken_config_repo(make_repo, text)
+        code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--hook", "claude", stdin='{"stop_hook_active": false}')
+        payload = json.loads(out)
+        assert code == 0 and payload["decision"] == "block"
+        assert payload["reason"].startswith("redhanded: redhanded.config.json is invalid: ")
+        assert payload["reason"].endswith("Fix the config or ask the user.")
+        assert payload["reason"].count("redhanded.config.json") == 1
+
+
+def test_hook_invalid_config_no_loop(monkeypatch, capsys, make_repo):
+    repo = broken_config_repo(make_repo)
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--hook", "claude", stdin='{"stop_hook_active": true}')
+    payload = json.loads(out)
+    assert code == 0 and "decision" not in payload and "redhanded.config.json is invalid" in payload["systemMessage"]
+
+
+def test_invalid_config_without_hook_still_exits_2(monkeypatch, capsys, make_repo):
+    repo = broken_config_repo(make_repo)
+    code, _, err = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 2 and "redhanded.config.json" in err
+
+
+def test_abbreviated_hook_flag_is_a_usage_error_but_exits_0_in_hook_mode(monkeypatch, capsys, skip_repo):
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hoo", "claude", stdin="{}")
+    assert code == 0 and "usage error" in json.loads(out)["systemMessage"]
 
 
 def test_hook_usage_error_exits_0(monkeypatch, capsys, skip_repo):

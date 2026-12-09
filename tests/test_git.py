@@ -380,7 +380,11 @@ def test_module_is_importable_as_git():
     assert rgit.GitError is GitError
 
 
-# --- baseline history and reset marker ---------------------------------------------------------
+# --- baseline history, refusal and forced resets ----------------------------------------------
+
+
+def age_baseline(repo, sha, stamp="2020-01-01T00:00:00+00:00"):
+    (repo / ".git" / "redhanded" / "baseline.log").write_text("{} {}\n".format(stamp, sha), encoding="utf-8")
 
 
 def test_save_baseline_appends_to_the_log(make_repo):
@@ -392,39 +396,76 @@ def test_save_baseline_appends_to_the_log(make_repo):
     assert "T" in lines[0].split()[0]  # ISO time
 
 
-def test_first_save_is_not_a_reset(make_repo):
+def test_no_refusal_without_a_baseline_or_with_a_clean_tree(make_repo):
     repo = make_repo({"a.py": "x = 1\n"})
     write(repo, {"a.py": "x = 2\n"})
+    assert rgit.baseline_refusal(repo) is None
     save_baseline(repo)
-    assert rgit.load_baseline_reset(repo) is None
+    assert rgit.baseline_refusal(repo) is None
 
 
-def test_dirty_resave_within_12_hours_leaves_a_reset_marker(make_repo):
+def test_refusal_names_the_old_baseline_when_the_tree_changed(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    first = save_baseline(repo)
+    write(repo, {"a.py": "x = 2\n"})
+    assert rgit.baseline_refusal(repo) == first
+    write(repo, {"a.py": "x = 1\n"})
+    assert rgit.baseline_refusal(repo) is None
+
+
+def test_refusal_when_only_the_config_differs_from_its_snapshot(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    first = save_baseline(repo)
+    write(repo, {"redhanded.config.json": '{"rules": {}}'})
+    assert rgit.baseline_refusal(repo) == first
+
+
+def test_no_refusal_for_an_old_baseline(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    age_baseline(repo, save_baseline(repo))
+    write(repo, {"a.py": "x = 2\n"})
+    assert rgit.baseline_refusal(repo) is None
+
+
+def test_forced_save_records_a_sticky_reset(make_repo):
     repo = make_repo({"a.py": "x = 1\n"})
     first = save_baseline(repo)
     write(repo, {"a.py": "x = 2\n"})
-    save_baseline(repo)
-    assert rgit.load_baseline_reset(repo) == first
+    second = save_baseline(repo, force=True)
+    assert [(r.old, r.new) for r in rgit.load_recent_resets(repo)] == [(first, second)]
+    save_baseline(repo)  # later saves never delete the record
+    assert len(rgit.load_recent_resets(repo)) == 1
+    line = (repo / ".git" / "redhanded" / "resets.log").read_text(encoding="utf-8").split()
+    assert line[1:] == [first, second] and "T" in line[0]
 
 
-def test_clean_resave_has_no_reset_marker_and_clears_an_old_one(make_repo):
+def test_plain_save_and_first_save_record_no_reset(make_repo):
     repo = make_repo({"a.py": "x = 1\n"})
+    save_baseline(repo, force=True)  # nothing to replace
     save_baseline(repo)
-    write(repo, {"a.py": "x = 2\n"})
-    save_baseline(repo)
-    assert rgit.load_baseline_reset(repo) is not None
-    save_baseline(repo)  # nothing changed since the last baseline
-    assert rgit.load_baseline_reset(repo) is None
+    assert rgit.load_recent_resets(repo) == []
 
 
-def test_resave_after_12_hours_is_not_a_reset(make_repo):
+def test_old_resets_are_not_recent(make_repo):
     repo = make_repo({"a.py": "x = 1\n"})
     first = save_baseline(repo)
-    log = repo / ".git" / "redhanded" / "baseline.log"
-    log.write_text("2020-01-01T00:00:00+00:00 {}\n".format(first), encoding="utf-8")
-    write(repo, {"a.py": "x = 2\n"})
+    second = save_baseline(repo, force=True)
+    (repo / ".git" / "redhanded" / "resets.log").write_text(
+        "2020-01-01T00:00:00+00:00 {} {}\n".format(first, second), encoding="utf-8")
+    assert rgit.load_recent_resets(repo) == []
+
+
+def test_reset_keeps_the_previous_config_snapshot(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"redhanded.config.json": '{"rules": {}}'})
     save_baseline(repo)
-    assert rgit.load_baseline_reset(repo) is None
+    write(repo, {"redhanded.config.json": '{"rules": {"py-test-skipped": "off"}}'})
+    save_baseline(repo, force=True)
+    assert rgit.load_recent_resets(repo)[0].old_config == '{"rules": {}}'
+    assert rgit.load_baseline_config(repo) == '{"rules": {"py-test-skipped": "off"}}'
+    delete(repo, "redhanded.config.json")
+    save_baseline(repo, force=True)
+    assert rgit.load_recent_resets(repo)[1].old_config == '{"rules": {"py-test-skipped": "off"}}'
 
 
 def test_read_at_returns_file_content_or_none(make_repo):

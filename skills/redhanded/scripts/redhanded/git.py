@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import subprocess
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -99,19 +100,50 @@ def _load_untracked_record(root: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-RESET_WINDOW = timedelta(hours=12)  # a dirty re-save within this long after the last save is a reset
+RESET_WINDOW = timedelta(hours=12)  # `baseline` keeps a baseline this young while the tree differs from it
+CONFIG_NAME = "redhanded.config.json"
+
+
+@dataclass
+class Reset:
+    """A forced baseline reset: when, which baseline was replaced by which, and the old config."""
+
+    time: Optional[datetime]
+    old: str
+    new: str
+    old_config: Optional[str]
+
+
+def _state_dir(root: Path) -> Path:
+    return _baseline_path(root).parent
 
 
 def _log_path(root: Path) -> Path:
-    return _baseline_path(root).parent / "baseline.log"
+    return _state_dir(root) / "baseline.log"
+
+
+def _resets_path(root: Path) -> Path:
+    return _state_dir(root) / "resets.log"
+
+
+def _reset_config_path(root: Path, index: int) -> Path:
+    return _state_dir(root) / "reset-{}-config.json".format(index)
 
 
 def _config_snapshot_path(root: Path) -> Path:
-    return _baseline_path(root).parent / "config-at-baseline.json"
+    return _state_dir(root) / "config-at-baseline.json"
 
 
-def _reset_marker_path(root: Path) -> Path:
-    return _baseline_path(root).parent / "baseline-reset"
+def _parse_time(text: str) -> Optional[datetime]:
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _is_recent(when: Optional[datetime], now: datetime) -> bool:
+    return when is None or now - when < RESET_WINDOW  # an unreadable time counts as recent
 
 
 def _saved_recently(root: Path, sha: str, now: datetime) -> bool:
@@ -123,38 +155,48 @@ def _saved_recently(root: Path, sha: str, now: datetime) -> bool:
     for line in reversed(lines):
         parts = line.split()
         if len(parts) >= 2 and parts[1] == sha:
-            try:
-                saved = datetime.fromisoformat(parts[0])
-            except ValueError:
-                return True
-            if saved.tzinfo is None:
-                saved = saved.replace(tzinfo=timezone.utc)
-            return now - saved < RESET_WINDOW
+            return _is_recent(_parse_time(parts[0]), now)
     return True
 
 
-def _is_reset(root: Path, previous: Optional[str], now: datetime) -> bool:
-    """Saving now would replace `previous` although the tree changed since it, shortly after."""
-    if not previous or not _saved_recently(root, previous, now):
-        return False
+def _read_config(root: Path) -> Optional[str]:
     try:
-        return bool(collect_changes(root, previous))
-    except GitError:  # previous baseline commit is gone: nothing to compare with
-        return False
+        return (root / CONFIG_NAME).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
 
 
-def save_baseline(root: Path) -> str:
+def baseline_refusal(root: Path) -> Optional[str]:
+    """The saved baseline's sha if `redhanded baseline` must keep it, else None.
+
+    It is kept while it is less than 12 hours old and the working tree differs from it: tracked or
+    untracked changes (`collect_changes`) or a different `redhanded.config.json` than the one
+    saved with it. Replacing it then is `save_baseline(force=True)`.
+    """
+    previous = load_baseline(root)
+    if not previous or not _saved_recently(root, previous, datetime.now(timezone.utc)):
+        return None
+    try:
+        if collect_changes(root, previous):
+            return previous
+    except GitError:  # the baseline commit is gone: nothing to compare with
+        return None
+    return previous if _read_config(root) != load_baseline_config(root) else None
+
+
+def save_baseline(root: Path, force: bool = False) -> str:
     """Snapshot the working tree and remember it as the baseline.
 
     Tracked changes are captured by `git stash create`. Untracked, non-ignored files
     are recorded separately (path -> SHA-1 of content) because stash does not include
     them; `collect_changes` uses the record to ignore them while they are unchanged.
 
-    Every save is appended to `baseline.log` (`<iso time> <sha>`). If the tree had changes
-    relative to the previous baseline and that one was saved less than 12 hours ago, the
-    previous sha is left in a `baseline-reset` marker (see `load_baseline_reset`); any other
-    save clears the marker. The config file is copied to `config-at-baseline.json` (an
-    untracked config is not part of the stash commit), see `load_baseline_config`.
+    Every save is appended to `baseline.log` (`<iso time> <sha>`). The config file is copied to
+    `config-at-baseline.json` (an untracked config is not part of the stash commit), see
+    `load_baseline_config`. `force=True` over an existing baseline also appends
+    `<iso time> <old sha> <new sha>` to `resets.log` and keeps the old config next to it; that
+    record is never deleted (see `load_recent_resets`). The refusal to overwrite a young, dirty
+    baseline is `baseline_refusal`, applied by the caller.
     """
     head = _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
     if head.returncode != 0:
@@ -164,11 +206,8 @@ def save_baseline(root: Path) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc)
     previous = load_baseline(root)
-    marker = _reset_marker_path(root)
-    if _is_reset(root, previous, now):  # must run before the untracked record is replaced
-        marker.write_text(previous + "\n", encoding="utf-8")
-    elif marker.exists():
-        marker.unlink()
+    if force and previous:
+        _record_reset(root, previous, sha, now)
     record = {}
     for rel in _list_untracked(root):
         digest = _content_hash(root, rel)
@@ -176,10 +215,7 @@ def save_baseline(root: Path) -> str:
             record[rel] = digest
     _untracked_record_path(root).write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
     snapshot = _config_snapshot_path(root)
-    try:
-        config_text = (root / "redhanded.config.json").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        config_text = None
+    config_text = _read_config(root)
     if config_text is None:
         if snapshot.exists():
             snapshot.unlink()
@@ -191,21 +227,48 @@ def save_baseline(root: Path) -> str:
     return sha
 
 
+def _record_reset(root: Path, old: str, new: str, now: datetime) -> None:
+    log = _resets_path(root)
+    try:
+        index = len(log.read_text(encoding="utf-8").splitlines())
+    except OSError:
+        index = 0
+    old_config = load_baseline_config(root)
+    if old_config is not None:
+        _reset_config_path(root, index).write_text(old_config, encoding="utf-8")
+    with open(str(log), "a", encoding="utf-8") as handle:
+        handle.write("{} {} {}\n".format(now.isoformat(timespec="seconds"), old, new))
+
+
+def load_recent_resets(root: Path) -> List[Reset]:
+    """Forced resets less than 12 hours old, oldest first."""
+    try:
+        lines = _resets_path(root).read_text(encoding="utf-8").splitlines()
+    except (OSError, GitError):
+        return []
+    now = datetime.now(timezone.utc)
+    resets = []
+    for index, line in enumerate(lines):
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        when = _parse_time(parts[0])
+        if not _is_recent(when, now):
+            continue
+        try:
+            old_config = _reset_config_path(root, index).read_text(encoding="utf-8")
+        except OSError:
+            old_config = None
+        resets.append(Reset(when, parts[1], parts[2], old_config))
+    return resets
+
+
 def load_baseline_config(root: Path) -> Optional[str]:
     """redhanded.config.json as it was when the baseline was saved (None: there was none)."""
     try:
         return _config_snapshot_path(root).read_text(encoding="utf-8")
     except (OSError, GitError):
         return None
-
-
-def load_baseline_reset(root: Path) -> Optional[str]:
-    """The previous baseline sha if the current baseline replaced a dirty one, else None."""
-    try:
-        text = _reset_marker_path(root).read_text(encoding="utf-8").strip()
-    except (OSError, GitError):
-        return None
-    return text or None
 
 
 def load_baseline(root: Path) -> Optional[str]:

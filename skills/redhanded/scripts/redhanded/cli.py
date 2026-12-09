@@ -14,13 +14,14 @@ from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 from . import __version__
 from .allow import apply_allows
-from .config import META_RULES, ConfigError, config_changed_finding, load_config
+from .config import CONFIG_NAME, META_RULES, ConfigError, config_changed_finding, load_config
 from .git import (
     GitError,
+    baseline_refusal,
     collect_changes,
     load_baseline,
     load_baseline_config,
-    load_baseline_reset,
+    load_recent_resets,
     repo_root,
     resolve_base,
     save_baseline,
@@ -43,12 +44,18 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = _Parser(prog="redhanded", description="Catch your coding agent red-handed.")
+    parser = _Parser(prog="redhanded", description="Catch your coding agent red-handed.", allow_abbrev=False)
     parser.add_argument("--version", action="version", version="redhanded " + __version__)
     commands = parser.add_subparsers(dest="command", metavar="{baseline,check}")
     commands.required = True
-    commands.add_parser("baseline", help="remember the current state as the point to compare against")
-    check = commands.add_parser("check", help="compare the working tree with the baseline (or HEAD) and print a receipt")
+    baseline = commands.add_parser(
+        "baseline", allow_abbrev=False, help="remember the current state as the point to compare against")
+    baseline.add_argument("--force", action="store_true",
+                          help="replace a baseline younger than 12 hours although the working tree changed since it")
+    baseline.add_argument("--hook", choices=["claude"],
+                          help="answer as a Claude Code SessionStart hook: saves only on startup/clear, always exit 0")
+    check = commands.add_parser(
+        "check", allow_abbrev=False, help="compare the working tree with the baseline (or HEAD) and print a receipt")
     check.add_argument("--base", metavar="REF", help="git ref to compare against (default: saved baseline, else HEAD)")
     check.add_argument("--json", metavar="PATH", help="write the receipt JSON here (default: redhanded.json in the repo root)")
     check.add_argument("--hook", choices=["claude"], help="answer as a Claude Code Stop hook (always exit 0)")
@@ -80,20 +87,24 @@ def _json_target(root: Path, cwd: Path, option: Optional[str]) -> Tuple[Path, Op
 
 
 def _meta_findings(root: Path, base: str, label: str, args: argparse.Namespace, config: Dict[str, Any]) -> List[Finding]:
-    """Findings about redhanded's own inputs: a changed config, a re-saved baseline."""
+    """Findings about redhanded's own inputs: a changed config, forced baseline resets."""
     found = []
-    snapshot = load_baseline_config(root) if base == load_baseline(root) else None
-    changed = config_changed_finding(root, base, label, config, snapshot)
+    at_baseline = base == load_baseline(root)
+    resets = load_recent_resets(root) if at_baseline and not args.base else []
+    snapshot = load_baseline_config(root) if at_baseline else None
+    if resets:  # compare with the config from before the earliest forced reset
+        snapshot = resets[0].old_config or ""
+    changed = config_changed_finding(root, base, label, config, snapshot, at_baseline)
     if changed:
         found.append(changed)
-    previous = None if args.base else load_baseline_reset(root)
-    if previous and base != "HEAD":
-        severity = config["rules"].get("baseline-reset", META_RULES["baseline-reset"])
+    severity = config["rules"].get("baseline-reset", META_RULES["baseline-reset"])
+    for reset in resets:
         if severity != "off":
+            when = reset.time.isoformat(timespec="seconds") if reset.time else "unknown time"
             found.append(Finding(
                 "baseline-reset", severity, ".git/redhanded/baseline", None,
-                "The baseline was re-saved ({} replaced by {}) while the working tree had changes relative "
-                "to it, so those changes are not checked.".format(previous[:7], base[:7]),
+                "The baseline was reset with --force at {} ({} replaced by {}), so changes made "
+                "before the reset are not checked.".format(when, reset.old[:7], reset.new[:7]),
             ))
     return found
 
@@ -133,7 +144,9 @@ def _hook_answer(verdict: str, markdown: str, findings: List[Any], stop_hook_act
 
 
 def _wants_hook(argv: List[str]) -> bool:
-    return any(arg == "--hook" or arg.startswith("--hook=") for arg in argv)
+    """True if `--hook` (or an abbreviation of it, which argparse would reject) is in argv."""
+    names = [arg.split("=")[0] for arg in argv if arg.startswith("--")]
+    return any(len(name) >= 4 and "--hook".startswith(name) for name in names)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -166,12 +179,41 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
 
+def _baseline(args: argparse.Namespace, cwd: Path) -> str:
+    root = repo_root(cwd)
+    if not args.force:
+        kept = baseline_refusal(root)
+        if kept:
+            return "redhanded: baseline kept ({}); working tree has changes since it. Use --force to reset.".format(kept[:7])
+    return "redhanded: baseline saved ({})".format(save_baseline(root, force=args.force)[:7])
+
+
+def _config_error_answer(exc: ConfigError, stop_hook_active: bool) -> Dict[str, str]:
+    detail = str(exc)
+    if detail.startswith(CONFIG_NAME + ": "):
+        detail = detail[len(CONFIG_NAME) + 2:]
+    reason = "redhanded: {} is invalid: {}. Fix the config or ask the user.".format(CONFIG_NAME, detail)
+    # An invalid config would hide every finding, so the first Stop is blocked; the second only reports.
+    return {"systemMessage": reason} if stop_hook_active else {"decision": "block", "reason": reason}
+
+
 def _run(args: argparse.Namespace, cwd: Path) -> int:
-    if args.command == "baseline":
-        print("redhanded: baseline saved ({})".format(save_baseline(repo_root(cwd))[:7]))
-        return 0
     hook_input = _read_hook_input() if args.hook else {}
-    code, verdict, markdown, findings = _check(args, cwd)
+    if args.command == "baseline":
+        source = hook_input.get("source")
+        if args.hook and source not in (None, "startup", "clear"):  # resume and compact keep the baseline
+            print("{}")
+            return 0
+        message = _baseline(args, cwd)
+        print(json.dumps({"systemMessage": message}) if args.hook else message)
+        return 0
+    try:
+        code, verdict, markdown, findings = _check(args, cwd)
+    except ConfigError as exc:
+        if not args.hook:
+            raise
+        print(json.dumps(_config_error_answer(exc, bool(hook_input.get("stop_hook_active")))))
+        return 0
     if args.hook:
         print(json.dumps(_hook_answer(verdict, markdown, findings, bool(hook_input.get("stop_hook_active")))))
         return 0

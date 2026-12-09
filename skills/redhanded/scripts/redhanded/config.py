@@ -107,21 +107,29 @@ def diff_config(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
 
 
 def config_changed_finding(
-    root: Path, base: str, label: str, current: Dict[str, Any], snapshot: Optional[str] = None
+    root: Path,
+    base: str,
+    label: str,
+    current: Dict[str, Any],
+    snapshot: Optional[str] = None,
+    at_baseline: bool = False,
 ) -> Optional[Finding]:
     """A `config-changed` finding if the config differs from its content at `base`.
 
     The agent could otherwise switch rules off or allow findings by editing the config. The
     severity of this finding comes from the config at `base`, never from the edited one, and
-    no config allow can excuse it: a human resolves it by committing the config. `snapshot` is
-    the config as it was when the baseline was saved; it wins over `base`, which does not hold
-    a config that was untracked at that time.
+    no config allow can excuse it. A human resolves it by committing the config, or, when `at_baseline`
+    (comparing with the saved baseline), by `redhanded baseline --force`. `snapshot` is the config
+    as it was at baseline time or before a forced reset ("" for none); it wins over `base`, which
+    does not hold a config that was untracked at that time.
     """
     old_text = snapshot if snapshot is not None else read_at(root, base, CONFIG_NAME)
-    try:
-        old = parse_config(old_text) if old_text is not None else EMPTY_CONFIG
-    except ConfigError:
-        old = EMPTY_CONFIG
+    old = EMPTY_CONFIG
+    if old_text:
+        try:
+            old = parse_config(old_text)
+        except ConfigError:
+            pass
     changes = diff_config(old, current)
     if not changes:
         return None
@@ -129,7 +137,7 @@ def config_changed_finding(
     if severity == "off":
         return None
     exists = (Path(root) / CONFIG_NAME).is_file()
-    state = "deleted" if not exists else ("changed" if old_text is not None else "added")
-    message = "{} {} since {}: {}. Review it and commit it to accept the change.".format(
-        CONFIG_NAME, state, label, "; ".join(changes))
+    state = "deleted" if not exists else ("changed" if old_text else "added")
+    accept = "a human accepts it with `redhanded baseline --force`" if at_baseline else "commit it to accept the change"
+    message = "{} {} since {}: {}. Review it; {}.".format(CONFIG_NAME, state, label, "; ".join(changes), accept)
     return Finding("config-changed", severity, CONFIG_NAME, None, message)
