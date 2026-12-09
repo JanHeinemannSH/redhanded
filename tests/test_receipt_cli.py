@@ -448,3 +448,32 @@ def test_hook_internal_error_exits_0(monkeypatch, capsys, skip_repo):
     code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hook", "claude", stdin="{}")
     payload = json.loads(out)
     assert code == 0 and payload == {"systemMessage": "redhanded: internal error: boom"}
+
+
+def test_untracked_config_present_at_baseline_not_reported(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"redhanded.config.json": json.dumps({"rules": {"py-hardcoded-return": "off"}})})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    write(repo, {"a.py": "x = 2\n"})
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 0 and config_findings(repo) == []
+    assert receipt(repo)["rules_off"] == ["py-hardcoded-return"]
+
+
+def test_untracked_config_edited_after_baseline_reported(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"redhanded.config.json": json.dumps({"rules": {"py-hardcoded-return": "off"}})})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    write(repo, {"redhanded.config.json": json.dumps({"rules": {"py-hardcoded-return": "off", "py-test-skipped": "off"}})})
+    code, _, _ = run_cli(monkeypatch, capsys, repo, "check")
+    found = config_findings(repo)
+    assert code == 1 and len(found) == 1 and "py-test-skipped: default -> off" in found[0]["message"]
+    assert "py-hardcoded-return" not in found[0]["message"]
+
+
+def test_config_created_after_baseline_reported(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    write(repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "off"}})})
+    code, _, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and len(config_findings(repo)) == 1

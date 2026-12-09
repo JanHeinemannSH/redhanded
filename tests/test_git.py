@@ -431,3 +431,14 @@ def test_read_at_returns_file_content_or_none(make_repo):
     repo = make_repo({"a.py": "x = 1\n"})
     assert rgit.read_at(repo, "HEAD", "a.py") == "x = 1\n"
     assert rgit.read_at(repo, "HEAD", "missing.py") is None
+
+
+def test_baseline_snapshots_the_config(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    assert rgit.load_baseline_config(repo) is None
+    write(repo, {"redhanded.config.json": '{"rules": {}}'})
+    save_baseline(repo)
+    assert rgit.load_baseline_config(repo) == '{"rules": {}}'
+    delete(repo, "redhanded.config.json")
+    save_baseline(repo)
+    assert rgit.load_baseline_config(repo) is None

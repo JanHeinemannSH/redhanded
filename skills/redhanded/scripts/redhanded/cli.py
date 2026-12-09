@@ -19,6 +19,7 @@ from .git import (
     GitError,
     collect_changes,
     load_baseline,
+    load_baseline_config,
     load_baseline_reset,
     repo_root,
     resolve_base,
@@ -81,7 +82,8 @@ def _json_target(root: Path, cwd: Path, option: Optional[str]) -> Tuple[Path, Op
 def _meta_findings(root: Path, base: str, label: str, args: argparse.Namespace, config: Dict[str, Any]) -> List[Finding]:
     """Findings about redhanded's own inputs: a changed config, a re-saved baseline."""
     found = []
-    changed = config_changed_finding(root, base, label, config)
+    snapshot = load_baseline_config(root) if base == load_baseline(root) else None
+    changed = config_changed_finding(root, base, label, config, snapshot)
     if changed:
         found.append(changed)
     previous = None if args.base else load_baseline_reset(root)

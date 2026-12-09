@@ -106,6 +106,10 @@ def _log_path(root: Path) -> Path:
     return _baseline_path(root).parent / "baseline.log"
 
 
+def _config_snapshot_path(root: Path) -> Path:
+    return _baseline_path(root).parent / "config-at-baseline.json"
+
+
 def _reset_marker_path(root: Path) -> Path:
     return _baseline_path(root).parent / "baseline-reset"
 
@@ -149,7 +153,8 @@ def save_baseline(root: Path) -> str:
     Every save is appended to `baseline.log` (`<iso time> <sha>`). If the tree had changes
     relative to the previous baseline and that one was saved less than 12 hours ago, the
     previous sha is left in a `baseline-reset` marker (see `load_baseline_reset`); any other
-    save clears the marker.
+    save clears the marker. The config file is copied to `config-at-baseline.json` (an
+    untracked config is not part of the stash commit), see `load_baseline_config`.
     """
     head = _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
     if head.returncode != 0:
@@ -170,10 +175,28 @@ def save_baseline(root: Path) -> str:
         if digest is not None:
             record[rel] = digest
     _untracked_record_path(root).write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    snapshot = _config_snapshot_path(root)
+    try:
+        config_text = (root / "redhanded.config.json").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        config_text = None
+    if config_text is None:
+        if snapshot.exists():
+            snapshot.unlink()
+    else:
+        snapshot.write_text(config_text, encoding="utf-8")
     path.write_text(sha + "\n", encoding="utf-8")
     with open(str(_log_path(root)), "a", encoding="utf-8") as log:
         log.write("{} {}\n".format(now.isoformat(timespec="seconds"), sha))
     return sha
+
+
+def load_baseline_config(root: Path) -> Optional[str]:
+    """redhanded.config.json as it was when the baseline was saved (None: there was none)."""
+    try:
+        return _config_snapshot_path(root).read_text(encoding="utf-8")
+    except (OSError, GitError):
+        return None
 
 
 def load_baseline_reset(root: Path) -> Optional[str]:

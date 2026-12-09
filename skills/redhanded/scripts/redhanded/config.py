@@ -106,14 +106,18 @@ def diff_config(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
     return changes
 
 
-def config_changed_finding(root: Path, base: str, label: str, current: Dict[str, Any]) -> Optional[Finding]:
+def config_changed_finding(
+    root: Path, base: str, label: str, current: Dict[str, Any], snapshot: Optional[str] = None
+) -> Optional[Finding]:
     """A `config-changed` finding if the config differs from its content at `base`.
 
     The agent could otherwise switch rules off or allow findings by editing the config. The
     severity of this finding comes from the config at `base`, never from the edited one, and
-    no config allow can excuse it: a human resolves it by committing the config.
+    no config allow can excuse it: a human resolves it by committing the config. `snapshot` is
+    the config as it was when the baseline was saved; it wins over `base`, which does not hold
+    a config that was untracked at that time.
     """
-    old_text = read_at(root, base, CONFIG_NAME)
+    old_text = snapshot if snapshot is not None else read_at(root, base, CONFIG_NAME)
     try:
         old = parse_config(old_text) if old_text is not None else EMPTY_CONFIG
     except ConfigError:
