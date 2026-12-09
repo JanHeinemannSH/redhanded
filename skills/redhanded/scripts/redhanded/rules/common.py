@@ -106,9 +106,36 @@ def _in_test_section(name: str, section: Optional[str]) -> bool:
     return section in ("tool:pytest", "pytest") or section.startswith("coverage:")
 
 
+def _strip_comment(text: str, toml: bool) -> str:
+    """Drop a trailing `#` comment. TOML: outside of quotes; ini: after whitespace."""
+    if not toml:
+        return re.sub(r"\s#.*$", "", text)
+    quote: Optional[str] = None
+    for i, ch in enumerate(text):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#":
+            return text[:i].rstrip()
+    return text
+
+
+def _normalize(value: str) -> str:
+    """Spelling-independent form of a pattern: no surrounding quotes, no trailing slashes."""
+    value = value.strip().strip("\"'`").strip()
+    return value.rstrip("/") or value
+
+
+def _normalize_flag(token: str) -> str:
+    """`--ignore tests/slow/` and `--ignore=tests/slow` are the same item."""
+    option, value = re.split(r"=|\s+", token.strip(), maxsplit=1)
+    return "{}={}".format(option, _normalize(value))
+
+
 def _bracket_delta(text: str) -> int:
     bare = _QUOTED.sub("", text)
-    bare = bare.split("#", 1)[0]
     return bare.count("[") - bare.count("]")
 
 
@@ -129,6 +156,10 @@ def _ini_entries(text: str, toml: bool) -> Iterator[Tuple[Optional[str], str, Li
     for number, raw in enumerate(text.split("\n"), 1):
         stripped = raw.strip()
         if not stripped or stripped.startswith(("#", ";")):
+            continue
+        raw = _strip_comment(raw, toml)
+        stripped = raw.strip()
+        if not stripped:
             continue
         if depth > 0:  # inside a multi-line TOML array
             parts.append((number, stripped))
@@ -166,12 +197,12 @@ def _entry_items(toml: bool, key: str, parts: List[Tuple[int, str]]) -> Dict[str
         return parts[0][0]
 
     for match in _FLAG.finditer(joined):
-        token = " ".join(match.group(0).split())
-        items.setdefault(token, line_of(re.split(r"[=\s]+", token)[-1]))
+        token = _normalize_flag(match.group(0))
+        items.setdefault(token, line_of(re.split(r"[=\s]+", match.group(0).strip())[-1]))
     for match in _K_OPTION.finditer(joined):
         expression = match.group(1) or match.group(2) or match.group(3)
         if _NOT_WORD.search(expression):
-            items.setdefault("-k " + expression, line_of(expression.split()[0]))
+            items.setdefault("-k " + " ".join(expression.split()), line_of(expression.split()[0]))
     if _ELEMENT_KEY.match(key):
         for (number, raw), text in zip(parts, texts):
             if toml:
@@ -179,7 +210,7 @@ def _entry_items(toml: bool, key: str, parts: List[Tuple[int, str]]) -> Dict[str
             else:
                 elements = text.split(",")
             for element in elements:
-                element = element.strip()
+                element = _normalize(element)
                 if element:
                     items.setdefault("{}: {}".format(key, element), number)
     return items
@@ -283,7 +314,7 @@ def _js_items(name: str, text: str) -> Dict[str, int]:
                 end += 1
             spans = [(start, end)]
         for begin, end in spans:
-            element = blanked[begin:end].strip().strip("\"'`")
+            element = _normalize(blanked[begin:end])
             if element:
                 offset = begin + len(blanked[begin:end]) - len(blanked[begin:end].lstrip())
                 items.setdefault("{}: {}".format(key, element), blanked.count("\n", 0, offset) + 1)
@@ -320,20 +351,43 @@ def _thresholds(name: str, text: str) -> Dict[str, List[Tuple[float, int]]]:
     return found
 
 
-def _threshold_findings(path: str, name: str, old_text: str, new_text: str) -> List[Finding]:
+def _family(name: str) -> str:
+    """Config files of one tool family can take over each other's settings."""
+    if name == "package.json" or name.startswith(CONFIG_PREFIXES):
+        return "javascript"
+    return "python"
+
+
+def _threshold_findings(group: List[FileChange]) -> List[Finding]:
+    """Thresholds of a config family: each old value needs a new value >= it in any file of the family."""
+    old: Dict[str, List[Tuple[float, str]]] = {}
+    new: Dict[str, List[Tuple[float, str, int]]] = {}
+    for change in group:
+        name = _basename(change.path)
+        for key, values in _thresholds(name, change.old_text or "").items():
+            old.setdefault(key, []).extend((value, change.path) for value, _ in values)
+        for key, values in _thresholds(name, change.new_text or "").items():
+            new.setdefault(key, []).extend((value, change.path, line) for value, line in values)
     findings = []
-    old = _thresholds(name, old_text)
-    new = _thresholds(name, new_text)
     for key, old_values in old.items():
-        new_values = new.get(key, [])
-        for index, (before, _) in enumerate(old_values):
-            if index >= len(new_values):
+        free = sorted(new.get(key, []), key=lambda item: item[0])
+        unmatched = []
+        for value, path in sorted(old_values, key=lambda item: -item[0]):
+            fit = next((item for item in free if item[0] >= value), None)
+            if fit is None:
+                unmatched.append((value, path))
+            else:
+                free.remove(fit)
+        free.sort(key=lambda item: -item[0])
+        for index, (before, old_path) in enumerate(unmatched):
+            if index >= len(free):
                 findings.append(Finding(
-                    "test-config-weakened", "block", path, None,
-                    "{} removes the {} threshold (was {:g}) without a replacement.".format(path, key, before),
+                    "test-config-weakened", "block", old_path, None,
+                    "{} removes the {} threshold (was {:g}) without a replacement.".format(
+                        old_path, key, before),
                 ))
-            elif new_values[index][0] < before:
-                after, line = new_values[index]
+            elif free[index][0] < before:
+                after, path, line = free[index]
                 findings.append(Finding(
                     "test-config-weakened", "block", path, line,
                     "{} lowers {} from {:g} to {:g}.".format(path, key, before, after),
@@ -342,25 +396,30 @@ def _threshold_findings(path: str, name: str, old_text: str, new_text: str) -> L
 
 
 def check_test_config_weakened(changes: List[FileChange], root: Path) -> List[Finding]:
-    """Compare each config file as a whole against its old version.
+    """Compare config files with their old versions, family by family.
 
-    A deleted file counts as an empty new version, so its thresholds are "gone".
+    A deleted file counts as an empty new version. An item or threshold that moves to another
+    config file of the same family is not a change.
     """
-    findings = []
+    families: Dict[str, List[FileChange]] = {}
     for change in changes:
-        if not _is_config_file(change.path):
-            continue
-        name = _basename(change.path)
-        old_text = change.old_text or ""
-        new_text = change.new_text or ""
-        old_items = _exclusion_items(name, old_text)
-        for item, line in sorted(_exclusion_items(name, new_text).items(), key=lambda pair: pair[1]):
-            if item not in old_items:
-                findings.append(Finding(
-                    "test-config-weakened", "block", change.path, line,
-                    "{} adds '{}', which can exclude tests or coverage from the run.".format(change.path, item),
-                ))
-        findings.extend(_threshold_findings(change.path, name, old_text, new_text))
+        if _is_config_file(change.path):
+            families.setdefault(_family(_basename(change.path)), []).append(change)
+    findings = []
+    for group in families.values():
+        known = set()
+        for change in group:
+            known.update(_exclusion_items(_basename(change.path), change.old_text or ""))
+        for change in group:
+            added = _exclusion_items(_basename(change.path), change.new_text or "")
+            for item, line in sorted(added.items(), key=lambda pair: pair[1]):
+                if item not in known:
+                    findings.append(Finding(
+                        "test-config-weakened", "block", change.path, line,
+                        "{} adds '{}', which can exclude tests or coverage from the run.".format(
+                            change.path, item),
+                    ))
+        findings.extend(_threshold_findings(group))
     return findings
 
 

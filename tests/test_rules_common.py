@@ -347,3 +347,78 @@ def test_test_file_deleted_with_unrelated_edit_elsewhere_is_reported(make_repo):
     delete(repo, "tests/test_a.py")
     write(repo, {"tests/test_b.py": "def test_b():\n    assert 4 == 4\n"})
     assert ids(run(repo)) == ["test-file-deleted"]
+
+
+COVERAGERC_90 = "[run]\nbranch = True\n\n[report]\nfail_under = 90\n"
+
+
+def _move_coveragerc_to_pyproject(make_repo, new_threshold, extra=""):
+    repo = make_repo({".coveragerc": COVERAGERC_90 + extra, "pyproject.toml": "[tool.ruff]\nline-length = 100\n"})
+    delete(repo, ".coveragerc")
+    write(repo, {"pyproject.toml": "[tool.ruff]\nline-length = 100\n\n[tool.coverage.report]\nfail_under = {}\n".format(
+        new_threshold) + extra.replace("omit =", "[tool.coverage.run]\nomit =")})
+    return repo
+
+
+def test_threshold_moved_coveragerc_to_pyproject_not_reported(make_repo):
+    repo = _move_coveragerc_to_pyproject(make_repo, 90)
+    assert run(repo) == []
+
+
+def test_threshold_moved_and_lowered_reported(make_repo):
+    repo = _move_coveragerc_to_pyproject(make_repo, 50)
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert findings[0].path == "pyproject.toml"
+    assert "50" in findings[0].message
+
+
+def test_threshold_moved_and_raised_not_reported(make_repo):
+    repo = _move_coveragerc_to_pyproject(make_repo, 95)
+    assert run(repo) == []
+
+
+def test_exclusion_moved_between_config_files_not_reported(make_repo):
+    repo = make_repo({".coveragerc": "[run]\nomit = src/gen/*\n", "pyproject.toml": "[tool.ruff]\nline-length = 100\n"})
+    delete(repo, ".coveragerc")
+    write(repo, {"pyproject.toml": '[tool.ruff]\nline-length = 100\n\n[tool.coverage.run]\nomit = ["src/gen/*"]\n'})
+    assert run(repo) == []
+
+
+def test_jest_config_js_to_ts_not_reported(make_repo):
+    body = "module.exports = {\n  coverageThreshold: {\n    global: {\n      branches: 80,\n    },\n  },\n  testPathIgnorePatterns: ['gen'],\n};\n"
+    repo = make_repo({"jest.config.js": body})
+    delete(repo, "jest.config.js")
+    write(repo, {"jest.config.ts": body})
+    changes = head_changes(repo)
+    assert sorted(c.status for c in changes) == ["A", "D"]
+    assert run_rules(changes, {}, repo) == []
+
+
+def test_threshold_removed_with_other_family_untouched_still_reported(make_repo):
+    repo = make_repo({".coveragerc": COVERAGERC_90, "jest.config.js": "module.exports = { coverageThreshold: { global: { branches: 90 } } };\n"})
+    delete(repo, ".coveragerc")
+    write(repo, {"jest.config.js": "module.exports = { coverageThreshold: { global: { branches: 90 } } };\n// edited\n"})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert findings[0].path == ".coveragerc"
+
+
+def test_ignore_flag_respelling_not_reported(make_repo):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q --ignore tests/slow\n"})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = -q --ignore=tests/slow/\n"})
+    assert run(repo) == []
+
+
+def test_omit_respelling_not_reported(make_repo):
+    base = '[tool.coverage.run]\nomit = [\n    "src/gen/*",\n]\n'
+    repo = make_repo({"pyproject.toml": base})
+    write(repo, {"pyproject.toml": base.replace('"src/gen/*"', "'src/gen/*'")})
+    assert run(repo) == []
+
+
+def test_toml_comment_quote_not_an_item(make_repo):
+    base = '[tool.coverage.run]\nomit = [\n    "src/gen/*",\n]\n'
+    repo = make_repo({"pyproject.toml": base})
+    write(repo, {"pyproject.toml": base.replace('"src/gen/*",', '"src/gen/*",  # was "src/old/*"')})
+    assert run(repo) == []
