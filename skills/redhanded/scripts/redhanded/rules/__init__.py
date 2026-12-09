@@ -1,0 +1,35 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable, Dict, List, Tuple
+
+from ..model import FileChange, Finding
+
+# A rule sees every change (needed for move detection) and the repo root.
+Rule = Callable[[List[FileChange], Path], List[Finding]]
+
+# rule_id -> (default severity, rule function). Rule modules register themselves below.
+ALL_RULES: Dict[str, Tuple[str, Rule]] = {}
+
+
+def run_rules(changes: List[FileChange], severities: Dict[str, str], root: Path) -> List[Finding]:
+    """Run every registered rule that is not switched off.
+
+    `severities` maps rule ids to "block", "warn" or "off" and overrides the default.
+    Changes with a `skipped_reason` (binary, too large) are not shown to the rules.
+    """
+    usable = [c for c in changes if c.skipped_reason is None]
+    findings: List[Finding] = []
+    for rule_id, (default, func) in ALL_RULES.items():
+        severity = severities.get(rule_id, default)
+        if severity == "off":
+            continue
+        for finding in func(usable, root):
+            finding.severity = severity
+            findings.append(finding)
+    return findings
+
+
+from . import common  # noqa: E402  (registers the common rules)
+
+ALL_RULES.update(common.RULES)

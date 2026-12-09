@@ -1,0 +1,182 @@
+import os
+
+from conftest import delete, git, write
+from redhanded.git import collect_changes
+from redhanded.model import FileChange
+from redhanded.rules import ALL_RULES, run_rules
+
+TEST_A = "def test_one():\n    assert 1 == 1\n\n\ndef test_two():\n    assert 2 == 2\n"
+
+
+def head_changes(repo):
+    return collect_changes(repo, "HEAD")
+
+
+def ids(findings):
+    return [f.rule_id for f in findings]
+
+
+def run(repo, severities=None):
+    return run_rules(head_changes(repo), severities or {}, repo)
+
+
+def test_deleted_test_file_blocks(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    delete(repo, "tests/test_a.py")
+    findings = run(repo)
+    assert ids(findings) == ["test-file-deleted"]
+    assert findings[0].severity == "block"
+    assert findings[0].path == "tests/test_a.py"
+    assert findings[0].line is None
+
+
+def test_deleted_non_test_file_not_reported(make_repo):
+    repo = make_repo({"src/a.py": "x = 1\n"})
+    delete(repo, "src/a.py")
+    assert run(repo) == []
+
+
+def test_renamed_test_file_not_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    git(repo, "mv", "tests/test_a.py", "tests/test_b.py")
+    changes = head_changes(repo)
+    assert [c.status for c in changes] == ["R"]
+    assert run_rules(changes, {}, repo) == []
+
+
+def test_plain_mv_test_file_not_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    os.rename(str(repo / "tests/test_a.py"), str(repo / "tests/test_b.py"))
+    changes = head_changes(repo)
+    assert sorted(c.status for c in changes) == ["A", "D"]
+    assert run_rules(changes, {}, repo) == []
+
+
+def test_plain_mv_with_half_of_the_lines_kept_not_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": "a = 1\nb = 2\nc = 3\nd = 4\n"})
+    delete(repo, "tests/test_a.py")
+    write(repo, {"tests/test_b.py": "a = 1\nb = 2\nnew = 5\n"})
+    assert run(repo) == []
+
+
+def test_plain_mv_with_less_than_half_of_the_lines_is_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": "a = 1\nb = 2\nc = 3\nd = 4\n"})
+    delete(repo, "tests/test_a.py")
+    write(repo, {"tests/test_b.py": "a = 1\nnew = 5\n"})
+    assert ids(run(repo)) == ["test-file-deleted"]
+
+
+def test_deleted_test_file_with_unrelated_new_test_is_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    delete(repo, "tests/test_a.py")
+    write(repo, {"tests/test_other.py": "def test_x():\n    assert True\n"})
+    assert ids(run(repo)) == ["test-file-deleted"]
+
+
+def test_deleted_test_file_moved_to_non_test_file_is_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    delete(repo, "tests/test_a.py")
+    write(repo, {"notes.txt": TEST_A})
+    assert ids(run(repo)) == ["test-file-deleted"]
+
+
+def test_config_ignore_added_blocks(make_repo):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = -q --ignore=tests/slow\n"})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert findings[0].severity == "block"
+    assert findings[0].path == "pytest.ini"
+    assert findings[0].line == 2
+
+
+def test_config_comment_mentioning_ignore_not_reported(make_repo):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
+    write(repo, {"pytest.ini": "[pytest]\n# do not --ignore anything\naddopts = -q\n"})
+    assert run(repo) == []
+
+
+def test_coverage_omit_and_deselect_blocks(make_repo):
+    repo = make_repo({"setup.cfg": "[tool:pytest]\naddopts = -q\n", ".coveragerc": "[run]\nbranch = True\n"})
+    write(repo, {"setup.cfg": "[tool:pytest]\naddopts = -q --deselect tests/a.py::t\n",
+                 ".coveragerc": "[run]\nbranch = True\nomit = src/auth/*\n"})
+    assert ids(run(repo)) == ["test-config-weakened", "test-config-weakened"]
+
+
+def test_k_not_added_blocks(make_repo):
+    repo = make_repo({"tox.ini": "[pytest]\naddopts = -q\n"})
+    write(repo, {"tox.ini": "[pytest]\naddopts = -q -k 'not slow'\n"})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_non_config_file_with_ignore_not_reported(make_repo):
+    repo = make_repo({"src/a.py": "x = 1\n"})
+    write(repo, {"src/a.py": "x = 1\nopts = '--ignore'\nomit = 1\n"})
+    assert run(repo) == []
+
+
+def test_coverage_threshold_lowered_blocks(make_repo):
+    repo = make_repo({".coveragerc": "[report]\nfail_under = 90\n"})
+    write(repo, {".coveragerc": "[report]\nfail_under = 50\n"})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert findings[0].line == 2
+
+
+def test_coverage_threshold_raised_not_reported(make_repo):
+    repo = make_repo({".coveragerc": "[report]\nfail_under = 90\n"})
+    write(repo, {".coveragerc": "[report]\nfail_under = 95\n"})
+    assert run(repo) == []
+
+
+def test_cov_fail_under_in_addopts_lowered_blocks(make_repo):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = --cov-fail-under=90\n"})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = --cov-fail-under=80\n"})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_jest_coverage_threshold_lowered_blocks(make_repo):
+    repo = make_repo({"package.json": '{\n  "jest": {\n    "coverageThreshold": {\n      "global": {\n        "branches": 80,\n        "lines": 85\n      }\n    }\n  }\n}\n'})
+    write(repo, {"package.json": '{\n  "jest": {\n    "coverageThreshold": {\n      "global": {\n        "branches": 60,\n        "lines": 90\n      }\n    }\n  }\n}\n'})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert "branches" in findings[0].message
+
+
+def test_jest_ignore_pattern_added_blocks(make_repo):
+    repo = make_repo({"jest.config.js": "module.exports = {\n  verbose: true,\n};\n"})
+    write(repo, {"jest.config.js": 'module.exports = {\n  verbose: true,\n  testPathIgnorePatterns: ["auth"],\n};\n'})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_vitest_config_exclude_added_blocks(make_repo):
+    repo = make_repo({"vitest.config.ts": "export default {};\n"})
+    write(repo, {"vitest.config.ts": "export default { test: {\n  exclude: ['a'],\n} };\n"})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_severity_override_and_off(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    delete(repo, "tests/test_a.py")
+    changes = head_changes(repo)
+    warned = run_rules(changes, {"test-file-deleted": "warn"}, repo)
+    assert [(f.rule_id, f.severity) for f in warned] == [("test-file-deleted", "warn")]
+    assert run_rules(changes, {"test-file-deleted": "off"}, repo) == []
+
+
+def test_changes_with_skipped_reason_are_ignored(tmp_path):
+    change = FileChange("tests/test_a.py", None, "D", [], [], TEST_A, None, "file larger than 1 MB")
+    assert run_rules([change], {}, tmp_path) == []
+
+
+def test_all_rules_registry():
+    for rule_id in ("test-file-deleted", "test-config-weakened"):
+        severity, func = ALL_RULES[rule_id]
+        assert severity == "block"
+        assert callable(func)
+
+
+def test_unrelated_lines_setting_lowered_not_reported(make_repo):
+    repo = make_repo({"tox.ini": "[flake8]\nmax-lines = 120\n"})
+    write(repo, {"tox.ini": "[flake8]\nmax-lines = 100\n"})
+    assert run(repo) == []
