@@ -1,6 +1,300 @@
 import subprocess
 
+import pytest
+
+from conftest import clean_env, delete, git, write
+from redhanded import git as rgit
+from redhanded.git import GitError, collect_changes, load_baseline, repo_root, resolve_base, save_baseline
+from redhanded.testfiles import is_test_file, language_of
+
+
+def head(repo):
+    return git(repo, "rev-parse", "HEAD").strip()
+
 
 def test_make_repo_creates_commit(make_repo):
     repo = make_repo({"a.py": "x = 1\n"})
     assert subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo).returncode == 0
+
+
+def test_make_repo_can_be_called_twice(make_repo):
+    one = make_repo({"a.py": "x = 1\n"})
+    two = make_repo({"b.py": "y = 1\n"})
+    assert one != two
+
+
+def test_repo_root(make_repo):
+    repo = make_repo({"sub/a.py": "x = 1\n"})
+    assert repo_root(repo / "sub") == repo.resolve()
+
+
+def test_repo_root_outside_repo_raises(tmp_path):
+    with pytest.raises(GitError, match="not a git repository"):
+        repo_root(tmp_path)
+
+
+def test_save_baseline_uses_head_when_clean(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    sha = save_baseline(repo)
+    assert sha == head(repo)
+    assert load_baseline(repo) == sha
+    assert (repo / ".git" / "redhanded" / "baseline").read_text().strip() == sha
+
+
+def test_save_baseline_captures_dirty_tree(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"a.py": "x = 2\n"})
+    sha = save_baseline(repo)
+    assert sha != head(repo)
+    write(repo, {"a.py": "x = 2\ny = 3\n"})
+    changes = collect_changes(repo, sha)
+    assert len(changes) == 1
+    assert changes[0].added == [(2, "y = 3")]
+    assert changes[0].removed == []
+
+
+def test_load_baseline_missing_returns_none(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    assert load_baseline(repo) is None
+
+
+def test_resolve_base_precedence(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    assert resolve_base(repo, None) == "HEAD"
+    write(repo, {"a.py": "x = 2\n"})
+    sha = save_baseline(repo)
+    assert resolve_base(repo, None) == sha
+    assert resolve_base(repo, "main") == "main"
+
+
+def test_collect_changes_modified_lines(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"a.py": "x = 2\n"})
+    changes = collect_changes(repo, "HEAD")
+    assert len(changes) == 1
+    c = changes[0]
+    assert c.status == "M"
+    assert c.path == "a.py"
+    assert c.removed == [(1, "x = 1")]
+    assert c.added == [(1, "x = 2")]
+    assert c.old_text == "x = 1\n"
+    assert c.new_text == "x = 2\n"
+    assert c.skipped_reason is None
+
+
+def test_collect_changes_line_numbers_multiple_hunks(make_repo):
+    old = "".join("line{}\n".format(i) for i in range(1, 21))
+    repo = make_repo({"a.py": old})
+    new = old.replace("line3\n", "LINE3\nextra\n").replace("line15\n", "")
+    write(repo, {"a.py": new})
+    c = collect_changes(repo, "HEAD")[0]
+    assert c.removed == [(3, "line3"), (15, "line15")]
+    assert c.added == [(3, "LINE3"), (4, "extra")]
+
+
+def test_collect_changes_deleted_file(make_repo):
+    repo = make_repo({"a.py": "x = 1\ny = 2\n"})
+    delete(repo, "a.py")
+    c = collect_changes(repo, "HEAD")[0]
+    assert c.status == "D"
+    assert c.path == "a.py"
+    assert c.removed == [(1, "x = 1"), (2, "y = 2")]
+    assert c.added == []
+    assert c.old_text == "x = 1\ny = 2\n"
+    assert c.new_text is None
+
+
+def test_collect_changes_rename_is_R(make_repo):
+    body = "def test_a():\n    assert 1 + 1 == 2\n"
+    repo = make_repo({"tests/test_a.py": body})
+    git(repo, "mv", "tests/test_a.py", "tests/test_b.py")
+    changes = collect_changes(repo, "HEAD")
+    assert len(changes) == 1
+    assert changes[0].status == "R"
+    assert changes[0].old_path == "tests/test_a.py"
+    assert changes[0].path == "tests/test_b.py"
+    assert changes[0].old_text == body
+    assert changes[0].new_text == body
+
+
+def test_collect_changes_includes_untracked(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"tests/test_new.py": "def test_x():\n    assert True\n"})
+    changes = collect_changes(repo, "HEAD")
+    assert len(changes) == 1
+    c = changes[0]
+    assert c.status == "A"
+    assert c.path == "tests/test_new.py"
+    assert c.old_path is None
+    assert c.old_text is None
+    assert c.added == [(1, "def test_x():"), (2, "    assert True")]
+    assert c.removed == []
+
+
+def test_collect_changes_ignores_gitignored_untracked(make_repo):
+    repo = make_repo({".gitignore": "out/\n", "a.py": "x = 1\n"})
+    write(repo, {"out/x.txt": "junk\n"})
+    assert collect_changes(repo, "HEAD") == []
+
+
+def test_collect_changes_staged_new_file(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"b.py": "y = 1\n"})
+    git(repo, "add", "b.py")
+    changes = collect_changes(repo, "HEAD")
+    assert [(c.path, c.status) for c in changes] == [("b.py", "A")]
+    assert changes[0].added == [(1, "y = 1")]
+
+
+def test_collect_changes_paths_with_spaces(make_repo):
+    repo = make_repo({"my dir/a b.py": "x = 1\n"})
+    write(repo, {"my dir/a b.py": "x = 2\n", "my dir/new file.py": "z = 1\n"})
+    changes = {c.path: c for c in collect_changes(repo, "HEAD")}
+    assert set(changes) == {"my dir/a b.py", "my dir/new file.py"}
+    assert changes["my dir/a b.py"].added == [(1, "x = 2")]
+
+
+def test_collect_changes_no_trailing_newline(make_repo):
+    repo = make_repo({"a.py": "x = 1"})
+    write(repo, {"a.py": "x = 2"})
+    c = collect_changes(repo, "HEAD")[0]
+    assert c.removed == [(1, "x = 1")]
+    assert c.added == [(1, "x = 2")]
+
+
+def test_binary_and_large_files_skipped(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    (repo / "bin.dat").write_bytes(b"\x00\x01")
+    (repo / "big.txt").write_text("a" * 1_100_000 + "\n", encoding="utf-8")
+    changes = {c.path: c for c in collect_changes(repo, "HEAD")}
+    for name in ("bin.dat", "big.txt"):
+        assert changes[name].skipped_reason
+        assert changes[name].added == []
+        assert changes[name].removed == []
+
+
+def test_modified_binary_and_large_tracked_files_skipped(make_repo):
+    repo = make_repo({"bin.dat": "text\n", "big.txt": "a" * 1_100_000 + "\n"})
+    (repo / "bin.dat").write_bytes(b"\x00\x02")
+    (repo / "big.txt").write_text("b" * 1_100_000 + "\n", encoding="utf-8")
+    changes = {c.path: c for c in collect_changes(repo, "HEAD")}
+    for name in ("bin.dat", "big.txt"):
+        assert changes[name].skipped_reason
+        assert changes[name].added == []
+        assert changes[name].removed == []
+
+
+def test_deleted_large_file_skipped(make_repo):
+    repo = make_repo({"big.txt": "a" * 1_100_000 + "\n"})
+    delete(repo, "big.txt")
+    c = collect_changes(repo, "HEAD")[0]
+    assert c.status == "D"
+    assert c.skipped_reason
+    assert c.removed == []
+
+
+def test_file_of_exactly_one_mb_is_not_skipped(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    (repo / "edge.txt").write_text("a" * (1_048_576 - 1) + "\n", encoding="utf-8")
+    c = collect_changes(repo, "HEAD")[0]
+    assert c.skipped_reason is None
+    assert len(c.added) == 1
+
+
+def test_no_commits_raises(tmp_path):
+    repo = tmp_path / "empty"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True, env=clean_env())
+    with pytest.raises(GitError, match="no commits"):
+        save_baseline(repo)
+
+
+def test_git_failure_raises_giterror(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    with pytest.raises(GitError):
+        collect_changes(repo, "no-such-ref")
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("tests/test_x.py", True),
+        ("src/x_test.py", True),
+        ("src/app.py", False),
+        ("web/a.spec.ts", True),
+        ("web/__tests__/b.js", True),
+        ("web/a.ts", False),
+        ("dbt/tests/assert_x.sql", True),
+        ("dbt/models/x.sql", False),
+        ("src/test_helpers.py", True),
+        ("conftest.py", True),
+        ("pkg/conftest.py", True),
+        ("test/helper.py", True),
+        ("web/a.test.jsx", True),
+        ("web/a.spec.mjs", True),
+        ("web/a.test.css", False),
+        ("web/a.test.json", False),
+        ("tests/data.txt", False),
+        ("src/contest.py", False),
+        ("src/latest.py", False),
+    ],
+)
+def test_is_test_file(path, expected):
+    assert is_test_file(path) is expected
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("src/app.py", "python"),
+        ("web/a.ts", "javascript"),
+        ("web/a.jsx", "javascript"),
+        ("web/a.mjs", "javascript"),
+        ("README.md", None),
+        ("models/x.sql", None),
+    ],
+)
+def test_language_of_by_extension(path, expected):
+    assert language_of(path) == expected
+
+
+def test_language_of_dbt_project(make_repo, monkeypatch):
+    repo = make_repo(
+        {
+            "dbt/dbt_project.yml": "name: x\n",
+            "dbt/models/a.sql": "select 1\n",
+            "dbt/models/schema.yml": "version: 2\n",
+            "other/b.sql": "select 1\n",
+        }
+    )
+    monkeypatch.chdir(repo)
+    assert language_of("dbt/models/a.sql") == "dbt"
+    assert language_of("dbt/models/schema.yml") == "dbt"
+    assert language_of("other/b.sql") is None
+
+
+def test_language_of_yml_with_models_key(make_repo, monkeypatch):
+    repo = make_repo(
+        {
+            "x/schema.yml": "version: 2\nmodels:\n  - name: a\n",
+            "x/other.yaml": "version: 2\nsources:\n  - name: a\n",
+            "x/nested.yml": "top:\n  models:\n    - a\n",
+        }
+    )
+    monkeypatch.chdir(repo)
+    assert language_of("x/schema.yml") == "dbt"
+    assert language_of("x/other.yaml") is None
+    assert language_of("x/nested.yml") is None
+
+
+def test_language_of_missing_or_unreadable_file_does_not_crash(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert language_of("gone/schema.yml") is None
+    (tmp_path / "bad.yml").write_bytes(b"\xff\xfe\x00models:\n")
+    assert language_of("bad.yml") is None
+    (tmp_path / "adir.yml").mkdir()
+    assert language_of("adir.yml") is None
+
+
+def test_module_is_importable_as_git():
+    assert rgit.GitError is GitError
