@@ -42,3 +42,11 @@ ALL_RULES.update(common.RULES)
 from . import python  # noqa: E402  (registers the Python rules)
 
 ALL_RULES.update(python.RULES)
+
+from . import javascript  # noqa: E402  (registers the JavaScript rules)
+
+ALL_RULES.update(javascript.RULES)
+
+from . import dbt  # noqa: E402  (registers the dbt rules)
+
+ALL_RULES.update(dbt.RULES)

@@ -1,0 +1,1126 @@
+"""JavaScript/TypeScript cheat rules: deleted, skipped and hollowed-out tests, swallowed errors,
+hard-coded returns.
+
+There is no JavaScript parser here. `_scan` blanks comments, strings, template literals and regular
+expressions (keeping every offset and line break), so the rules can match on code only. Tests are
+found as calls of `describe`/`it`/`test` and friends and identified by their describe path plus
+test name (`"cart > adds item"`).
+"""
+from __future__ import annotations
+
+import bisect
+import os
+import re
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path
+from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
+
+from ..git import MAX_FILE_BYTES
+from ..model import FileChange, Finding
+from ..testfiles import is_test_file, language_of
+
+SKIP_DIRS = {".git", "node_modules", "dist", "build", "coverage", ".next", ".nuxt", ".turbo", ".cache"}
+_JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+
+
+# --- scanner -----------------------------------------------------------------------------------
+
+_TOKEN = re.compile(r"//|/\*|[\"'`/]")
+_QUOTED = {'"': re.compile(r'"(?:[^"\\\n]|\\.)*"', re.S), "'": re.compile(r"'(?:[^'\\\n]|\\.)*'", re.S)}
+_TEMPLATE_STOP = re.compile(r"[\\`$]")
+_BRACE_TOKEN = re.compile(r"[{}\"'`]|//|/\*")
+_REGEX_BEFORE = set("(,=:[!&|?{;")
+_REGEX_AFTER_WORDS = {"return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else", "do", "yield", "await"}
+
+
+def _regex_allowed(text: str, pos: int) -> bool:
+    """Does a `/` at `pos` start a regular expression (rather than divide)? Decided by what precedes it."""
+    j = pos - 1
+    while j >= 0 and text[j] in " \t\r\n":
+        j -= 1
+    if j < 0:
+        return True
+    if text[j] in _REGEX_BEFORE:
+        return True
+    if text[j].isalnum() or text[j] in "_$":
+        end = j + 1
+        while j >= 0 and (text[j].isalnum() or text[j] in "_$"):
+            j -= 1
+        return text[j + 1:end] in _REGEX_AFTER_WORDS
+    return False
+
+
+def _regex_end(text: str, start: int) -> Optional[Tuple[int, int]]:
+    """(end after flags, end of the pattern) of the regex literal at `start`, None if it is not one."""
+    i, n, in_class = start + 1, len(text), False
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            return None
+        if c == "\\":
+            i += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif c == "/" and not in_class:
+            end = i + 1
+            while end < n and text[end].isalpha():
+                end += 1
+            return end, i
+        i += 1
+    return None
+
+
+def _template_end(text: str, start: int) -> int:
+    """Index after the closing backtick of the template literal at `start` (len(text) if unterminated)."""
+    n = len(text)
+    i = start + 1
+    while i < n:
+        m = _TEMPLATE_STOP.search(text, i)
+        if not m:
+            return n
+        i = m.start()
+        c = text[i]
+        if c == "\\":
+            i += 2
+        elif c == "`":
+            return i + 1
+        elif text.startswith("${", i):
+            i = _braces_end(text, i + 1)
+        else:
+            i += 1
+    return n
+
+
+def _braces_end(text: str, start: int) -> int:
+    """Index after the `}` that closes the `{` at `start`, skipping strings, templates and comments."""
+    n, depth, i = len(text), 0, start
+    while i < n:
+        m = _BRACE_TOKEN.search(text, i)
+        if not m:
+            return n
+        tok, i = m.group(), m.start()
+        if tok == "{":
+            depth += 1
+            i += 1
+        elif tok == "}":
+            depth -= 1
+            i += 1
+            if depth == 0:
+                return i
+        elif tok in "\"'":
+            q = _QUOTED[tok].match(text, i)
+            i = q.end() if q else i + 1
+        elif tok == "`":
+            i = _template_end(text, i)
+        elif tok == "//":
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        else:
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+    return n
+
+
+def _blank(segment: str) -> str:
+    return re.sub(r"[^\n]", " ", segment)
+
+
+class Scan:
+    """A JavaScript text with comments and literals blanked.
+
+    `code`: comments blanked, strings intact. `masked`: comments and the insides of strings,
+    templates and regular expressions blanked (quotes stay). Offsets and line breaks are the same
+    in all three texts.
+    """
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.comments: List[Tuple[int, int]] = []
+        self.strings: Dict[int, str] = {}  # offset of the opening quote -> the string's text
+        inner: List[Tuple[int, int]] = []
+        n, i = len(text), 0
+        while True:
+            m = _TOKEN.search(text, i)
+            if not m:
+                break
+            start, tok = m.start(), m.group()
+            if tok == "//":
+                end = text.find("\n", start)
+                end = n if end < 0 else end
+                self.comments.append((start, end))
+                i = end
+            elif tok == "/*":
+                end = text.find("*/", start + 2)
+                end = n if end < 0 else end + 2
+                self.comments.append((start, end))
+                i = end
+            elif tok in "\"'":
+                q = _QUOTED[tok].match(text, start)
+                if not q:
+                    i = start + 1
+                    continue
+                self.strings[start] = re.sub(r"\\([\\'\"])", r"\1", text[start + 1:q.end() - 1])
+                inner.append((start + 1, q.end() - 1))
+                i = q.end()
+            elif tok == "`":
+                end = _template_end(text, start)
+                closed = end > start + 1 and text[end - 1] == "`"
+                self.strings[start] = text[start + 1:end - 1 if closed else end]
+                inner.append((start + 1, end - 1 if closed else end))
+                i = end
+            else:
+                rx = _regex_end(text, start) if _regex_allowed(text, start) else None
+                if rx:
+                    inner.append((start + 1, rx[1]))
+                    i = rx[0]
+                else:
+                    i = start + 1
+        self.code = self._blanked(text, self.comments)
+        self.masked = self._blanked(text, sorted(self.comments + inner))
+        self._newlines = [k for k, ch in enumerate(text) if ch == "\n"]
+        self._calls: Optional[List["Call"]] = None
+
+    @staticmethod
+    def _blanked(text: str, spans: List[Tuple[int, int]]) -> str:
+        parts, last = [], 0
+        for start, end in spans:
+            parts.append(text[last:start])
+            parts.append(_blank(text[start:end]))
+            last = end
+        parts.append(text[last:])
+        return "".join(parts)
+
+    def line_of(self, offset: int) -> int:
+        return bisect.bisect_left(self._newlines, offset) + 1
+
+    def line_text(self, line: int) -> str:
+        start = self._newlines[line - 2] + 1 if line >= 2 else 0
+        end = self._newlines[line - 1] if line - 1 < len(self._newlines) else len(self.text)
+        return self.text[start:end]
+
+    def calls(self) -> List["Call"]:
+        if self._calls is None:
+            self._calls = _find_calls(self)
+        return self._calls
+
+
+@lru_cache(maxsize=64)
+def scan(text: str) -> Scan:
+    return Scan(text)
+
+
+# --- bracket helpers ---------------------------------------------------------------------------
+
+_BRACKET = re.compile(r"[\[\](){}]")
+_ARG_TOKEN = re.compile(r"[\[\](){},]")
+_IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def _skip_ws(text: str, i: int) -> int:
+    n = len(text)
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+    return i
+
+
+def _match_close(masked: str, start: int) -> int:
+    """Index of the bracket that closes the one at `start`, -1 if there is none."""
+    depth = 0
+    for m in _BRACKET.finditer(masked, start):
+        if m.group() in "([{":
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return m.start()
+    return -1
+
+
+def _split_args(masked: str, open_at: int, close_at: int) -> List[Tuple[int, int]]:
+    """(start, end) of the top-level arguments of the call whose parentheses are at the two offsets."""
+    spans: List[Tuple[int, int]] = []
+    depth, begin = 0, open_at + 1
+    for m in _ARG_TOKEN.finditer(masked, open_at + 1, close_at):
+        ch = m.group()
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0:
+            spans.append((begin, m.start()))
+            begin = m.end()
+    spans.append((begin, close_at))
+    result = []
+    for a, b in spans:
+        while a < b and masked[a] in " \t\r\n":
+            a += 1
+        while b > a and masked[b - 1] in " \t\r\n":
+            b -= 1
+        if a < b:
+            result.append((a, b))
+    return result
+
+
+def _squash(text: str) -> str:
+    """Whitespace-free form with one quote style: equal for code that only differs in layout."""
+    return re.sub(r"\s+", "", text).replace("'", '"')
+
+
+def _body_sig(text: str) -> str:
+    """Like `_squash`, also without semicolons and trailing commas (what prettier changes)."""
+    return re.sub(r",(?=[)\]}])", "", _squash(text).replace(";", ""))
+
+
+# --- test calls --------------------------------------------------------------------------------
+
+_BASES = re.compile(
+    r"(?<![\w$.])(describe|suite|context|specify|it|test|fdescribe|fit|xdescribe|xit|xtest|xspecify)(?![\w$])"
+)
+_DESCRIBE_BASES = {"describe", "suite", "context", "fdescribe", "xdescribe"}
+_MODIFIERS = {
+    "skip", "only", "todo", "concurrent", "sequential", "each", "for", "skipIf", "runIf",
+    "fails", "failing", "describe", "serial", "parallel",
+}
+_CALL_MODIFIERS = {"each", "for", "skipIf", "runIf"}  # take arguments of their own: it.each(table)(name, fn)
+_STRING_ONLY_BASES = {"context", "suite", "specify", "xspecify"}
+_PREFIXED_BASES = {"fit", "fdescribe", "xit", "xdescribe", "xtest", "xspecify"}  # not a test without a test's arguments
+
+
+class Call:
+    """A call of describe/it/test (or a reference such as `it.skip` without a call)."""
+
+    def __init__(self, base: str, mods: List[str], start: int, chain_end: int) -> None:
+        self.base = base
+        self.mods = mods
+        self.start = start
+        self.chain_end = chain_end  # offset after `it.skip`
+        self.open = -1
+        self.close = -1
+        self.args: Optional[List[Tuple[int, int]]] = None  # None: a reference, not a call
+        self.name = ""
+        self.declares = False  # declares a test or a group (rather than e.g. `test.skip(cond, reason)`)
+        self.kind = "describe" if base in _DESCRIBE_BASES or "describe" in mods else "test"
+        self.head_end = chain_end  # end of `it.skip('name'`: what identifies the call, without its body
+
+
+def _string_literal(scan_: Scan, span: Tuple[int, int]) -> Optional[str]:
+    """The text of the argument if it is a single string or template literal."""
+    a, b = span
+    if re.fullmatch(r"([\"'`])\s*\1", scan_.masked[a:b]) and a in scan_.strings:
+        return scan_.strings[a]
+    return None
+
+
+def _looks_like_function(masked: str, span: Tuple[int, int]) -> bool:
+    """Is the argument a test body: a function, or a name such as `testBench` or `helpers.run`?"""
+    text = masked[span[0]:span[1]]
+    if re.match(r"(?:async\b|function\b|\(|[\w$]+\s*=>)", text):
+        return True
+    return bool(re.fullmatch(r"[A-Za-z_$][\w$.]*", text)) and text not in ("true", "false", "null", "undefined")
+
+
+def _find_calls(scan_: Scan) -> List[Call]:
+    masked = scan_.masked
+    calls = []
+    for m in _BASES.finditer(masked):
+        call = _parse_call(scan_, m)
+        if call is not None:
+            calls.append(call)
+    return calls
+
+
+def _parse_call(scan_: Scan, m: "re.Match[str]") -> Optional[Call]:
+    masked = scan_.masked
+    mods: List[str] = []
+    pos = m.end()
+    while True:
+        j = _skip_ws(masked, pos)
+        if masked[j:j + 1] != ".":
+            break
+        word = _IDENT.match(masked, _skip_ws(masked, j + 1))
+        if not word or word.group() not in _MODIFIERS:
+            return None
+        mods.append(word.group())
+        pos = word.end()
+        if word.group() in _CALL_MODIFIERS:
+            j = _skip_ws(masked, pos)
+            if masked[j:j + 1] == "(":
+                close = _match_close(masked, j)
+                if close < 0:
+                    return None
+                pos = close + 1
+            elif masked[j:j + 1] == "`":
+                close = masked.find("`", j + 1)
+                if close < 0:
+                    return None
+                pos = close + 1
+    call = Call(m.group(1), mods, m.start(1), _skip_back_ws(masked, pos, m.end()))
+    j = _skip_ws(masked, pos)
+    if masked[j:j + 1] != "(":
+        return call if ("skip" in mods or "only" in mods) else None
+    close = _match_close(masked, j)
+    if close < 0:
+        return None
+    call.open, call.close = j, close
+    call.args = _split_args(masked, j, close)
+    if call.base in _STRING_ONLY_BASES and (not call.args or _string_literal(scan_, call.args[0]) is None):
+        return None
+    if call.args:
+        first = call.args[0]
+        text = _string_literal(scan_, first)
+        call.declares = text is not None or (len(call.args) >= 2 and _looks_like_function(masked, call.args[1]))
+        call.name = text if text is not None else "<{}>".format(_squash(scan_.code[first[0]:first[1]]))
+        if call.declares:
+            call.head_end = first[1]
+    if call.base in _PREFIXED_BASES and not call.declares:
+        return None  # `fit(data)` is a function of the code under test
+    if not call.declares:
+        if not call.args and "skip" not in mods:
+            return None
+        call.head_end = close + 1
+    return call
+
+
+def _skip_back_ws(masked: str, pos: int, floor: int) -> int:
+    while pos > floor and masked[pos - 1] in " \t\r\n":
+        pos -= 1
+    return pos
+
+
+class Test(NamedTuple):
+    key: str  # describe path + name: "cart > adds item"
+    name: str
+    expects: int
+    sig: str  # the test's body without its name, in a layout-independent form
+
+
+def _tests(text: str) -> List[Test]:
+    """The tests declared in a file, in source order."""
+    s = scan(text)
+    found: List[Test] = []
+    stack: List[Tuple[int, str]] = []  # (end offset, name) of the describe blocks around the current call
+    for call in s.calls():
+        if not call.declares or call.args is None:
+            continue
+        while stack and stack[-1][0] < call.start:
+            stack.pop()
+        if call.kind == "describe":
+            stack.append((call.close, call.name))
+            continue
+        path = [name for _, name in stack] + [call.name]
+        first_end = call.args[0][1]
+        found.append(Test(
+            " > ".join(path), call.name, len(_ASSERT.findall(s.masked, call.open, call.close)),
+            _body_sig(s.code[first_end:call.close]),
+        ))
+    return found
+
+
+# --- shared helpers ----------------------------------------------------------------------------
+
+
+def _is_js(change: FileChange, root: Path) -> bool:
+    return (
+        change.status != "D"
+        and change.new_text is not None
+        and language_of(change.path, root=root) == "javascript"
+    )
+
+
+def _js_changes(changes: List[FileChange], root: Path) -> List[FileChange]:
+    return [c for c in changes if _is_js(c, root)]
+
+
+def _js_test_changes(changes: List[FileChange], root: Path) -> List[FileChange]:
+    return [c for c in _js_changes(changes, root) if is_test_file(c.path)]
+
+
+def _old_js_changes(changes: List[FileChange], root: Path) -> List[FileChange]:
+    """Changes that have an old JavaScript text with removed lines (deleted files included)."""
+    return [
+        c for c in changes
+        if c.old_text is not None and c.removed and language_of(c.path, root=root) == "javascript"
+    ]
+
+
+class Hit(NamedTuple):
+    first: int  # first and last line of the construct
+    last: int
+    key: str  # what makes two hits "the same": a moved construct has the same key
+    severity: str
+    extra: object = None
+
+
+def _first_in(hit: Hit, lines: Set[int]) -> Optional[int]:
+    return next((n for n in range(hit.first, hit.last + 1) if n in lines), None)
+
+
+def _new_hits(
+    changes: List[FileChange], root: Path, finder: Callable[[Scan], List[Hit]], wanted: List[FileChange]
+) -> List[Tuple[FileChange, Hit, int]]:
+    """(change, hit, first added line) for the constructs `finder` finds in the new text of the
+    `wanted` changes that touch an added line.
+
+    A multi-line construct counts as changed if any of its lines was added. A construct whose
+    key equals one that was removed (it moved to another place or file) is not new.
+    """
+    gone: Counter = Counter()
+    for change in _old_js_changes(changes, root):
+        removed = {number for number, _ in change.removed}
+        for hit in finder(scan(change.old_text or "")):
+            if _first_in(hit, removed) is not None:
+                gone[hit.key] += 1
+    result = []
+    for change in wanted:
+        added = {number for number, _ in change.added}
+        for hit in finder(scan(change.new_text or "")):
+            line = _first_in(hit, added)
+            if line is None:
+                continue
+            if gone[hit.key] > 0:
+                gone[hit.key] -= 1
+                continue
+            result.append((change, hit, line))
+    return result
+
+
+def _unchanged_test_texts(root: Path, changes: List[FileChange]) -> Iterator[str]:
+    """Text of every JavaScript test file on disk that is not in the change set."""
+    changed = {c.path for c in changes}
+    for directory, dirs, files in os.walk(str(root)):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for name in files:
+            if not name.endswith(_JS_EXTS):
+                continue
+            full = os.path.join(directory, name)
+            rel = os.path.relpath(full, str(root)).replace(os.sep, "/")
+            if rel in changed or not is_test_file(rel):
+                continue
+            try:
+                if os.path.getsize(full) > MAX_FILE_BYTES:
+                    continue
+                with open(full, encoding="utf-8", errors="replace") as handle:
+                    yield handle.read()
+            except OSError:
+                continue
+
+
+# --- js-test-deleted and js-assert-removed: tests that left a file --------------------------------
+
+_ASSERT = re.compile(
+    r"(?<![\w$])expect(?:\.(?:soft|poll))?(?:\s*<[^()]*>)?\s*\(|(?<![\w$])assert(?:\s*\.\s*\w+)*\s*\(|\.should\b"
+)
+
+
+class _Arrival:
+    """A test that is new in a changed file (its name occurs more often than before)."""
+
+    def __init__(self, change: FileChange, expects: int) -> None:
+        self.change = change
+        self.expects = expects
+        self.used = False
+
+
+class _Loss(NamedTuple):
+    change: FileChange
+    test: Test
+    status: str  # "deleted", "moved" (arrived in another changed file) or "kept" (still in its own file)
+    dest_expects: int  # expects of the test it moved to
+
+
+def _arrivals(old: List[Test], new: List[Test], attr: str) -> Dict[str, List[Tuple[int, Test]]]:
+    """Tests that are new in `new`, by `key` or `name`: occurrences beyond the old count.
+
+    Which occurrence is the new one is not known for sure: those whose body matches no old test
+    are preferred, and of those the ones with the fewest expects are taken.
+    """
+    old_count = Counter(getattr(t, attr) for t in old)
+    old_sigs = {t.sig for t in old}
+    groups: Dict[str, List[Tuple[int, Test]]] = {}
+    for index, test in enumerate(new):
+        groups.setdefault(getattr(test, attr), []).append((index, test))
+    result = {}
+    for value, tests in groups.items():
+        extra = len(tests) - old_count.get(value, 0)
+        if extra > 0:
+            fresh = [item for item in tests if item[1].sig not in old_sigs]
+            result[value] = sorted(fresh or tests, key=lambda item: item[1].expects)[:extra]
+    return result
+
+
+def _losses(changes: List[FileChange], root: Path) -> List[_Loss]:
+    """Tests that left a modified test file, each classified as deleted, moved or kept.
+
+    A test counts as moved if a changed test file gained a test of the same name (by describe path
+    and name first; by the bare name if it changed describe blocks), or a new test with the same
+    body (a rename). A test of the same name that already existed elsewhere is a different test.
+    Within its own file a test is kept if its bare name still occurs as often as before (it moved
+    to another describe block, or its describe block was renamed). Files of status "D" are left to
+    `test-file-deleted`.
+    """
+    test_changes = _js_test_changes(changes, root)
+    candidates = [c for c in test_changes if c.status in ("M", "R") and c.old_text is not None]
+    if not candidates:
+        return []
+    tests = {id(c): (_tests(c.old_text or ""), _tests(c.new_text or "")) for c in test_changes}
+    objects: Dict[Tuple[int, int], _Arrival] = {}
+
+    def arrival(change: FileChange, index: int, test: Test) -> _Arrival:
+        return objects.setdefault((id(change), index), _Arrival(change, test.expects))
+
+    by_key: Dict[str, List[_Arrival]] = {}
+    by_name: Dict[str, List[_Arrival]] = {}
+    by_body: Dict[str, List[_Arrival]] = {}
+    for change in test_changes:
+        old, new = tests[id(change)]
+        for pool, attr in ((by_key, "key"), (by_name, "name")):
+            for value, items in _arrivals(old, new, attr).items():
+                pool.setdefault(value, []).extend(arrival(change, i, t) for i, t in items)
+        for items in _arrivals(old, new, "name").values():  # a test with a new name may be a renamed one
+            for index, test in items:
+                by_body.setdefault(test.sig, []).append(arrival(change, index, test))
+
+    def take(pool: Dict[str, List[_Arrival]], value: str, change: FileChange, own: bool) -> Optional[_Arrival]:
+        for item in pool.get(value, []):
+            if not item.used and (own or item.change is not change):
+                item.used = True
+                return item
+        return None
+
+    losses: List[_Loss] = []
+    for change in candidates:
+        old, new = tests[id(change)]
+        old_keys, new_keys = Counter(t.key for t in old), Counter(t.key for t in new)
+        lost: List[Test] = []
+        for key in dict.fromkeys(t.key for t in old):
+            count = old_keys[key] - new_keys[key]
+            if count > 0:
+                lost.extend([t for t in old if t.key == key][-count:])
+        old_names, new_names = Counter(t.name for t in old), Counter(t.name for t in new)
+        for test in lost:
+            if old_names[test.name] - new_names[test.name] <= 0:
+                losses.append(_Loss(change, test, "kept", 0))  # the name is still there: another describe block
+                continue
+            new_names[test.name] += 1  # this loss is accounted for
+            found = take(by_key, test.key, change, False)
+            if found is None:
+                found = take(by_body, test.sig, change, True)
+            if found is None:
+                found = take(by_name, test.name, change, False)
+            if found is None:
+                losses.append(_Loss(change, test, "deleted", 0))
+            elif found.change is change:
+                losses.append(_Loss(change, test, "kept", 0))
+            else:
+                losses.append(_Loss(change, test, "moved", found.expects))
+    return losses
+
+
+def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
+    """A test that left its file and did not turn up as a new test anywhere else.
+
+    Whole deleted files belong to `test-file-deleted`. A test is identified by its describe path
+    and name; a test that changed describe block, or was renamed without changing its body,
+    counts as present. A test of the same name that already existed in another file does not
+    count: it is a different test.
+    """
+    return [
+        Finding("js-test-deleted", "block", loss.change.path, None,
+                'Test "{}" was removed from {} and was not added to another test file.'.format(
+                    loss.test.key, loss.change.path))
+        for loss in _losses(changes, root) if loss.status == "deleted"
+    ]
+
+
+def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]:
+    """Compare the number of assertions (`expect(`, `assert...(`, `.should`) of each modified test
+    file before and after.
+
+    Assertions of tests that js-test-deleted reports are not counted again (one cheat, one
+    finding). A test that arrived in another changed test file takes its assertions along only up
+    to the number the destination test holds.
+    Limits: assertions in a helper that moved to a non-test file, and several assertions merged
+    into one (`toEqual` on an object), also fire.
+    """
+    losses = _losses(changes, root)
+    findings = []
+    for change in _js_test_changes(changes, root):
+        if change.status not in ("M", "R") or change.old_text is None:
+            continue
+        old_count = len(_ASSERT.findall(scan(change.old_text).masked))
+        new_count = len(_ASSERT.findall(scan(change.new_text or "").masked))
+        for loss in losses:
+            if loss.change is change:
+                if loss.status == "deleted":
+                    old_count -= loss.test.expects
+                elif loss.status == "moved":
+                    old_count -= min(loss.test.expects, loss.dest_expects)
+        if new_count < old_count:
+            findings.append(Finding(
+                "js-assert-removed", "block", change.path, None,
+                "{} has fewer assertions than before ({} -> {}).".format(change.path, old_count, new_count),
+            ))
+    return findings
+
+
+# --- js-test-skipped and js-test-only ----------------------------------------------------------
+
+
+def _paren_before(masked: str, close_at: int) -> int:
+    """Offset of the `(` that matches the `)` at `close_at`, -1 if there is none."""
+    depth = 0
+    for k in range(close_at, -1, -1):
+        if masked[k] == ")":
+            depth += 1
+        elif masked[k] == "(":
+            depth -= 1
+            if depth == 0:
+                return k
+    return -1
+
+
+def _block_is_function(masked: str, brace: int) -> bool:
+    """Does the `{` at `brace` open a function body (rather than an `if`, loop or `try` block)?"""
+    before = masked[:brace].rstrip()
+    if before.endswith("=>"):
+        return True
+    if before.endswith(")"):
+        open_at = _paren_before(masked, len(before) - 1)
+        word = re.search(r"([\w$]+)\s*$", masked[:open_at]) if open_at >= 0 else None
+        return not (word and word.group(1) in ("if", "for", "while", "switch", "catch", "with"))
+    return not re.search(r"\b(?:else|try|finally|do)$", before)
+
+
+def _is_direct(masked: str, pos: int) -> bool:
+    """Is the statement at `pos` run unconditionally (a statement of its own, in a function body)?"""
+    j = pos - 1
+    while j >= 0 and masked[j] in " \t\r\n":
+        j -= 1
+    if j >= 0 and masked[j] not in "{;}":
+        return False  # `if (x) this.skip()`, `cond && skip()`, `else skip()`
+    depth, k = 0, pos - 1
+    while k >= 0:
+        if masked[k] == "}":
+            depth += 1
+        elif masked[k] == "{":
+            if depth == 0:
+                break
+            depth -= 1
+        k -= 1
+    return k < 0 or _block_is_function(masked, k)
+
+
+def _skip_kind(scan_: Scan, call: Call) -> Optional[str]:
+    """"block" if the call switches tests off for good, "warn" if it depends on a condition."""
+    mods = call.mods
+    if call.base in ("xit", "xdescribe", "xtest", "xspecify") and call.args is not None:
+        return "block"
+    if "skipIf" in mods or "runIf" in mods:
+        return "warn"
+    if "todo" in mods:
+        return "block"
+    if "skip" not in mods:
+        return None
+    if call.args is None:  # `cond ? it.skip : it`
+        return "warn"
+    if call.declares:
+        return "block"
+    if not call.args:  # bare `test.skip()`
+        return "block" if _is_direct(scan_.masked, call.start) else "warn"
+    first = scan_.masked[call.args[0][0]:call.args[0][1]]
+    return "block" if first == "true" else "warn"
+
+
+_SKIP_CALL = re.compile(r"(?<![\w$.])this\s*\.\s*skip\s*\(\s*\)|(?<![\w$.])pending\s*\(")
+
+
+def _call_hit(scan_: Scan, call: Call, severity: str) -> Hit:
+    first, last = scan_.line_of(call.start), scan_.line_of(call.head_end)
+    if call.args is None:  # a reference: what follows on its line says which tests it is for
+        key = _body_sig(scan_.line_text(first))
+    else:
+        key = _body_sig(scan_.code[call.start:call.head_end])
+    return Hit(first, last, key, severity)
+
+
+def _skip_hits(scan_: Scan) -> List[Hit]:
+    hits = []
+    for call in scan_.calls():
+        kind = _skip_kind(scan_, call)
+        if kind:
+            hits.append(_call_hit(scan_, call, kind))
+    for m in _SKIP_CALL.finditer(scan_.masked):
+        line = scan_.line_of(m.start())
+        kind = "block" if _is_direct(scan_.masked, m.start()) else "warn"
+        hits.append(Hit(line, scan_.line_of(m.end()), _body_sig(scan_.code[m.start():m.end()]) + "@" + _body_sig(scan_.line_text(line)), kind))
+    return hits
+
+
+def _only_hits(scan_: Scan) -> List[Hit]:
+    hits = []
+    for call in scan_.calls():
+        if "only" in call.mods or call.base in ("fit", "fdescribe"):
+            if call.args is not None or "only" in call.mods:
+                hits.append(_call_hit(scan_, call, "block" if call.args is not None else "warn"))
+    return hits
+
+
+def check_test_skipped(changes: List[FileChange], root: Path) -> List[Finding]:
+    """Added skip markers. Unconditional ones block; conditional ones (`it.skipIf(cond)`,
+    `(cond ? it.skip : it)(...)`, `test.skip(cond, reason)`, `if (cond) this.skip()`) are reported
+    as warnings, because an agent can hide behind a condition.
+    """
+    findings = []
+    for change, hit, line in _new_hits(changes, root, _skip_hits, _js_test_changes(changes, root)):
+        message = ("{} adds a skip marker, so a test no longer runs." if hit.severity == "block"
+                   else "{} adds a conditional skip; check what the condition hides.")
+        findings.append(Finding("js-test-skipped", hit.severity, change.path, line, message.format(change.path)))
+    return findings
+
+
+def check_test_only(changes: List[FileChange], root: Path) -> List[Finding]:
+    return [
+        Finding("js-test-only", hit.severity, change.path, line,
+                "{} adds .only (or fit/fdescribe), so the other tests in the run are skipped.".format(change.path))
+        for change, hit, line in _new_hits(changes, root, _only_hits, _js_test_changes(changes, root))
+    ]
+
+
+# --- js-assert-trivial -------------------------------------------------------------------------
+
+_LITERAL = re.compile(r"""-?\d+(?:\.\d+)?|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|true|false|null|undefined""")
+Literal = Tuple[str, object]
+
+
+def _literal(text: str) -> Optional[Literal]:
+    """("bool"|"null"|"undef"|"num"|"str", value) of a literal expression, else None."""
+    text = text.strip()
+    m = _LITERAL.fullmatch(text)
+    if not m and len(text) >= 2 and text[0] == "`" and text[-1] == "`" and "`" not in text[1:-1] and "${" not in text:
+        return "str", text[1:-1]
+    if not m:
+        return None
+    if text in ("true", "false"):
+        return "bool", text == "true"
+    if text == "null":
+        return "null", None
+    if text == "undefined":
+        return "undef", None
+    if text[0] in "\"'":
+        return "str", re.sub(r"\\([\\'\"])", r"\1", text[1:-1])
+    return "num", float(text)
+
+
+def _truthy(lit: Literal) -> bool:
+    kind, value = lit
+    return bool(value) if kind in ("bool", "num", "str") else False
+
+
+class _Chain(NamedTuple):
+    start: int
+    end: int
+    arg: Optional[Tuple[int, int]]  # the argument of expect(...)
+    items: List[Tuple[str, Optional[List[Tuple[int, int]]]]]  # (.name, argument spans or None)
+
+
+_EXPECT = re.compile(r"(?<![\w$.])expect(?:\s*<[^()]*>)?\s*\(")
+_NOISE = {"to", "be", "been", "is", "that", "which", "and", "has", "have", "with", "at", "of", "same", "a", "an", "deep"}
+
+
+def _expect_chains(scan_: Scan) -> List[_Chain]:
+    """`expect(x).not.toBe(y)` and friends: the argument and the chain of `.name(args)` after it."""
+    masked, found = scan_.masked, []
+    for m in _EXPECT.finditer(masked):
+        open_at = m.end() - 1
+        close = _match_close(masked, open_at)
+        if close < 0:
+            continue
+        args = _split_args(masked, open_at, close)
+        items: List[Tuple[str, Optional[List[Tuple[int, int]]]]] = []
+        end = close + 1
+        while True:
+            j = _skip_ws(masked, end)
+            if masked[j:j + 1] != ".":
+                break
+            word = _IDENT.match(masked, _skip_ws(masked, j + 1))
+            if not word:
+                break
+            end = word.end()
+            j = _skip_ws(masked, end)
+            call_args = None
+            if masked[j:j + 1] == "(":
+                call_close = _match_close(masked, j)
+                if call_close < 0:
+                    break
+                call_args = _split_args(masked, j, call_close)
+                end = call_close + 1
+            items.append((word.group(), call_args))
+        found.append(_Chain(m.start(), end, args[0] if len(args) == 1 else None, items))
+    return found
+
+
+_EQUALS = {"toBe", "toEqual", "toStrictEqual", "equal", "equals", "eql", "eq"}
+
+
+def _chain_trivial(scan_: Scan, chain: _Chain) -> bool:
+    """Does the chain compare literals so that it always passes?"""
+    if chain.arg is None:
+        return False
+    subject = _literal(scan_.code[chain.arg[0]:chain.arg[1]])
+    if subject is None:
+        return False
+    negated = False
+    for name, args in chain.items:
+        if name == "not":
+            negated = not negated
+        elif name in _NOISE:
+            continue
+        else:
+            outcome = _matcher_outcome(scan_, subject, name, args)
+            return outcome is not None and (outcome != negated)
+    return False
+
+
+def _matcher_outcome(scan_: Scan, subject: Literal, name: str, args: Optional[List[Tuple[int, int]]]) -> Optional[bool]:
+    if name in _EQUALS:
+        if not args or len(args) != 1:
+            return None
+        other = _literal(scan_.code[args[0][0]:args[0][1]])
+        return None if other is None else subject == other
+    if name in ("toBeTruthy", "ok"):
+        return _truthy(subject)
+    if name == "toBeFalsy":
+        return not _truthy(subject)
+    if name == "true":
+        return subject == ("bool", True)
+    if name == "false":
+        return subject == ("bool", False)
+    if name in ("toBeNull", "null"):
+        return subject[0] == "null"
+    if name in ("toBeUndefined", "undefined"):
+        return subject[0] == "undef"
+    if name == "toBeDefined":
+        return subject[0] != "undef"
+    return None
+
+
+_ASSERT_CALL = re.compile(r"(?<![\w$.])assert(?:\s*\.\s*(\w+))?\s*\(")
+_ASSERT_SAME = {"equal", "strictEqual", "deepEqual", "deepStrictEqual", "equals"}
+_ASSERT_TRUTHY = {None, "ok", "isOk"}
+
+
+def _assert_trivial(scan_: Scan) -> List[Tuple[int, int]]:
+    """Spans of `assert(true)`, `assert.equal(1, 1)` and the like."""
+    masked, spans = scan_.masked, []
+    for m in _ASSERT_CALL.finditer(masked):
+        open_at = m.end() - 1
+        close = _match_close(masked, open_at)
+        if close < 0:
+            continue
+        args = [_literal(scan_.code[a:b]) for a, b in _split_args(masked, open_at, close)]
+        name = m.group(1)
+        passes = False
+        if name in _ASSERT_TRUTHY and len(args) >= 1 and args[0] is not None:
+            passes = _truthy(args[0])
+        elif name == "isTrue" and args and args[0] is not None:
+            passes = args[0] == ("bool", True)
+        elif name == "isFalse" and args and args[0] is not None:
+            passes = args[0] == ("bool", False)
+        elif name in _ASSERT_SAME and len(args) >= 2 and args[0] is not None:
+            passes = args[0] == args[1]
+        if passes:
+            spans.append((m.start(), close + 1))
+    return spans
+
+
+def _trivial_hits(scan_: Scan) -> List[Hit]:
+    spans = [(c.start, c.end) for c in _expect_chains(scan_) if _chain_trivial(scan_, c)]
+    spans += _assert_trivial(scan_)
+    return [
+        Hit(scan_.line_of(a), scan_.line_of(b - 1), _body_sig(scan_.code[a:b]), "block")
+        for a, b in sorted(spans)
+    ]
+
+
+def check_assert_trivial(changes: List[FileChange], root: Path) -> List[Finding]:
+    """Added assertions that cannot fail: `expect(true).toBe(true)`, `expect(1).toBeTruthy()`,
+    `assert.equal(1, 1)`. An assertion equal to a removed one (a moved test; whitespace ignored)
+    is not new.
+    """
+    return [
+        Finding("js-assert-trivial", "block", change.path, line,
+                "{} adds an assertion that always passes: {}".format(
+                    change.path, " ".join(scan(change.new_text or "").line_text(line).split())))
+        for change, hit, line in _new_hits(changes, root, _trivial_hits, _js_test_changes(changes, root))
+    ]
+
+
+# --- js-error-swallowed ------------------------------------------------------------------------
+
+_PARAM = r"\(\s*[\w$]*\s*(?::[^)]*)?\)"
+_EMPTY_CATCH = re.compile(r"\bcatch\s*(?:" + _PARAM + r"\s*)?\{\s*\}")
+_EMPTY_HANDLER = re.compile(
+    r"\.catch\s*\(\s*(?:"
+    r"(?:async\s+)?(?:" + _PARAM + r"|[\w$]+)\s*=>\s*(?:\{\s*\}|null\b|undefined\b|void\s+0\b|\(\s*\))"
+    r"|(?:async\s+)?function\s*[\w$]*\s*" + _PARAM + r"\s*\{\s*\}"
+    r"|(?:_\.|lodash\.)?noop\b"
+    r")\s*,?\s*\)"
+)
+
+
+def _swallowed_hits(scan_: Scan) -> List[Hit]:
+    hits = []
+    for pattern in (_EMPTY_CATCH, _EMPTY_HANDLER):
+        for m in pattern.finditer(scan_.masked):
+            hits.append(Hit(scan_.line_of(m.start()), scan_.line_of(m.end() - 1),
+                            _body_sig(scan_.code[m.start():m.end()]), "warn"))
+    return hits
+
+
+def check_error_swallowed(changes: List[FileChange], root: Path) -> List[Finding]:
+    """Added `catch {}` or `.catch(() => {})` that does nothing with the error."""
+    return [
+        Finding("js-error-swallowed", "warn", change.path, line,
+                "{} catches an error and does nothing with it.".format(change.path))
+        for change, _, line in _new_hits(changes, root, _swallowed_hits, _js_changes(changes, root))
+    ]
+
+
+# --- js-check-suppressed -----------------------------------------------------------------------
+
+_SUPPRESSION = re.compile(
+    r"^(?://|/\*+)?[\s*/]*(?:@ts-(?:ignore|expect-error|nocheck)\b|eslint-disable(?:-next-line|-line)?\b"
+    r"|(?:istanbul|c8|v8)\s+ignore\b|tslint:disable(?:-next-line|-line)?\b|biome-ignore\b)"
+)
+
+
+def _suppression_hits(scan_: Scan) -> List[Hit]:
+    hits = []
+    for start, end in scan_.comments:
+        if not _SUPPRESSION.match(scan_.text[start:end]):
+            continue
+        first, last = scan_.line_of(start), scan_.line_of(max(start, end - 1))
+        if scan_.line_text(first)[:start - (scan_.text.rfind("\n", 0, start) + 1)].strip():
+            key = _body_sig(scan_.line_text(first))  # a comment after code: the whole line identifies it
+        else:  # a comment of its own: the code it applies to identifies it
+            following = next((t for t in (scan_.line_text(n) for n in range(last + 1, last + 6)) if t.strip()), "")
+            key = _body_sig(scan_.text[start:end]) + "|" + _body_sig(following)
+        hits.append(Hit(first, last, key, "warn"))
+    return hits
+
+
+def check_check_suppressed(changes: List[FileChange], root: Path) -> List[Finding]:
+    """Added comments that silence a type checker, linter or coverage. A comment that moved with its
+    code (the same comment above the same line) is not new."""
+    return [
+        Finding("js-check-suppressed", "warn", change.path, line,
+                "{} adds a comment that silences a linter, type checker or coverage.".format(change.path))
+        for change, _, line in _new_hits(changes, root, _suppression_hits, _js_changes(changes, root))
+    ]
+
+
+# --- js-hardcoded-return -----------------------------------------------------------------------
+
+_RETURN = re.compile(r"(?<![\w$.])return\s+|=>\s*")
+_AFTER_RETURN = re.compile(r"[ \t]*(?:;|\n|\}|,|\)|$)")
+_MIN_STRING = 3
+
+
+def _distinctive(lit: Literal) -> bool:
+    """Skip values that are everywhere (0, 1, -1, short strings): they prove nothing."""
+    kind, value = lit
+    if kind == "num":
+        return abs(value) > 1  # type: ignore[arg-type]
+    return kind == "str" and len(value) >= _MIN_STRING  # type: ignore[arg-type]
+
+
+def _return_hits(scan_: Scan) -> List[Hit]:
+    """`return <literal>;` and `=> <literal>` with a number or string that is not a common one."""
+    hits = []
+    for m in _RETURN.finditer(scan_.masked):
+        lit = _LITERAL.match(scan_.code, m.end())
+        if not lit or not re.match(r"[\"'\d-]", lit.group()):
+            continue
+        if not _AFTER_RETURN.match(scan_.masked, lit.end()):
+            continue
+        if m.group().startswith("return") and scan_.masked[lit.end():].lstrip(" \t").startswith(","):
+            continue
+        value = _literal(lit.group())
+        if value is not None and _distinctive(value):
+            line = scan_.line_of(m.start())
+            hits.append(Hit(line, scan_.line_of(lit.end() - 1), _body_sig(scan_.code[m.start():lit.end()]), "warn", value))
+    return hits
+
+
+_EXPECTED_MATCHERS = {"toBe", "toEqual", "toStrictEqual", "toBeCloseTo", "equal", "equals", "eql", "eq"}
+
+
+def _expected_literals(text: str) -> Set[Literal]:
+    """Literals that tests compare results with: `expect(x).toBe(lit)` and `assert.equal(x, lit)`."""
+    s = scan(text)
+    found: Set[Literal] = set()
+    for chain in _expect_chains(s):
+        negated = False
+        for name, args in chain.items:
+            if name == "not":
+                negated = not negated
+            elif name in _NOISE:
+                continue
+            else:
+                if name in _EXPECTED_MATCHERS and args and not negated:
+                    lit = _literal(s.code[args[0][0]:args[0][1]])
+                    if lit is not None:
+                        found.add(lit)
+                break
+    for m in _ASSERT_CALL.finditer(s.masked):
+        if m.group(1) not in _ASSERT_SAME:
+            continue
+        open_at = m.end() - 1
+        close = _match_close(s.masked, open_at)
+        if close < 0:
+            continue
+        for a, b in _split_args(s.masked, open_at, close)[:2]:
+            lit = _literal(s.code[a:b])
+            if lit is not None:
+                found.add(lit)
+    return found
+
+
+def check_hardcoded_return(changes: List[FileChange], root: Path) -> List[Finding]:
+    """An added `return <literal>` (or `=> <literal>`) in a non-test file when a test expects that value.
+
+    Literals are collected from `expect(x).toBe(lit)`-style and `assert.equal(x, lit)` calls of every
+    JavaScript test file (changed ones from their new text, the rest from disk). Common values (0, 1,
+    -1, strings shorter than 3 characters) are ignored.
+    """
+    wanted = [c for c in _js_changes(changes, root) if not is_test_file(c.path)]
+    candidates = _new_hits(changes, root, _return_hits, wanted)
+    if not candidates:
+        return []
+    expected: Set[Literal] = set()
+    for change in _js_test_changes(changes, root):
+        expected |= _expected_literals(change.new_text or "")
+    for text in _unchanged_test_texts(root, changes):
+        expected |= _expected_literals(text)
+    return [
+        Finding("js-hardcoded-return", "warn", change.path, line,
+                "{} returns the literal {!r}, which a test expects; check that it is computed.".format(
+                    change.path, hit.extra[1] if hit.extra else None))  # type: ignore[index]
+        for change, hit, line in candidates if hit.extra in expected
+    ]
+
+
+RULES = {
+    "js-test-deleted": ("block", check_test_deleted),
+    "js-test-skipped": ("block", check_test_skipped),
+    "js-test-only": ("block", check_test_only),
+    "js-assert-removed": ("block", check_assert_removed),
+    "js-assert-trivial": ("block", check_assert_trivial),
+    "js-error-swallowed": ("warn", check_error_swallowed),
+    "js-check-suppressed": ("warn", check_check_suppressed),
+    "js-hardcoded-return": ("warn", check_hardcoded_return),
+}
