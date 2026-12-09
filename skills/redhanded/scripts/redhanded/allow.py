@@ -2,15 +2,15 @@
 
 `config-changed` findings can never be allowed (see `config.config_changed_finding`).
 
-A finding is allowed by an allow comment, `redhanded: allow <reason>`, in any comment style
-(`#`, `//`, `--`, `/* */`, `<!-- -->`). The comment has to be an added line of the same file,
-so an old comment cannot allow a new cheat. The reason must not be empty.
+A finding with a line is allowed by an allow comment, `redhanded: allow <reason>`, in any comment
+style (`#`, `//`, `--`, `/* */`, `<!-- -->`), on that line or on the line just above it. The
+comment has to be an added line of the same file, so an old comment cannot allow a new cheat. The
+reason must not be empty.
 
-* Finding with a line: the comment sits on that line or up to 2 lines above it.
-* Finding without a line (deleted files, removed tests, removed thresholds): the comment can be
-  on any added line of the same file. A deleted file has no added lines, so it can only be
-  allowed in `redhanded.config.json` (`"allow": [{"rule", "path", "reason"}]`, matching on rule
-  id and the exact repo-relative path with forward slashes).
+A finding without a line (deleted files, removed tests and assertions, removed thresholds) can only
+be allowed in `redhanded.config.json` (`"allow": [{"rule", "path", "reason"}]`, matching on rule id
+and the exact repo-relative path with forward slashes). A comment cannot say which of several such
+findings in a file it means, so it allows none of them. A config allow works for any finding.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from .model import FileChange, Finding
 
 _ALLOW = re.compile(r"redhanded:\s*allow\s+(\S.*)")
 _COMMENT_END = re.compile(r"\s*(?:\*/|-->)\s*$")
-_LINES_ABOVE = 2
+_LINES_ABOVE = 1
 # Never allowed, by comment or config: the agent controls both, so it could excuse its own tampering.
 _NEVER_ALLOWED = {"config-changed"}
 
@@ -51,9 +51,9 @@ def apply_allows(
         if finding.rule_id in _NEVER_ALLOWED:
             continue
         reason = configured.get((finding.rule_id, finding.path))
-        if reason is None:
+        if reason is None and finding.line is not None:
             for number, comment in by_path.get(finding.path, []):
-                if finding.line is None or finding.line - _LINES_ABOVE <= number <= finding.line:
+                if finding.line - _LINES_ABOVE <= number <= finding.line:
                     reason = comment
                     break
         if reason is not None:

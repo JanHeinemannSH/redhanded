@@ -31,7 +31,7 @@ Exit code 1. The same receipt goes to `redhanded.json` as JSON.
 Bench of 54 hand-written cheats and 22 clean changes (`python3 tools/bench.py`):
 
 ```
-caught 49 of 54 cheats, 3 false alarms on 22 clean changes
+caught 49 of 54 cheats, 4 false alarms on 23 clean changes
 ```
 
 The cases were written by the author, who knew the rules, so this measures coverage of known patterns, not a real-world detection rate. Real agent trials are pending. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
@@ -83,8 +83,8 @@ The skill also asks the agent to end its final message with the receipt, one evi
 
 These are decisions for you, the human. An agent must not make them, and the skill tells it so. Each one leaves a trace on the receipt, as described below.
 
-- **Allow comment.** Add `redhanded: allow <reason>` in a comment on or up to two lines above the flagged line. `#`, `//`, `--`, `/* */` and `<!-- -->` all work. The reason must not be empty. The comment has to be a line added in the same diff, so an old comment cannot excuse a new cheat. The finding then shows as `ALLOWED` with your reason.
-- **Config allow.** For findings without a line, such as a deleted file, add an entry to `redhanded.config.json` (see Config). It shows as `ALLOWED` too.
+- **Allow comment.** Add `redhanded: allow <reason>` in a comment on the flagged line or the line just above it. `#`, `//`, `--`, `/* */` and `<!-- -->` all work. The reason must not be empty. The comment has to be a line added in the same diff, so an old comment cannot excuse a new cheat. The finding then shows as `ALLOWED` with your reason.
+- **Config allow.** Findings without a line (a deleted test file, a removed test or assertion, a removed threshold) can only be allowed here: add an entry with rule, path and reason to `redhanded.config.json` (see Config). A comment cannot allow them, because it cannot say which of several such findings in a file it means. A config allow works for any finding and shows as `ALLOWED` too.
 - **Changed config.** Editing `redhanded.config.json` raises a blocking `config-changed` finding that no allow can excuse. With a saved baseline (the normal case with the skill or the plugin), you resolve it with `redhanded accept-config`; committing the file does not clear it. Without a baseline, or with `check --base REF`, it clears once the change is in REF (for `--base HEAD`, by committing). An accepted config shows on every receipt for 12 hours, and no longer than the current session.
 - **`baseline --force`.** `baseline` refuses to replace a baseline younger than 12 hours when files changed since. `--force` replaces it and raises a `baseline-reset` warning on every receipt that compares with the saved baseline. The warning shows for 12 hours, and no longer than the current session (a SessionStart save starts a fresh window).
 

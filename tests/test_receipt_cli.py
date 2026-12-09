@@ -61,7 +61,8 @@ def test_receipt_markdown_shape():
     assert "tests/test_a.py:4" in md
     assert "flaky on CI" in md
     assert "big.lock" in md and "file larger than 1 MB" in md
-    assert md.rstrip().endswith("Allowed findings stay on the receipt. Only the user may allow a finding (comment: redhanded: allow <reason>).")
+    assert md.rstrip().endswith("Only the user may allow a finding (comment: redhanded: allow <reason>; "
+                                "a finding without a line: an allow entry in redhanded.config.json).")
 
 
 def test_receipt_verdict_lines():

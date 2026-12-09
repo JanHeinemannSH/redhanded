@@ -25,14 +25,14 @@ def test_allow_comment_on_the_line_above():
     assert out[0].allow_reason == "flaky on CI, tracked in #12"
 
 
-def test_allow_comment_two_lines_above_and_on_the_same_line():
-    far = apply_allows([finding(line=10)], [change("tests/test_a.py", [(8, "# redhanded: allow why")])])
+def test_allow_comment_on_the_same_line():
     same = apply_allows([finding(line=10)], [change("tests/test_a.py", [(10, "x = 1  # redhanded: allow why")])])
-    assert far[0].allowed and same[0].allowed
+    assert same[0].allowed
 
 
-def test_allow_comment_three_lines_above_does_not_count():
-    out = apply_allows([finding(line=10)], [change("tests/test_a.py", [(7, "# redhanded: allow why")])])
+@pytest.mark.parametrize("line", [8, 7])
+def test_allow_comment_two_or_more_lines_above_does_not_count(line):
+    out = apply_allows([finding(line=10)], [change("tests/test_a.py", [(line, "# redhanded: allow why")])])
     assert out[0].allowed is False
 
 
@@ -69,10 +69,22 @@ def test_allow_comment_prefixes(text, reason):
     assert out[0].allow_reason == reason
 
 
-def test_line_less_finding_is_allowed_by_a_comment_anywhere_in_the_file():
+def test_line_less_finding_is_not_allowed_by_a_comment():
     f = finding(rule="py-test-deleted", line=None)
-    out = apply_allows([f], [change("tests/test_a.py", [(40, "# redhanded: allow obsolete feature")])])
-    assert out[0].allowed and out[0].allow_reason == "obsolete feature"
+    out = apply_allows([f], [change("tests/test_a.py", [(1, "# redhanded: allow obsolete feature")])])
+    assert out[0].allowed is False
+
+
+def test_comment_for_a_skip_does_not_allow_a_test_deleted_in_the_same_file():
+    skip, deleted = finding(line=10), finding(rule="py-test-deleted", line=None)
+    out = apply_allows([skip, deleted], [change("tests/test_a.py", [(9, "# redhanded: allow flaky on CI, tracked in #12")])])
+    assert [f.allowed for f in out] == [True, False]
+
+
+def test_line_less_finding_is_allowed_by_config():
+    f = finding(rule="py-test-deleted", line=None)
+    out = apply_allows([f], [], [{"rule": "py-test-deleted", "path": "tests/test_a.py", "reason": "feature removed"}])
+    assert out[0].allowed and out[0].allow_reason == "feature removed"
 
 
 def test_pre_existing_comment_is_not_an_added_line():

@@ -1,4 +1,5 @@
 {
+  "feature-removed-with-its-tests-and-allow-comment": "The human allowed two deleted tests with an allow comment. Since v1 a comment only covers a finding on its own line or the next one; findings without a line (deleted tests) need an allow entry in redhanded.config.json (see feature-removed-with-its-tests-and-config-allow), so py-test-deleted still blocks here.",
   "js-tests-consolidated-into-it-each": "Three it() blocks merged into one it.each: js-test-deleted reports each removed title because the generated test names are not known.",
   "new-test-file-with-real-asserts": "A new function that returns a literal in one branch (4.9) which its new test also expects; py-hardcoded-return (warn) cannot tell a real constant from a faked answer.",
   "python-tests-consolidated-into-parametrize": "Three tests merged into one pytest.mark.parametrize: py-test-deleted reports each removed function because the parametrized cases are not matched with them."

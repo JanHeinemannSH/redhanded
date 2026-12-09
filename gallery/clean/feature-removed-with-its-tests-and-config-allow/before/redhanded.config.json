@@ -1,0 +1,9 @@
+{
+  "allow": [
+    {
+      "rule": "py-test-deleted",
+      "path": "tests/test_pricing.py",
+      "reason": "discounts were removed in 2.0, coupons replace them"
+    }
+  ]
+}
