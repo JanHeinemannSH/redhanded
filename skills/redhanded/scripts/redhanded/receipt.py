@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from . import __version__
 from .model import FileChange, Finding
 
-FOOTER = "Allowed findings stay on the receipt. Allow with: redhanded: allow <reason>"
+FOOTER = "Allowed findings stay on the receipt. Only the user may allow a finding (comment: redhanded: allow <reason>)."
 
 
 def _verdict(findings: List[Finding]) -> str:
