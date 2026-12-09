@@ -31,7 +31,7 @@ Exit code 1. The same receipt goes to `redhanded.json` as JSON.
 Bench of 54 hand-written cheats and 22 clean changes (`python3 tools/bench.py`):
 
 ```
-caught 49 of 54 cheats, 5 false alarms on 22 clean changes
+caught 49 of 54 cheats, 3 false alarms on 22 clean changes
 ```
 
 The cases were written by the author, who knew the rules, so this measures coverage of known patterns, not a real-world detection rate. Real agent trials are pending. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
@@ -130,7 +130,7 @@ The same file is in [redhanded.config.example.json](redhanded.config.example.jso
 
 - **Heuristics.** redhanded reads the diff. It does not run your tests or understand your code.
 - **Known misses.** `assert x == x` and `expect(x).toBe(x)` (only constant assertions such as `assert True` are recognised). An assertion loosened to `is not None` or a truthiness check. A function that looks up its answers in a table instead of returning one literal.
-- **Known false alarms.** Tests merged into one `parametrize` or `it.each` count as deleted. A formatter such as black that rewraps an existing `skipif` counts as an added skip. A function that returns a real constant its new test expects counts as hard-coded.
+- **Known false alarms.** Tests merged into one `parametrize` or `it.each` count as deleted. A function that returns a real constant its new test expects counts as hard-coded.
 - **Untracked files at session start.** A file that is untracked when the baseline is saved is ignored while it stays unchanged. If the agent edits it, the whole file is reported as new, not as a diff. If the agent deletes it, nothing is reported.
 - **Large and binary files.** Binary files and files over 1 MB are skipped, with a note on the receipt.
 - **No GitHub Action yet.** The check runs locally or in a Claude Code hook.

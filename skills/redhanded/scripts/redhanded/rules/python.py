@@ -325,9 +325,30 @@ def _first_added(span: Tuple[int, int], added: Set[int]) -> Optional[int]:
     return next((n for n in range(span[0], span[1] + 1) if n in added), None)
 
 
-def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str]]:
-    """((first line, last line), "block" | "warn") of marks, decorators and calls that skip tests."""
-    hits: List[Tuple[Tuple[int, int], str]] = []
+_REASON_KEYWORDS = {"reason", "msg"}
+
+
+def _skip_key(node: ast.AST) -> str:
+    """What makes two skips "the same" (a moved or reformatted one): the call without its layout,
+    quotes and reason text. A condition is part of the key, so a changed condition is a new skip."""
+    if isinstance(node, ast.Expr):
+        node = node.value
+    if isinstance(node, ast.Raise):
+        node = node.exc if node.exc is not None else node
+        node = node.func if isinstance(node, ast.Call) else node
+    if not isinstance(node, ast.Call):
+        return ast.dump(node)
+    name = _dotted(node.func) or ""
+    reason_first = name in _ALWAYS_SKIP or name in _UNCONDITIONAL_CALLS or name.endswith((".skipTest", "skip"))
+    args = [a for a in node.args
+            if not (reason_first and isinstance(a, ast.Constant) and isinstance(a.value, str))]
+    keywords = [k for k in node.keywords if k.arg not in _REASON_KEYWORDS]
+    return "|".join([ast.dump(node.func)] + [ast.dump(a) for a in args] + [ast.dump(k) for k in keywords])
+
+
+def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
+    """((first line, last line), "block" | "warn", key) of marks, decorators and calls that skip tests."""
+    hits: List[Tuple[Tuple[int, int], str, str]] = []
     calls = {id(n.func): n for n in ast.walk(tree) if isinstance(n, ast.Call)}
     decorators: Set[int] = set()
     direct: Set[int] = set()  # skip calls that are statements of their own in a function or module body
@@ -347,20 +368,21 @@ def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str]]:
             call = calls.get(id(node))
             kind = _skips(name, call)
             if kind:  # a multi-line decorator counts as changed when any of its lines changed
-                hits.append((_span(call if call is not None else node), kind))
+                target = call if call is not None else node
+                hits.append((_span(target), kind, _skip_key(target)))
         if isinstance(node, _FUNC + (ast.Module,)):
             for statement in node.body:
                 if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
                     if _is_skip_call(statement.value):
                         direct.add(id(statement.value))
-                        hits.append((_span(statement), "block"))
+                        hits.append((_span(statement), "block", _skip_key(statement)))
                 elif isinstance(statement, ast.Raise) and statement.exc is not None:
                     raised = statement.exc.func if isinstance(statement.exc, ast.Call) else statement.exc
                     if _dotted(raised) in _SKIP_EXCEPTIONS:
-                        hits.append((_span(statement), "block"))
+                        hits.append((_span(statement), "block", _skip_key(statement)))
     for node in ast.walk(tree):  # any other skip call (inside an `if`, a `with`, ...) depends on a condition
         if isinstance(node, ast.Call) and id(node) not in direct and _is_skip_call(node):
-            hits.append((_span(node), "warn"))
+            hits.append((_span(node), "warn", _skip_key(node)))
     return hits
 
 
@@ -376,18 +398,46 @@ _SKIP_LINE = re.compile(
 )
 
 
+def _removed_skips(changes: List[FileChange], root: Path) -> Counter:
+    """Keys of the skips that touch a removed line of a Python test file (deleted files included)."""
+    gone: Counter = Counter()
+    for change in changes:
+        if change.old_text is None or not change.removed or not is_test_file(change.path):
+            continue
+        if language_of(change.path, root=root) != "python":
+            continue
+        tree = _parse(change.old_text)
+        if tree is None:
+            continue
+        removed = {number for number, _ in change.removed}
+        for span, _, key in _skip_hits(tree):
+            if _first_added(span, removed) is not None:
+                gone[key] += 1
+    return gone
+
+
 def check_test_skipped(changes: List[FileChange], root: Path) -> List[Finding]:
     """Added skip markers. Unconditional ones block; conditional ones (`skipif(cond)`,
-    `if cond: pytest.skip()`) are reported as warnings, because an agent can hide behind a condition."""
+    `if cond: pytest.skip()`) are reported as warnings, because an agent can hide behind a condition.
+
+    A skip whose key (`_skip_key`) equals one that was removed from a test file is not new: the
+    test moved, was wrapped into a class, or a formatter rewrote the lines (also a changed reason).
+    """
+    gone = _removed_skips(changes, root)
     findings = []
     for change in _python_test_changes(changes, root):
         added = _added_lines(change)
         tree = _parse(change.new_text)
         if tree is not None:
             found: Dict[int, str] = {}
-            for span, kind in _skip_hits(tree):
+            for span, kind, key in _skip_hits(tree):
                 line = _first_added(span, added)
-                if line is not None and found.get(line) != "block":
+                if line is None:
+                    continue
+                if gone[key] > 0:  # the same skip left a test file: moved, re-indented or reformatted
+                    gone[key] -= 1
+                    continue
+                if found.get(line) != "block":
                     found[line] = kind
             hits = sorted(found.items())
         else:

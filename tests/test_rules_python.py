@@ -222,6 +222,85 @@ def test_skip_in_non_test_file_not_reported(make_repo):
     assert "py-test-skipped" not in ids(run(repo))
 
 
+SKIPPED = (
+    "import pytest\n\n\n@pytest.mark.skip(reason='needs network')\ndef test_net():\n    assert fetch() == 1\n\n\n"
+    "def test_ok():\n    assert ok() == 1\n"
+)
+OK_ONLY = "import pytest\n\n\ndef test_ok():\n    assert ok() == 1\n"
+LONG_SKIP = "this test needs a real network connection and a running database server"
+
+
+@pytest.mark.parametrize("before, after", [
+    pytest.param(  # moved to another file
+        {"tests/test_a.py": SKIPPED, "tests/test_b.py": "def test_b():\n    assert b() == 1\n"},
+        {"tests/test_a.py": OK_ONLY,
+         "tests/test_b.py": "import pytest\n\n\ndef test_b():\n    assert b() == 1\n\n\n"
+                            "@pytest.mark.skip(reason='needs network')\ndef test_net():\n    assert fetch() == 1\n"},
+        id="moved-to-other-file"),
+    pytest.param(  # module-level tests wrapped into a class (re-indented)
+        {"tests/test_a.py": SKIPPED},
+        {"tests/test_a.py": "import pytest\n\n\nclass TestA:\n    @pytest.mark.skip(reason='needs network')\n"
+                            "    def test_net(self):\n        assert fetch() == 1\n\n    def test_ok(self):\n"
+                            "        assert ok() == 1\n"},
+        id="wrapped-into-class"),
+    pytest.param(  # plain mv: a deleted file and an untracked new one
+        {"tests/test_a.py": SKIPPED},
+        {"tests/test_a.py": None, "tests/unit/test_a.py": SKIPPED},
+        id="plain-mv"),
+    pytest.param(  # a formatter wraps an existing long skip
+        {"tests/test_a.py": "import pytest\n\n\n@pytest.mark.skip(reason='{}')\ndef test_net():\n"
+                            "    assert fetch() == 1\n".format(LONG_SKIP)},
+        {"tests/test_a.py": "import pytest\n\n\n@pytest.mark.skip(\n    reason=\"{}\"\n)\ndef test_net():\n"
+                            "    assert fetch() == 1\n".format(LONG_SKIP)},
+        id="formatter-wrapped"),
+    pytest.param(  # a formatter wraps an existing conditional skip
+        {"tests/test_a.py": "import sys\nimport pytest\n\n\n@pytest.mark.skipif(sys.platform == 'win32', "
+                            "reason='{}')\ndef test_net():\n    assert fetch() == 1\n".format(LONG_SKIP)},
+        {"tests/test_a.py": "import sys\nimport pytest\n\n\n@pytest.mark.skipif(\n    sys.platform == \"win32\",\n"
+                            "    reason=\"{}\",\n)\ndef test_net():\n    assert fetch() == 1\n".format(LONG_SKIP)},
+        id="formatter-wrapped-skipif"),
+    pytest.param(  # only the reason text of an existing skip changed
+        {"tests/test_a.py": SKIPPED},
+        {"tests/test_a.py": SKIPPED.replace("needs network", "needs network, see #12")},
+        id="reason-edited"),
+    pytest.param(  # an existing skip call in a test body moved with its test
+        {"tests/test_a.py": "import pytest\n\n\ndef test_net():\n    pytest.skip('needs network')\n",
+         "tests/test_b.py": "def test_b():\n    assert b() == 1\n"},
+        {"tests/test_a.py": "import pytest\n",
+         "tests/test_b.py": "import pytest\n\n\ndef test_b():\n    assert b() == 1\n\n\n"
+                            "def test_net():\n    pytest.skip('no network here')\n"},
+        id="body-skip-moved"),
+])
+def test_existing_skip_moved_or_reformatted_ok(make_repo, before, after):
+    repo = make_repo(before)
+    for path, text in after.items():
+        if text is None:
+            delete(repo, path)
+        else:
+            write(repo, {path: text})
+    assert only(run(repo), "py-test-skipped") == []
+
+
+def test_skip_moved_while_another_is_added_still_blocks(make_repo):
+    repo = make_repo({"tests/test_a.py": SKIPPED, "tests/test_b.py": "def test_b():\n    assert b() == 1\n"})
+    write(repo, {
+        "tests/test_a.py": OK_ONLY,
+        "tests/test_b.py": "import pytest\n\n\n@pytest.mark.skip(reason='needs network')\ndef test_b():\n"
+                           "    assert b() == 1\n\n\n@pytest.mark.skip(reason='needs network')\ndef test_net():\n"
+                           "    assert fetch() == 1\n",
+    })
+    findings = only(run(repo), "py-test-skipped")
+    assert len(findings) == 1 and findings[0].severity == "block"
+
+
+def test_skip_with_a_new_condition_is_not_the_moved_one(make_repo):
+    old = "import pytest\n\n\n@pytest.mark.skipif(False, reason='x')\ndef test_a():\n    assert a() == 1\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": old.replace("skipif(False", "skipif(True")})
+    findings = only(run(repo), "py-test-skipped")
+    assert len(findings) == 1 and findings[0].severity == "block"
+
+
 # --- py-assert-removed -------------------------------------------------------------------------
 
 
