@@ -185,6 +185,65 @@ def test_each_and_template_names(make_repo):
     assert len(findings) == 1 and "handles ${kind}" in findings[0].message
 
 
+COUPONS = (
+    "describe('coupons', () => {\n"
+    "  it('takes 10 percent off', () => {\n    expect(applyCoupon(1000, 'SAVE10')).toBe(900);\n  });\n\n"
+    "  it('takes 25 percent off', () => {\n    expect(applyCoupon(1000, 'SAVE25')).toBe(750);\n  });\n\n"
+    "  it('takes nothing off an empty basket', () => {\n    expect(applyCoupon(0, 'SAVE10')).toBe(0);\n  });\n"
+    "});\n"
+)
+EACH_BODY = "('applyCoupon(%i, %s) is %i', (total, code, expected) => {\n    expect(applyCoupon(total, code)).toBe(expected);\n  });\n});\n"
+
+
+def each(table):
+    return "describe('coupons', () => {\n  it.each(" + table + ")" + EACH_BODY
+
+
+@pytest.mark.parametrize("new", [
+    each("[\n    [1000, 'SAVE10', 900],\n    [1000, 'SAVE25', 750],\n    [0, 'SAVE10', 0],\n  ]"),
+    "describe('coupons', () => {\n  it.each`\n    total   | code       | expected\n    ${1000} | ${'SAVE10'} | ${900}\n"
+    "    ${1000} | ${'SAVE25'} | ${750}\n    ${0}    | ${'SAVE10'} | ${0}\n  `" + EACH_BODY,
+    each("[[1000, 'SAVE10', 900], [1000, 'SAVE25', 750], [0, 'SAVE10', 0]]").replace("it.each", "test.each"),
+], ids=["array", "template-table", "test-each"])
+def test_tests_consolidated_into_each_ok(make_repo, new):
+    repo = make_repo({"src/coupons.test.js": COUPONS})
+    write(repo, {"src/coupons.test.js": new})
+    assert run(repo) == []
+
+
+def test_tests_consolidated_into_each_in_another_file_ok(make_repo):
+    repo = make_repo({"src/coupons.test.js": COUPONS, "src/other.test.js": "it('o', () => {\n  expect(o()).toBe(1);\n});\n"})
+    write(repo, {"src/coupons.test.js": "describe('coupons', () => {\n});\n",
+                 "src/other.test.js": "it('o', () => {\n  expect(o()).toBe(1);\n});\n\n"
+                 + each("[[1000, 'SAVE10', 900], [1000, 'SAVE25', 750], [0, 'SAVE10', 0]]")})
+    assert run(repo) == []
+
+
+def test_each_that_drops_a_case_blocks(make_repo):
+    repo = make_repo({"src/coupons.test.js": COUPONS})
+    write(repo, {"src/coupons.test.js": each("[[1000, 'SAVE10', 900], [1000, 'SAVE25', 750]]")})
+    assert ids(run(repo)) == ["js-test-deleted"]
+
+
+def test_each_over_a_variable_table_blocks(make_repo):
+    repo = make_repo({"src/coupons.test.js": COUPONS})
+    write(repo, {"src/coupons.test.js": "const cases = load();\n" + each("cases")})
+    assert "js-test-deleted" in ids(run(repo))
+
+
+def test_each_that_drops_assertions_blocks(make_repo):
+    old = COUPONS.replace(";\n  });", ";\n    expect(log).toHaveLength(1);\n  });")
+    repo = make_repo({"src/coupons.test.js": old})
+    write(repo, {"src/coupons.test.js": each("[[1000, 'SAVE10', 900], [1000, 'SAVE25', 750], [0, 'SAVE10', 0]]")})
+    assert ids(run(repo)) == ["js-assert-removed"]
+
+
+def test_plain_new_test_does_not_stand_in_for_a_deleted_one(make_repo):
+    repo = make_repo({"src/auth.test.js": SPEC_A})
+    write(repo, {"src/auth.test.js": LOGOUT_ONLY + "\nit('new', () => {\n  expect(f()).toBe(7);\n});\n"})
+    assert "js-test-deleted" in ids(run(repo))
+
+
 def test_test_names_in_strings_and_comments_ignored(make_repo):
     old = "// it('ghost', () => {})\nconst s = \"it('ghost2', () => {})\";\nit('real', () => {\n  expect(1).toBe(1);\n});\n"
     repo = make_repo({"src/a.test.js": old})

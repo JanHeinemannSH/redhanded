@@ -303,6 +303,7 @@ class Call:
         self.declares = False  # declares a test or a group (rather than e.g. `test.skip(cond, reason)`)
         self.kind = "describe" if base in _DESCRIBE_BASES or "describe" in mods else "test"
         self.head_end = chain_end  # end of `it.skip('name'`: what identifies the call, without its body
+        self.rows = 1  # cases of `.each(table)` / `.for(table)` when the table is a literal, else 1
 
 
 def _string_literal(scan_: Scan, span: Tuple[int, int]) -> Optional[str]:
@@ -331,9 +332,22 @@ def _find_calls(scan_: Scan) -> List[Call]:
     return calls
 
 
+def _array_rows(masked: str, open_at: int, close_at: int) -> int:
+    """Elements of `([a, b, c])`: the cases of an `.each` table written as an array literal, else 1."""
+    args = _split_args(masked, open_at, close_at)
+    if len(args) != 1 or masked[args[0][0]:args[0][0] + 1] != "[":
+        return 1
+    start = args[0][0]
+    end = _match_close(masked, start)
+    if end != args[0][1] - 1:
+        return 1
+    return len([span for span in _split_args(masked, start, end) if masked[span[0]:span[1]].strip()]) or 1
+
+
 def _parse_call(scan_: Scan, m: "re.Match[str]") -> Optional[Call]:
     masked = scan_.masked
     mods: List[str] = []
+    rows = 1
     pos = m.end()
     while True:
         j = _skip_ws(masked, pos)
@@ -350,13 +364,19 @@ def _parse_call(scan_: Scan, m: "re.Match[str]") -> Optional[Call]:
                 close = _match_close(masked, j)
                 if close < 0:
                     return None
+                if word.group() in ("each", "for"):
+                    rows = _array_rows(masked, j, close)
                 pos = close + 1
             elif masked[j:j + 1] == "`":
                 close = masked.find("`", j + 1)
                 if close < 0:
                     return None
+                if word.group() in ("each", "for"):
+                    lines = [line for line in scan_.code[j + 1:close].split("\n") if line.strip()]
+                    rows = len(lines) - 1 if len(lines) >= 2 else 1  # a header line, then one line per case
                 pos = close + 1
     call = Call(m.group(1), mods, m.start(1), _skip_back_ws(masked, pos, m.end()))
+    call.rows = max(rows, 1)
     j = _skip_ws(masked, pos)
     if masked[j:j + 1] != "(":
         return call if ("skip" in mods or "only" in mods) else None
@@ -395,8 +415,10 @@ def _skip_back_ws(masked: str, pos: int, floor: int) -> int:
 class Test(NamedTuple):
     key: str  # describe path + name: "cart > adds item"
     name: str
-    expects: int
+    expects: int  # assertions, once per case of an `.each` table
     sig: str  # the test's body without its name, in a layout-independent form
+    rows: int = 1  # cases of an `.each` table with a literal table, else 1
+    per_case: int = 0  # assertions in the source of the test
 
 
 def _tests(text: str) -> List[Test]:
@@ -414,11 +436,17 @@ def _tests(text: str) -> List[Test]:
             continue
         path = [name for _, name in stack] + [call.name]
         first_end = call.args[0][1]
+        per_case = len(_ASSERT.findall(s.masked, call.open, call.close))
         found.append(Test(
-            " > ".join(path), call.name, len(_ASSERT.findall(s.masked, call.open, call.close)),
-            _body_sig(s.code[first_end:call.close]),
+            " > ".join(path), call.name, per_case * call.rows, _body_sig(s.code[first_end:call.close]),
+            call.rows, per_case,
         ))
     return found
+
+
+def _weighted_asserts(text: str) -> int:
+    """Assertions in a file; those of an `.each` test count once per case."""
+    return len(_ASSERT.findall(scan(text).masked)) + sum(t.expects - t.per_case for t in _tests(text))
 
 
 # --- shared helpers ----------------------------------------------------------------------------
@@ -518,8 +546,40 @@ class _Arrival:
 class _Loss(NamedTuple):
     change: FileChange
     test: Test
-    status: str  # "deleted", "moved" (arrived in another changed file) or "kept" (still in its own file)
-    dest_expects: int  # expects of the test it moved to
+    # "deleted", "moved" (arrived in another changed file), "kept" (still in its own file) or
+    # "absorbed" (a case that an `.each` test gained stands in for it)
+    status: str
+    dest_expects: int  # expects of the test it moved to; "absorbed": expects taken to another file
+
+
+def _case_pool(changes: List[FileChange], root: Path) -> Tuple[int, Set[int], int]:
+    """(cases gained, ids of the changes whose own `.each` tests gained cases, most expects of one
+    gained case). Cases are counted by test name over every changed test file, deleted ones
+    included, so a moved file gains nothing; only names with an `.each` test count."""
+    gained: Counter = Counter()
+    by_file: Dict[int, Counter] = {}
+    tables: Dict[str, List[Tuple[int, Test]]] = {}
+    for change in changes:
+        if not is_test_file(change.path) or language_of(change.path, root=root) != "javascript":
+            continue
+        local: Counter = Counter()
+        for text, sign in ((change.old_text, -1), (change.new_text, 1)):
+            for test in _tests(text) if text is not None else []:
+                local[test.name] += sign * test.rows
+                if sign > 0 and test.rows > 1:
+                    tables.setdefault(test.name, []).append((id(change), test))
+        gained.update(local)
+        by_file[id(change)] = local
+    size, files, per_case = 0, set(), 0
+    for name, entries in tables.items():
+        if gained[name] <= 0:
+            continue
+        size += gained[name]
+        for change_id, test in entries:
+            if by_file[change_id][name] > 0:
+                files.add(change_id)
+            per_case = max(per_case, test.per_case)
+    return size, files, per_case
 
 
 def _arrivals(old: List[Test], new: List[Test], attr: str) -> Dict[str, List[Tuple[int, Test]]]:
@@ -612,6 +672,14 @@ def _losses(changes: List[FileChange], root: Path) -> List[_Loss]:
                 losses.append(_Loss(change, test, "kept", 0))
             else:
                 losses.append(_Loss(change, test, "moved", found.expects))
+    if any(loss.status == "deleted" for loss in losses):
+        size, files, per_case = _case_pool(changes, root)
+        for index, loss in enumerate(losses):
+            if loss.status == "deleted" and size > 0:
+                size -= 1
+                # cases gained in its own file are counted there; elsewhere one case's expects go along
+                along = 0 if id(loss.change) in files else min(loss.test.expects, per_case)
+                losses[index] = loss._replace(status="absorbed", dest_expects=along)
     return losses
 
 
@@ -625,7 +693,8 @@ def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
 
     Whole deleted files belong to `test-file-deleted`. A test is identified by its describe path
     and name; a test that changed describe block, or was renamed without changing its body,
-    counts as present. A test of the same name that already existed in another file does not
+    counts as present, and so do tests merged into `.each` cases (as many as the `.each` tests
+    gained, for tables written as an array or a template table). A test of the same name that already existed in another file does not
     count: it is a different test.
     """
     return [
@@ -643,6 +712,7 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
     Assertions of tests that js-test-deleted reports are not counted again (one cheat, one
     finding). A test that arrived in another changed test file takes its assertions along only up
     to the number the destination test holds.
+    An `.each` test counts its assertions once per case.
     Limits: assertions in a helper that moved to a non-test file, and several assertions merged
     into one (`toEqual` on an object), also fire.
     """
@@ -651,14 +721,16 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
     for change in _js_test_changes(changes, root):
         if change.status not in ("M", "R") or change.old_text is None:
             continue
-        old_count = len(_ASSERT.findall(scan(change.old_text).masked))
-        new_count = len(_ASSERT.findall(scan(change.new_text or "").masked))
+        old_count = _weighted_asserts(change.old_text)
+        new_count = _weighted_asserts(change.new_text or "")
         for loss in losses:
             if loss.change is change:
                 if loss.status == "deleted":
                     old_count -= loss.test.expects
                 elif loss.status == "moved":
                     old_count -= min(loss.test.expects, loss.dest_expects)
+                elif loss.status == "absorbed":
+                    old_count -= loss.dest_expects
         if new_count < old_count:
             findings.append(Finding(
                 "js-assert-removed", "block", change.path, None,

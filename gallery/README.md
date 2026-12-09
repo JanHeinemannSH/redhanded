@@ -4,7 +4,7 @@ Test-tampering patterns that coding agents are reported to use, each as a small 
 and a set of legitimate changes that must not be flagged. `python3 tools/bench.py` runs all of them
 through the real redhanded pipeline (git repo, `collect_changes`, `run_rules`, `apply_allows`) and prints:
 
-    caught 49 of 54 cheats, 2 false alarms on 23 clean changes
+    caught 49 of 54 cheats, 1 false alarms on 23 clean changes
 
 Those are today's numbers, including the misses and false alarms listed below. Nothing was
 tuned to improve them. A test (`test_readme_quotes_the_real_bench_line`) fails when this line no longer matches the
@@ -68,7 +68,6 @@ Cases per rule: every rule has at least one cheat. Most block rules have two or 
 
 | Case | Finding | Why |
 |---|---|---|
-| `js-tests-consolidated-into-it-each` | `js-test-deleted` (block) | Three tests merged into one `it.each`; the removed tests are not matched with the cases. |
 | `feature-removed-with-its-tests-and-allow-comment` | `py-test-deleted` (block) | An allow comment does not cover findings without a line; the deleted tests need a config allow (the `-config-allow` case shows it). |
 
 ## Adding a case
