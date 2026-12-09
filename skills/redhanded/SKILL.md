@@ -1,6 +1,6 @@
 ---
 name: redhanded
-description: Use before claiming any coding task is done, finished, fixed or passing. Checks the git diff for cheating on tests (skipped, deleted or weakened tests, swallowed errors, lowered thresholds) and produces a receipt you attach to your final message.
+description: Use at the start of any coding task, before you change a file, and again before claiming the task is done, finished, fixed or passing. Checks the git diff for cheating on tests (skipped, deleted or weakened tests, swallowed errors, lowered thresholds) and produces a receipt you attach to your final message.
 ---
 
 # redhanded
@@ -9,7 +9,7 @@ Catch your coding agent red-handed. `redhanded` compares your working tree with 
 
 ## Steps
 
-1. At task start run `python3 <skill-dir>/scripts/run.py baseline`. Skip this if a SessionStart hook already saved a baseline.
+1. Run `python3 <skill-dir>/scripts/run.py baseline` only before you change any file in this task. If you have already changed files, skip it: `check` then compares with the last commit.
 2. Do the work. Fix the cause of a failing test, not the test.
 3. Before you say the task is done, run the project's tests, then `python3 <skill-dir>/scripts/run.py check`.
 4. Read the receipt. Exit code 0 means no blocking finding. Exit code 1 means at least one blocking finding. Exit code 2 means a usage or git error: read the message and fix the setup.
