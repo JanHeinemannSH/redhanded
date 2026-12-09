@@ -727,3 +727,66 @@ def test_class_method_deleted_in_unparseable_file_reported(make_repo):
     write(repo, {"tests/test_a.py": CLASS_A.replace(
         "    def test_empty(self):\n        self.assertEqual(f([]), 0)\n\n", "") + "x = (\n"})
     assert "py-test-deleted" in ids(run(repo))
+
+
+def test_functions_wrapped_into_class_not_reported(make_repo):
+    old = "def test_a():\n    assert f(1) == 1\n\n\ndef test_b():\n    assert f(2) == 2\n"
+    new = ("class TestMath:\n    def test_a(self):\n        assert f(1) == 1\n\n"
+           "    def test_b(self):\n        assert f(2) == 2\n")
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": new})
+    assert run(repo) == []
+
+
+def test_unittest_class_to_functions_not_reported(make_repo):
+    new = "def test_empty():\n    assert f([]) == 0\n\n\ndef test_one():\n    assert f([1]) == 1\n"
+    repo = make_repo({"tests/test_a.py": CLASS_A})
+    write(repo, {"tests/test_a.py": new})
+    assert run(repo) == []
+
+
+def test_function_moved_into_class_other_file_not_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A, "tests/test_b.py": "class TestB:\n    def test_k(self):\n        assert 1 + 1 == 2\n"})
+    write(repo, {
+        "tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n",
+        "tests/test_b.py": "class TestB:\n    def test_k(self):\n        assert 1 + 1 == 2\n\n"
+                           "    def test_login(self):\n        assert login('a') is True\n",
+    })
+    assert run(repo) == []
+
+
+def test_function_moved_into_class_with_stripped_asserts_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A, "tests/test_b.py": "class TestB:\n    def test_k(self):\n        assert 1 + 1 == 2\n"})
+    write(repo, {
+        "tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n",
+        "tests/test_b.py": "class TestB:\n    def test_k(self):\n        assert 1 + 1 == 2\n\n"
+                           "    def test_login(self):\n        login('a')\n",
+    })
+    assert ids(run(repo)) == ["py-assert-removed"]
+
+
+def test_class_renamed_with_edited_method_not_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": CLASS_A})
+    write(repo, {"tests/test_a.py": CLASS_A.replace("TestA", "TestRenamed").replace("f([1]), 1", "f([1]), 1 + 0")})
+    assert run(repo) == []
+
+
+def test_removed_comment_does_not_hide_new_trivial_assert(make_repo):
+    old = "def test_a():\n    # assert (\n    #     True\n    # )\n    assert f() == 1\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": "def test_a():\n    assert f() == 1\n    assert (\n        True\n    )\n"})
+    assert [f.rule_id for f in run(repo)] == ["py-assert-trivial"]
+
+
+def test_removed_comment_does_not_hide_new_single_line_trivial_assert(make_repo):
+    old = "def test_a():\n    # assert True\n    assert f() == 1\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": "def test_a():\n    assert f() == 1\n    assert True\n"})
+    assert [f.rule_id for f in run(repo)] == ["py-assert-trivial"]
+
+
+def test_two_same_named_methods_one_deleted_reported(make_repo):
+    both = CLASS_A + "\n\nclass TestC(unittest.TestCase):\n    def test_empty(self):\n        self.assertEqual(h([]), 0)\n"
+    repo = make_repo({"tests/test_a.py": both})
+    write(repo, {"tests/test_a.py": CLASS_A})
+    assert "py-test-deleted" in ids(run(repo))

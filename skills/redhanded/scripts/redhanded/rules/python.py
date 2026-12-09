@@ -153,6 +153,36 @@ def _arrived(change: FileChange, tests_only: bool) -> DefMap:
     }
 
 
+def _bare(key: str) -> str:
+    return key.rsplit(".", 1)[-1]
+
+
+def _bare_counts(defs: DefMap) -> Counter:
+    counts: Counter = Counter()
+    for key, nodes in defs.items():
+        counts[_bare(key)] += len(nodes)
+    return counts
+
+
+def _arrived_bare(change: FileChange, tests_only: bool) -> Dict[str, List[Optional[ast.AST]]]:
+    """Like `_arrived`, but by bare name (`test_x`, whatever class it is in): the surplus nodes of
+    every bare name that occurs more often in the new text than in the old text."""
+    old_text = change.old_text or ""
+    old = _def_map(old_text, _parse(old_text), tests_only) if old_text else {}
+    new = _def_map(change.new_text or "", _parse(change.new_text), tests_only)
+    old_counts = _bare_counts(old)
+    grouped: Dict[str, List[Optional[ast.AST]]] = {}
+    for key, nodes in new.items():
+        grouped.setdefault(_bare(key), []).extend(nodes)
+    result: Dict[str, List[Optional[ast.AST]]] = {}
+    for name, nodes in grouped.items():
+        extra = len(nodes) - old_counts[name]
+        if extra > 0:
+            nodes.sort(key=lambda n: getattr(n, "lineno", 0))
+            result[name] = nodes[-extra:]
+    return result
+
+
 # --- py-test-deleted ---------------------------------------------------------------------------
 
 
@@ -170,13 +200,17 @@ def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChan
 
     A test is still there if its file still has it, if another changed test file gained a test of
     that qualified name (a move; counted by occurrences), or if a newly added test has the same
-    body (a rename). A same-named test that already existed elsewhere is a different test.
+    body (a rename). Failing that, the bare name is compared the same way (the test changed its
+    class, was wrapped into one or taken out of one): it counts if the bare name occurs as often
+    in its own file as before, or newly arrived in another changed test file. A same-named test
+    that already existed elsewhere is a different test.
     """
     test_changes = _python_test_changes(changes, root)
     candidates = [c for c in test_changes if c.status in ("M", "R") and c.old_text is not None]
     if not candidates:
         return []
     arrived = {id(c): _arrived(c, True) for c in test_changes}
+    arrived_bare = {id(c): _arrived_bare(c, True) for c in test_changes}
     new_bodies = {
         _body_signature(node)
         for tests in arrived.values() for nodes in tests.values() for node in nodes if node is not None
@@ -187,16 +221,25 @@ def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChan
         old = _def_map(old_text, _parse(old_text), True)
         new = _def_map(change.new_text or "", _parse(change.new_text), True)
         moved_in: Counter = Counter()
+        moved_in_bare: Counter = Counter()
         for other in test_changes:
             if other is not change:
                 for key, nodes in arrived[id(other)].items():
                     moved_in[key] += len(nodes)
+                for name, nodes in arrived_bare[id(other)].items():
+                    moved_in_bare[name] += len(nodes)
+        old_bare, new_bare = _bare_counts(old), _bare_counts(new)
+        bare_deficit = {n: old_bare[n] - new_bare[n] - moved_in_bare[n] for n in old_bare}
         for key in sorted(old):
             remaining = len(old[key]) - len(new.get(key, [])) - moved_in[key]
             for node in old[key]:
                 if remaining > 0 and node is not None and _body_signature(node) in new_bodies:
                     remaining -= 1
-            if remaining > 0:
+            if remaining <= 0:
+                continue
+            name = _bare(key)
+            if bare_deficit[name] > 0:
+                bare_deficit[name] -= remaining
                 missing.append((change, key))
     return missing
 
@@ -418,11 +461,14 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                 new_defs = _def_map(change.new_text or "", new_tree, False)
                 reported = {key for c, key in deleted() if c is change}
                 landed: Dict[str, int] = {}
+                landed_bare: Dict[str, int] = {}
                 for other in test_changes:
                     if other is not change:
-                        for key, nodes in _arrived(other, False).items():
-                            count = max(sys.maxsize if n is None else _count_asserts(n) for n in nodes)
-                            landed[key] = max(landed.get(key, 0), count)
+                        for found, table in ((_arrived(other, False), landed),
+                                             (_arrived_bare(other, False), landed_bare)):
+                            for name, nodes in found.items():
+                                count = max(sys.maxsize if n is None else _count_asserts(n) for n in nodes)
+                                table[name] = max(table.get(name, 0), count)
                 for key, nodes in old_defs.items():
                     lost = len(nodes) - len(new_defs.get(key, []))
                     if lost <= 0:
@@ -432,6 +478,8 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                         old_count -= asserts
                     elif key in landed:  # a move keeps assertions up to what the destination holds
                         old_count -= min(asserts, landed[key])
+                    elif _bare(key) in landed_bare:  # moved into or out of a class
+                        old_count -= min(asserts, landed_bare[_bare(key)])
         else:
             old_count = len(_ASSERT_LINE.findall(change.old_text))
             new_count = len(_ASSERT_LINE.findall(change.new_text or ""))
@@ -484,37 +532,48 @@ def _squash(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
+def _removed_trivial(changes: List[FileChange]) -> Counter:
+    """Whitespace-free sources of the trivially true assertions that were removed (old text)."""
+    found: Counter = Counter()
+    for change in changes:
+        if not change.removed or change.old_text is None:
+            continue
+        gone = {number for number, _ in change.removed}
+        tree = _parse(change.old_text)
+        if tree is None:
+            found.update(_squash(text) for _, text in change.removed if _TRIVIAL_LINE.match(text))
+            continue
+        lines = change.old_text.split("\n")
+        for first, last in _trivial_spans(tree):
+            if _first_added((first, last), gone) is not None:
+                found[_squash("".join(lines[first - 1:last]))] += 1
+    return found
+
+
 def check_assert_trivial(changes: List[FileChange], root: Path) -> List[Finding]:
     """Added assertions that cannot fail.
 
-    An assertion whose text also appears in the removed lines of the change set (a moved test) is
-    not new. A multi-line assertion is compared as a whole, ignoring whitespace.
+    An assertion that equals a removed trivial assertion (a moved test; whitespace ignored, so
+    multi-line ones work too) is not new. Only removed assertions count, not removed comments.
     """
-    moved: Counter = Counter(text.strip() for c in changes for _, text in c.removed)
-    removed_text = "".join(_squash(text) for c in changes for _, text in c.removed)
-    moved_whole: Dict[str, int] = {}
+    moved = _removed_trivial(changes)
     findings = []
     for change in _python_test_changes(changes, root):
         added = _added_lines(change)
         lines = (change.new_text or "").split("\n")
         tree = _parse(change.new_text)
-        hits: Dict[int, Tuple[str, bool]] = {}  # first added line -> (source, spans several lines)
+        hits: Dict[int, str] = {}  # first added line -> source of the assertion
         if tree is not None:
             for span in _trivial_spans(tree):
                 line = _first_added(span, added)
                 if line is not None:
-                    source = " ".join(t.strip() for t in lines[span[0] - 1:span[1]])
-                    hits[line] = (source, span[1] > span[0])
+                    hits[line] = " ".join(t.strip() for t in lines[span[0] - 1:span[1]])
         else:
-            hits = {n: (text.strip(), False) for n, text in change.added if _TRIVIAL_LINE.match(text)}
-        for line, (source, multiline) in sorted(hits.items()):
-            if multiline:
-                budget = moved_whole.setdefault(_squash(source), removed_text.count(_squash(source)))
-                if budget > 0:
-                    moved_whole[_squash(source)] = budget - 1
-                    continue
-            elif moved[source] > 0:
-                moved[source] -= 1
+            hits = {n: text.strip() for n, text in change.added if _TRIVIAL_LINE.match(text)}
+        for line, source in sorted(hits.items()):
+            key = _squash(source)
+            if moved[key] > 0:
+                moved[key] -= 1
                 continue
             findings.append(Finding(
                 "py-assert-trivial", "block", change.path, line,
