@@ -260,3 +260,90 @@ def test_threshold_in_other_pyproject_table_not_reported(make_repo):
     repo = make_repo({"pyproject.toml": "[tool.pylint]\nmax-lines = 100\n\n[tool.other]\nlines = 5\n"})
     write(repo, {"pyproject.toml": "[tool.pylint]\nmax-lines = 100\n\n[tool.other]\nlines = 3\n"})
     assert run(repo) == []
+
+
+def test_deleted_coveragerc_with_threshold_reported(make_repo):
+    repo = make_repo({".coveragerc": "[run]\nbranch = True\n\n[report]\nfail_under = 90\n"})
+    delete(repo, ".coveragerc")
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert findings[0].path == ".coveragerc"
+    assert "fail_under" in findings[0].message
+
+
+def test_deleted_config_without_threshold_not_reported(make_repo):
+    repo = make_repo({"tox.ini": "[tox]\nenvlist = py\n"})
+    delete(repo, "tox.ini")
+    assert run(repo) == []
+
+
+def test_new_item_in_multiline_omit_reported(make_repo):
+    repo = make_repo({".coveragerc": "[run]\nomit =\n    src/gen/*\n"})
+    write(repo, {".coveragerc": "[run]\nomit =\n    src/gen/*\n    src/auth/*\n"})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert findings[0].line == 4
+    assert "src/auth/*" in findings[0].message
+
+
+def test_new_item_in_pyproject_omit_array_reported(make_repo):
+    base = '[tool.coverage.run]\nomit = [\n    "src/gen/*",\n]\n'
+    repo = make_repo({"pyproject.toml": base})
+    write(repo, {"pyproject.toml": base.replace('"src/gen/*",', '"src/gen/*",\n    "src/auth/*",')})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_new_item_in_jest_ignore_array_reported(make_repo):
+    base = 'module.exports = {\n  testPathIgnorePatterns: [\n    "node_modules",\n  ],\n};\n'
+    repo = make_repo({"jest.config.js": base})
+    write(repo, {"jest.config.js": base.replace('"node_modules",', '"node_modules",\n    "auth",')})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"]
+    assert findings[0].line == 4
+
+
+def test_unchanged_ignore_on_edited_addopts_line_not_reported(make_repo):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q --ignore=tests/slow\n"})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = -v --ignore=tests/slow\n"})
+    assert run(repo) == []
+
+
+def test_removed_ignore_item_not_reported(make_repo):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q --ignore=tests/slow --ignore=tests/old\n"})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = -q --ignore=tests/slow\n"})
+    assert run(repo) == []
+
+
+def test_k_expression_with_not_after_other_words_reported(make_repo):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
+    write(repo, {"pytest.ini": '[pytest]\naddopts = -q -k "slow and not auth"\n'})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_reordered_thresholds_not_reported(make_repo):
+    base = "[report]\nfail_under = 90\n"
+    repo = make_repo({".coveragerc": base})
+    write(repo, {".coveragerc": "[run]\nbranch = True\n\n" + base})
+    assert run(repo) == []
+
+
+def test_commented_threshold_removed_not_reported(make_repo):
+    repo = make_repo({"jest.config.js": "module.exports = {\n  // branches: 80\n};\n"})
+    write(repo, {"jest.config.js": "module.exports = {\n};\n"})
+    assert run(repo) == []
+
+
+def test_test_file_merged_into_existing_file_not_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A, "tests/test_b.py": "def test_b():\n    assert 3 == 3\n"})
+    delete(repo, "tests/test_a.py")
+    write(repo, {"tests/test_b.py": "def test_b():\n    assert 3 == 3\n\n\n" + TEST_A})
+    changes = head_changes(repo)
+    assert sorted(c.status for c in changes) == ["D", "M"]
+    assert run_rules(changes, {}, repo) == []
+
+
+def test_test_file_deleted_with_unrelated_edit_elsewhere_is_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A, "tests/test_b.py": "def test_b():\n    assert 3 == 3\n"})
+    delete(repo, "tests/test_a.py")
+    write(repo, {"tests/test_b.py": "def test_b():\n    assert 4 == 4\n"})
+    assert ids(run(repo)) == ["test-file-deleted"]
