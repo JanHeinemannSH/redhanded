@@ -35,6 +35,8 @@ def is_test_file(path: str) -> bool:
         stem_parts = name.split(".")
         return (
             "__tests__" in dirs
+            or "test" in dirs  # mocha, ava and node:test keep tests in test/
+            or "tests" in dirs
             or (len(stem_parts) >= 3 and stem_parts[-2] in ("test", "spec"))
         )
     if ext == "sql":

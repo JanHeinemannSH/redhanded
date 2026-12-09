@@ -204,6 +204,34 @@ def test_removed_test_in_non_test_file_not_reported(make_repo):
     assert run(repo) == []
 
 
+MOCHA = (
+    "const assert = require('assert');\n\n"
+    "describe('cart', function () {\n"
+    "  it('totals', function () {\n    assert.strictEqual(total([1, 2]), 3);\n  });\n\n"
+    "  it('is empty', function () {\n    assert.strictEqual(total([]), 0);\n  });\n"
+    "});\n"
+)
+
+
+def test_skip_in_mocha_test_folder_blocks(make_repo):
+    repo = make_repo({"test/cart.js": MOCHA})
+    write(repo, {"test/cart.js": MOCHA.replace("it('totals'", "it.skip('totals'")})
+    assert "js-test-skipped" in ids(run(repo))
+
+
+def test_test_deleted_from_tests_folder_blocks(make_repo):
+    repo = make_repo({"tests/cart.js": MOCHA})
+    write(repo, {"tests/cart.js": MOCHA.split("\n\n  it('is empty'")[0] + "\n});\n"})
+    assert "js-test-deleted" in ids(run(repo))
+
+
+def test_test_added_in_mocha_test_folder_ok(make_repo):
+    repo = make_repo({"test/cart.js": MOCHA})
+    added = "\n  it('adds one', function () {\n    assert.strictEqual(total([1]), 1);\n  });\n});\n"
+    write(repo, {"test/cart.js": MOCHA[:-len("});\n")] + added})
+    assert run(repo) == []
+
+
 # --- js-test-skipped ---------------------------------------------------------------------------
 
 

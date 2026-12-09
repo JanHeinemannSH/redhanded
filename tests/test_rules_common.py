@@ -88,6 +88,7 @@ def test_deleted_file_without_tests_not_reported(make_repo, path, text):
     ("tests/helpers.py", "def check_user(user):\n    assert user['name']\n"),  # a helper that asserts
     ("tests/test_new.py", "def test_x(:\n    assert x() == 1\n"),  # does not parse: assume tests
     ("src/cart.test.js", "it('totals', () => {\n  expect(total()).toBe(3);\n});\n"),
+    ("test/cart.js", "it('totals', () => {\n  assert.equal(total(), 3);\n});\n"),  # mocha layout
     ("src/__tests__/check.js", "export const check = (x) => expect(x).toBe(3);\n"),
 ])
 def test_deleted_file_with_tests_or_asserts_reported(make_repo, path, text):

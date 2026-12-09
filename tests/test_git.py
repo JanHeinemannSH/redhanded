@@ -317,6 +317,11 @@ def test_git_failure_raises_giterror(make_repo):
         ("tests/data.txt", False),
         ("src/contest.py", False),
         ("src/latest.py", False),
+        ("test/cart.js", True),  # mocha, ava and node:test keep tests in test/
+        ("tests/cart.ts", True),
+        ("packages/web/test/unit/cart.mjs", True),
+        ("src/testing/cart.js", False),
+        ("src/contest.js", False),
     ],
 )
 def test_is_test_file(path, expected):
