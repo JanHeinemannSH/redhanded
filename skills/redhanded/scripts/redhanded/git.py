@@ -170,17 +170,22 @@ def _is_recent(when: Optional[datetime], now: datetime) -> bool:
     return when is None or now - when < RESET_WINDOW  # an unreadable time counts as recent
 
 
-def _saved_recently(root: Path, sha: str, now: datetime) -> bool:
-    """True if the save of `sha` was less than RESET_WINDOW ago (or its time is unknown)."""
+def baseline_time(root: Path, sha: str) -> Optional[datetime]:
+    """When `sha` was last saved as the baseline (None if unknown)."""
     try:
         lines = _log_path(root).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return True
+    except (OSError, GitError):
+        return None
     for line in reversed(lines):
         parts = line.split()
         if len(parts) >= 2 and parts[1] == sha:
-            return _is_recent(_parse_time(parts[0]), now)
-    return True
+            return _parse_time(parts[0])
+    return None
+
+
+def _saved_recently(root: Path, sha: str, now: datetime) -> bool:
+    """True if the save of `sha` was less than RESET_WINDOW ago (or its time is unknown)."""
+    return _is_recent(baseline_time(root, sha), now)
 
 
 def _read_config(root: Path) -> Optional[str]:

@@ -22,6 +22,7 @@ from .git import (
     NothingToCheck,
     accept_config,
     baseline_refusal,
+    baseline_time,
     collect_changes,
     load_baseline,
     load_baseline_config,
@@ -81,7 +82,8 @@ def _parser() -> argparse.ArgumentParser:
     baseline.add_argument("--force", action="store_true",
                           help="replace a baseline younger than 12 hours although the working tree changed since it")
     baseline.add_argument("--hook", choices=["claude"],
-                          help="answer as a Claude Code SessionStart hook: saves only on startup/clear, always exit 0")
+                          help="answer as a Claude Code SessionStart hook: saves only on startup/clear, keeps a "
+                               "baseline younger than 12 hours when the tree changed since it, always exit 0")
     commands.add_parser(
         "accept-config", allow_abbrev=False,
         help="for humans: accept the current redhanded.config.json (never run by an agent or a hook)",
@@ -228,9 +230,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 def _baseline(args: argparse.Namespace, cwd: Path) -> str:
     root = repo_root(cwd)
-    # A SessionStart hook means a new session the agent cannot start itself: it always saves.
-    if not args.force and not args.hook:
+    if not args.force:
         kept = baseline_refusal(root)
+        if kept and args.hook:
+            # Another session may be working in this checkout: a fresh baseline would hide its
+            # uncommitted changes, so a young baseline of a changed tree stays.
+            when = baseline_time(root, kept)
+            stamp = when.astimezone().strftime("%Y-%m-%d %H:%M") if when else "an unknown time"
+            return ("redhanded: kept the baseline from {}; uncommitted changes since then will be checked. "
+                    "Human reviewer: to start fresh, run: {} baseline --force.".format(stamp, invocation()))
         if kept:
             return ("redhanded: baseline kept ({}); working tree has changes since it. "
                     "Human reviewer: to reset, run: {} baseline --force. "

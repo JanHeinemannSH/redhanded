@@ -90,7 +90,7 @@ These are decisions for you, the human. An agent must not make them, and the ski
 
 ## Other installs
 
-Claude Code plugin. It adds the hooks: a baseline when the session starts, a check when the agent stops.
+Claude Code plugin. It adds the hooks: a baseline when the session starts, a check when the agent stops. The session-start hook works like `baseline`: if the saved baseline is younger than 12 hours and files changed since, it keeps it and says so, because another session may be working in the same checkout. Start fresh with `baseline --force`.
 
 ```
 /plugin marketplace add JanHeinemannSH/redhanded

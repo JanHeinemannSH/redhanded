@@ -547,19 +547,44 @@ def test_session_start_startup_clear_or_missing_source_saves(monkeypatch, capsys
     assert saved_baseline(skip_repo)
 
 
-def test_session_start_startup_saves_over_dirty_recent_baseline_without_reset_record(monkeypatch, capsys, skip_repo):
+def test_session_start_keeps_a_young_baseline_when_the_tree_changed(monkeypatch, capsys, skip_repo):
+    # a second session in the same checkout must not launder the first session's uncommitted cheats
     run_cli(monkeypatch, capsys, skip_repo, "baseline")
     first = saved_baseline(skip_repo)
     write(skip_repo, {"tests/test_a.py": SKIPPED + "\n\ndef test_other():\n    assert 1 == 1\n"})
-    write(skip_repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "warn"}})})
     for source in ("startup", "clear"):
         code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline", "--hook", "claude",
                                stdin=json.dumps({"source": source}))
-        assert code == 0 and "baseline saved" in json.loads(out)["systemMessage"]
+        message = json.loads(out)["systemMessage"]
+        assert code == 0 and message.startswith("redhanded: kept the baseline from ")
+        assert message.endswith("; uncommitted changes since then will be checked. Human reviewer: to start fresh, "
+                                "run: {} baseline --force.".format(cli.invocation()))
+    assert saved_baseline(skip_repo) == first
+    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 1  # the skip from before the second session start is still reported
+
+
+def test_session_start_keeps_a_young_baseline_when_only_the_config_changed(monkeypatch, capsys, skip_repo):
+    git(skip_repo, "add", "-A")
+    git(skip_repo, "commit", "-q", "-m", "skip")
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    write(skip_repo, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "warn"}})})
+    _, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline", "--hook", "claude", stdin='{"source": "startup"}')
+    assert "kept the baseline" in json.loads(out)["systemMessage"]
+
+
+def test_session_start_saves_over_a_clean_or_old_baseline(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    _, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline", "--hook", "claude", stdin='{"source": "startup"}')
+    assert "baseline saved" in json.loads(out)["systemMessage"]  # clean: nothing changed since
+    first = saved_baseline(skip_repo)
+    write(skip_repo, {"tests/test_a.py": SKIPPED + "\n\ndef test_other():\n    assert 1 == 1\n"})
+    (skip_repo / ".git" / "redhanded" / "baseline.log").write_text(
+        "2020-01-01T00:00:00+00:00 {}\n".format(first), encoding="utf-8")
+    _, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline", "--hook", "claude", stdin='{"source": "startup"}')
+    assert "baseline saved" in json.loads(out)["systemMessage"]
     assert saved_baseline(skip_repo) != first
     assert not (skip_repo / ".git" / "redhanded" / "resets.log").exists()
-    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
-    assert config_findings(skip_repo, "baseline-reset") == [] and config_findings(skip_repo) == []
 
 
 @pytest.mark.parametrize("command", ["baseline", "check"])
