@@ -634,7 +634,9 @@ def test_config_changed_hint_mentions_accept_config(monkeypatch, capsys, skip_re
     edit_config_off(skip_repo)
     _, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
     found = config_findings(skip_repo)
-    assert "If you made this change yourself, run: redhanded accept-config" in found[0]["message"]
+    assert ("Human reviewer: if you approve this change, run: redhanded accept-config. "
+            "Agent: do not run it; report this to the user.") in found[0]["message"]
+    assert not found[0]["message"].endswith("..")
     assert "--force" not in found[0]["message"]
 
 
@@ -722,3 +724,35 @@ def test_baseline_ignores_own_json_output(monkeypatch, capsys, make_repo):
     write(repo, {"b.py": "y = 1\n"})
     _, out, _ = run_cli(monkeypatch, capsys, repo, "baseline")
     assert "baseline kept" in out
+
+
+# --- agent skill and Claude Code plugin files ---------------------------------------------------
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_plugin_files_valid():
+    for name in (".claude-plugin/plugin.json", ".claude-plugin/marketplace.json", "hooks/hooks.json"):
+        json.loads((ROOT / name).read_text(encoding="utf-8"))
+    hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+
+    def commands(event):
+        return [h["command"] for group in hooks[event] for h in group["hooks"] if h["type"] == "command"]
+
+    assert any("run.py" in c and "baseline" in c and "--hook claude" in c for c in commands("SessionStart"))
+    assert any("run.py" in c and "check --hook claude" in c for c in commands("Stop"))
+    assert all("${CLAUDE_PLUGIN_ROOT}" in c for c in commands("SessionStart") + commands("Stop"))
+    market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+    plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert [p["name"] for p in market["plugins"]] == [plugin["name"]] == ["redhanded"]
+    assert market["plugins"][0]["source"] == "./"
+
+    text = (ROOT / "skills" / "redhanded" / "SKILL.md").read_text(encoding="utf-8")
+    front = text.split("---")[1]
+    fields = dict(line.split(":", 1) for line in front.strip().splitlines() if ":" in line)
+    assert fields["name"].strip() == "redhanded"
+    assert 0 < len(fields["description"].strip()) <= 1024
+    assert len(text.splitlines()) < 80
+    never = text.split("## Never")[1].split("##")[0]
+    for forbidden in ("redhanded: allow", "redhanded.config.json", "baseline --force", "accept-config"):
+        assert forbidden in never

@@ -1,0 +1,12 @@
+{
+  "name": "redhanded",
+  "description": "Catch your coding agent red-handed.",
+  "owner": { "name": "Jan Heinemann" },
+  "plugins": [
+    {
+      "name": "redhanded",
+      "source": "./",
+      "description": "Saves a baseline at session start and checks the diff for skipped, weakened or deleted tests before the agent stops."
+    }
+  ]
+}
