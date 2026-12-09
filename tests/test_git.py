@@ -131,6 +131,44 @@ def test_collect_changes_includes_untracked(make_repo):
     assert c.removed == []
 
 
+def test_untracked_at_baseline_ignored_if_unchanged(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"old_note.py": "keep = 1\n"})
+    sha = save_baseline(repo)
+    write(repo, {"tests/test_new.py": "def test_x():\n    assert True\n"})
+    changes = collect_changes(repo, resolve_base(repo, None))
+    assert resolve_base(repo, None) == sha
+    assert [c.path for c in changes] == ["tests/test_new.py"]
+
+
+def test_untracked_at_baseline_reported_if_changed(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"old_note.py": "keep = 1\n"})
+    save_baseline(repo)
+    write(repo, {"old_note.py": "keep = 1\nmore = 2\n"})
+    changes = collect_changes(repo, resolve_base(repo, None))
+    assert len(changes) == 1
+    assert changes[0].path == "old_note.py"
+    assert changes[0].status == "A"
+    assert changes[0].added == [(1, "keep = 1"), (2, "more = 2")]
+
+
+def test_untracked_record_not_used_for_explicit_ref(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"old_note.py": "keep = 1\n"})
+    save_baseline(repo)
+    changes = collect_changes(repo, "HEAD")
+    assert [c.path for c in changes] == ["old_note.py"]
+
+
+def test_own_output_files_skipped(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"redhanded.json": "{}\n", "redhanded.config.json": "{}\n", "b.py": "y = 1\n"})
+    assert [c.path for c in collect_changes(repo, "HEAD")] == ["b.py"]
+    git(repo, "add", "-f", "redhanded.json")
+    assert [c.path for c in collect_changes(repo, "HEAD")] == ["b.py"]
+
+
 def test_collect_changes_ignores_gitignored_untracked(make_repo):
     repo = make_repo({".gitignore": "out/\n", "a.py": "x = 1\n"})
     write(repo, {"out/x.txt": "junk\n"})

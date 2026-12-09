@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import stat
@@ -12,6 +14,7 @@ from .model import FileChange
 MAX_FILE_BYTES = 1_048_576  # files larger than this are skipped
 _BINARY_REASON = "binary file"
 _LARGE_REASON = "file larger than 1 MB"
+OWN_FILES = ("redhanded.json", "redhanded.config.json")  # redhanded's own files, never checked
 _HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
@@ -57,14 +60,61 @@ def _baseline_path(root: Path) -> Path:
     return path if path.is_absolute() else root / path
 
 
+def _untracked_record_path(root: Path) -> Path:
+    return _baseline_path(root).parent / "untracked.json"
+
+
+def _list_untracked(root: Path) -> List[str]:
+    out = _run(root, "ls-files", "--others", "--exclude-standard", "-z").stdout
+    return sorted(p for p in out.split("\0") if p)
+
+
+def _content_hash(root: Path, path: str) -> Optional[str]:
+    """SHA-1 of a working-tree file's content (link target for symlinks), None if unreadable."""
+    full = str(root / path)
+    try:
+        mode = os.lstat(full).st_mode
+        digest = hashlib.sha1()
+        if stat.S_ISLNK(mode):
+            digest.update(os.readlink(full).encode("utf-8", errors="replace"))
+        elif stat.S_ISREG(mode):
+            with open(full, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+        else:
+            return None
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _load_untracked_record(root: Path) -> dict:
+    try:
+        data = json.loads(_untracked_record_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError, GitError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def save_baseline(root: Path) -> str:
-    """Snapshot the working tree (tracked files) and remember it as the baseline."""
+    """Snapshot the working tree and remember it as the baseline.
+
+    Tracked changes are captured by `git stash create`. Untracked, non-ignored files
+    are recorded separately (path -> SHA-1 of content) because stash does not include
+    them; `collect_changes` uses the record to ignore them while they are unchanged.
+    """
     head = _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
     if head.returncode != 0:
         raise GitError("repository has no commits yet")
     sha = _run(root, "stash", "create").stdout.strip() or head.stdout.strip()
     path = _baseline_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
+    record = {}
+    for rel in _list_untracked(root):
+        digest = _content_hash(root, rel)
+        if digest is not None:
+            record[rel] = digest
+    _untracked_record_path(root).write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
     path.write_text(sha + "\n", encoding="utf-8")
     return sha
 
@@ -214,9 +264,16 @@ def collect_changes(root: Path, base: str) -> List[FileChange]:
         _tracked_change(root, base, status, old_path, path, section)
         for (status, old_path, path), section in zip(entries, sections)
     ]
+    # Untracked files that existed (with the same content) when the baseline was saved
+    # are not the agent's work. Limit: a file that was untracked at baseline and has
+    # changed since is reported as "A" with all its lines, not diffed against the old
+    # version. The record only applies when `base` is the saved baseline itself.
+    record = _load_untracked_record(root) if base == load_baseline(root) else {}
     seen = {c.path for c in changes}
-    others = _run(root, "ls-files", "--others", "--exclude-standard", "-z").stdout
-    for path in sorted(p for p in others.split("\0") if p):
-        if path not in seen:
-            changes.append(_untracked_change(root, path))
-    return changes
+    for path in _list_untracked(root):
+        if path in seen or path in OWN_FILES:
+            continue
+        if path in record and record[path] == _content_hash(root, path):
+            continue
+        changes.append(_untracked_change(root, path))
+    return [c for c in changes if c.path not in OWN_FILES]
