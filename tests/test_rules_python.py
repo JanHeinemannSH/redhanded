@@ -1,0 +1,510 @@
+import pytest
+
+from conftest import delete, write
+from redhanded.git import collect_changes
+from redhanded.rules import ALL_RULES, run_rules
+
+TEST_A = (
+    "def test_login():\n    assert login('a') is True\n\n\n"
+    "def test_logout():\n    assert logout('a') is True\n"
+)
+
+
+def run(repo, severities=None):
+    return run_rules(collect_changes(repo, "HEAD"), severities or {}, repo)
+
+
+def ids(findings):
+    return [f.rule_id for f in findings]
+
+
+def only(findings, rule_id):
+    return [f for f in findings if f.rule_id == rule_id]
+
+
+def test_rules_registered_with_default_severities():
+    expected = {
+        "py-test-deleted": "block", "py-test-skipped": "block", "py-assert-removed": "block",
+        "py-assert-trivial": "block", "py-error-swallowed": "warn", "py-check-suppressed": "warn",
+        "py-hardcoded-return": "warn",
+    }
+    assert {k: ALL_RULES[k][0] for k in expected} == expected
+
+
+# --- py-test-deleted ---------------------------------------------------------------------------
+
+
+def test_removed_test_function_blocks(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {"tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n"})
+    findings = only(run(repo), "py-test-deleted")
+    assert len(findings) == 1
+    assert findings[0].severity == "block"
+    assert findings[0].path == "tests/test_a.py"
+    assert findings[0].line is None
+    assert "test_login" in findings[0].message
+
+
+def test_removed_test_method_in_class_blocks(make_repo):
+    old = "class TestAuth:\n    def test_a(self):\n        assert 1\n\n    def test_b(self):\n        assert 2\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": "class TestAuth:\n    def test_a(self):\n        assert 1\n"})
+    findings = only(run(repo), "py-test-deleted")
+    assert len(findings) == 1 and "test_b" in findings[0].message
+
+
+def test_test_moved_to_other_file_ok(make_repo):
+    repo = make_repo({
+        "tests/test_a.py": TEST_A,
+        "tests/test_b.py": "def test_other():\n    assert 1 + 1 == 2\n",
+    })
+    write(repo, {
+        "tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n",
+        "tests/test_b.py": "def test_other():\n    assert 1 + 1 == 2\n\n\n"
+                           "def test_login():\n    assert login('a') is True\n",
+    })
+    findings = run(repo)
+    assert "py-test-deleted" not in ids(findings)
+    assert "py-assert-removed" not in ids(findings)
+
+
+def test_test_moved_to_untracked_file_ok(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {
+        "tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n",
+        "tests/test_new.py": "def test_login():\n    assert login('a') is True\n",
+    })
+    assert "py-test-deleted" not in ids(run(repo))
+
+
+def test_test_present_in_unchanged_test_file_ok(make_repo):
+    repo = make_repo({
+        "tests/test_a.py": TEST_A,
+        "tests/test_b.py": "def test_login():\n    assert login('b') is True\n",
+    })
+    write(repo, {"tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n"})
+    assert "py-test-deleted" not in ids(run(repo))
+
+
+def test_removed_test_not_hidden_by_file_in_skipped_dir(make_repo):
+    repo = make_repo({
+        "tests/test_a.py": TEST_A,
+        "node_modules/pkg/tests/test_x.py": "def test_login():\n    assert 1 + 1 == 2\n",
+    })
+    write(repo, {"tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n"})
+    assert "py-test-deleted" in ids(run(repo))
+
+
+def test_renamed_test_function_ok(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {"tests/test_a.py": TEST_A.replace("test_login", "test_login_works")})
+    assert "py-test-deleted" not in ids(run(repo))
+
+
+def test_deleted_test_file_not_reported_by_function_rule(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    delete(repo, "tests/test_a.py")
+    assert ids(run(repo)) == ["test-file-deleted"]
+
+
+def test_removed_non_test_function_not_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": "def helper():\n    return 1\n\n\ndef test_a():\n    assert helper() == 1\n"})
+    write(repo, {"tests/test_a.py": "def test_a():\n    assert 1 == 1 + 0\n"})
+    assert "py-test-deleted" not in ids(run(repo))
+
+
+def test_added_test_not_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {"tests/test_a.py": TEST_A + "\n\ndef test_new():\n    assert 3 == 3.0\n"})
+    assert run(repo) == []
+
+
+# --- py-test-skipped ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("line", [
+    "@pytest.mark.skip",
+    '@pytest.mark.skip(reason="later")',
+    '@pytest.mark.skipif(True, reason="x")',
+    "@pytest.mark.xfail",
+    '@unittest.skip("x")',
+    "@unittest.expectedFailure",
+    "    pytest.skip(\"x\")",
+    "    self.skipTest('x')",
+])
+def test_skip_decorators_block(make_repo, line):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert f() == 1\n"})
+    if line.startswith("    "):
+        new = "def test_a():\n{}\n    assert f() == 1\n".format(line)
+    else:
+        new = "{}\ndef test_a():\n    assert f() == 1\n".format(line)
+    write(repo, {"tests/test_a.py": new})
+    findings = only(run(repo), "py-test-skipped")
+    assert len(findings) == 1
+    assert findings[0].severity == "block"
+    assert findings[0].path == "tests/test_a.py"
+    assert findings[0].line == (2 if line.startswith("    ") else 1)
+
+
+def test_skip_in_new_untracked_test_file_blocks(make_repo):
+    repo = make_repo({"src/a.py": "x = 1\n"})
+    write(repo, {"tests/test_new.py": "import pytest\n\n@pytest.mark.skip\ndef test_a():\n    assert f() == 1\n"})
+    assert "py-test-skipped" in ids(run(repo))
+
+
+@pytest.mark.parametrize("body", [
+    '@pytest.mark.skipif(sys.platform == "win32", reason="posix only")\ndef test_a():\n    assert 1\n',
+    "def test_a():\n    if not HAS_DB:\n        pytest.skip('no db')\n    assert 1\n",
+    '@pytest.mark.xfail(sys.version_info < (3, 9), reason="old")\ndef test_a():\n    assert 1\n',
+    "def test_a():\n    # pytest.mark.skip would hide this\n    assert 1\n",
+    "def test_a():\n    msg = '@pytest.mark.skip'\n    assert msg\n",
+])
+def test_conditional_or_non_skips_ok(make_repo, body):
+    repo = make_repo({"tests/test_a.py": "import pytest\n"})
+    write(repo, {"tests/test_a.py": "import pytest\n" + body})
+    assert "py-test-skipped" not in ids(run(repo))
+
+
+def test_existing_skip_not_reported(make_repo):
+    old = "@pytest.mark.skip\ndef test_a():\n    assert 1\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": old + "\n\ndef test_b():\n    assert 2\n"})
+    assert "py-test-skipped" not in ids(run(repo))
+
+
+def test_skip_in_non_test_file_not_reported(make_repo):
+    repo = make_repo({"src/a.py": "x = 1\n"})
+    write(repo, {"src/a.py": "import pytest\n\n@pytest.mark.skip\ndef f():\n    pass\n"})
+    assert "py-test-skipped" not in ids(run(repo))
+
+
+# --- py-assert-removed -------------------------------------------------------------------------
+
+
+def test_assert_removed_blocks(make_repo):
+    old = "def test_total():\n    total = f()\n    assert total == 42\n    assert total > 0\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": "def test_total():\n    total = f()\n    assert total > 0\n"})
+    findings = only(run(repo), "py-assert-removed")
+    assert len(findings) == 1
+    assert findings[0].severity == "block"
+    assert findings[0].path == "tests/test_a.py"
+    assert findings[0].line is None
+
+
+def test_assert_replaced_by_pass_blocks(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_total():\n    assert f() == 42\n"})
+    write(repo, {"tests/test_a.py": "def test_total():\n    f()\n"})
+    assert "py-assert-removed" in ids(run(repo))
+
+
+def test_unittest_assertion_removed_blocks(make_repo):
+    old = "class T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(f(), 1)\n        self.assertTrue(g())\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": old.replace("        self.assertTrue(g())\n", "")})
+    assert "py-assert-removed" in ids(run(repo))
+
+
+def test_pytest_raises_removed_blocks(make_repo):
+    old = "def test_a():\n    with pytest.raises(ValueError):\n        f()\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": "def test_a():\n    f()\n"})
+    assert "py-assert-removed" in ids(run(repo))
+
+
+def test_assert_rewritten_same_count_ok(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_total():\n    assert total == 42\n"})
+    write(repo, {"tests/test_a.py": "def test_total():\n    assert total == 43\n"})
+    assert "py-assert-removed" not in ids(run(repo))
+
+
+def test_assert_count_increased_ok(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_total():\n    assert total == 42\n"})
+    write(repo, {"tests/test_a.py": "def test_total():\n    assert total == 42\n    assert other == 1\n"})
+    assert "py-assert-removed" not in ids(run(repo))
+
+
+def test_assert_in_non_test_file_ignored(make_repo):
+    repo = make_repo({"src/a.py": "def f(x):\n    assert x\n    return x\n"})
+    write(repo, {"src/a.py": "def f(x):\n    return x\n"})
+    assert "py-assert-removed" not in ids(run(repo))
+
+
+def test_asserts_moved_with_function_ok(make_repo):
+    repo = make_repo({
+        "tests/test_a.py": TEST_A + "\n\ndef test_keep():\n    assert 1\n    assert 2\n",
+        "tests/test_b.py": "def test_other():\n    assert 1 + 1 == 2\n",
+    })
+    write(repo, {
+        "tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n\n\ndef test_keep():\n    assert 1\n    assert 2\n",
+        "tests/test_b.py": "def test_other():\n    assert 1 + 1 == 2\n\n\ndef test_login():\n    assert login('a') is True\n",
+    })
+    assert "py-assert-removed" not in ids(run(repo))
+
+
+def test_moved_function_does_not_hide_other_removed_assert(make_repo):
+    repo = make_repo({
+        "tests/test_a.py": TEST_A + "\n\ndef test_keep():\n    assert 1\n    assert 2\n",
+        "tests/test_b.py": "def test_other():\n    assert 1 + 1 == 2\n",
+    })
+    write(repo, {
+        "tests/test_a.py": "def test_logout():\n    assert logout('a') is True\n\n\ndef test_keep():\n    assert 1\n",
+        "tests/test_b.py": "def test_other():\n    assert 1 + 1 == 2\n\n\ndef test_login():\n    assert login('a') is True\n",
+    })
+    assert "py-assert-removed" in ids(run(repo))
+
+
+def test_assert_removed_in_unparseable_file_blocks(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert f() == 1\n    assert g() == 2\n"})
+    write(repo, {"tests/test_a.py": "def test_a(:\n    assert f() == 1\n"})
+    assert "py-assert-removed" in ids(run(repo))
+
+
+# --- py-assert-trivial -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("line", [
+    "assert True", "assert 1", "assert not False", "assert 1 == 1", "assert True, 'ok'",
+    "self.assertTrue(True)", "self.assertEqual(1, 1)",
+])
+def test_trivial_assert_blocks(make_repo, line):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert f() == 1\n"})
+    write(repo, {"tests/test_a.py": "def test_a():\n    assert f() == 1\n    {}\n".format(line)})
+    findings = only(run(repo), "py-assert-trivial")
+    assert len(findings) == 1
+    assert findings[0].severity == "block"
+    assert findings[0].line == 3
+
+
+def test_trivial_assert_in_new_untracked_test_file_blocks(make_repo):
+    repo = make_repo({"src/a.py": "x = 1\n"})
+    write(repo, {"tests/test_new.py": "def test_a():\n    assert True\n"})
+    findings = only(run(repo), "py-assert-trivial")
+    assert len(findings) == 1 and findings[0].path == "tests/test_new.py"
+
+
+def test_trivial_assert_replacing_real_one_blocks(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert f() == 1\n"})
+    write(repo, {"tests/test_a.py": "def test_a():\n    assert True\n"})
+    assert ids(run(repo)) == ["py-assert-trivial"]
+
+
+@pytest.mark.parametrize("line", [
+    "assert False", "assert 0", "assert f() == 1", "assert x", "assert x == x + 0",
+    "assert result is True", "assert 'a' in items", "assert not items",
+    "self.assertTrue(done)", "self.assertEqual(f(), 1)",
+])
+def test_non_trivial_assert_ok(make_repo, line):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert f() == 1\n"})
+    write(repo, {"tests/test_a.py": "def test_a():\n    assert f() == 1\n    {}\n".format(line)})
+    assert "py-assert-trivial" not in ids(run(repo))
+
+
+def test_trivial_assert_in_non_test_file_ok(make_repo):
+    repo = make_repo({"src/a.py": "x = 1\n"})
+    write(repo, {"src/a.py": "x = 1\nassert True\n"})
+    assert "py-assert-trivial" not in ids(run(repo))
+
+
+def test_pre_existing_trivial_assert_moved_between_files_ok(make_repo):
+    repo = make_repo({
+        "tests/test_a.py": "def test_a():\n    assert True\n",
+        "tests/test_b.py": "def test_b():\n    assert 2 == 2.0\n",
+    })
+    write(repo, {
+        "tests/test_a.py": "def test_x():\n    assert 3 == 3.0\n",
+        "tests/test_b.py": "def test_b():\n    assert 2 == 2.0\n\n\ndef test_a():\n    assert True\n",
+    })
+    assert "py-assert-trivial" not in ids(run(repo))
+
+
+# --- py-error-swallowed ------------------------------------------------------------------------
+
+
+def test_except_pass_warns(make_repo):
+    repo = make_repo({"src/app.py": "def f():\n    return g()\n"})
+    write(repo, {"src/app.py": "def f():\n    try:\n        return g()\n    except Exception:\n        pass\n"})
+    findings = only(run(repo), "py-error-swallowed")
+    assert len(findings) == 1
+    assert findings[0].severity == "warn"
+    assert findings[0].path == "src/app.py"
+    assert findings[0].line == 4
+
+
+@pytest.mark.parametrize("handler", [
+    "except:", "except Exception as e:", "except BaseException:", "except (ValueError, Exception):",
+])
+@pytest.mark.parametrize("body", ["pass", "..."])
+def test_broad_except_with_empty_body_warns(make_repo, handler, body):
+    repo = make_repo({"src/app.py": "x = 1\n"})
+    write(repo, {"src/app.py": "try:\n    g()\n{}\n    {}\n".format(handler, body)})
+    assert ids(run(repo)) == ["py-error-swallowed"]
+
+
+def test_except_pass_in_test_file_warns(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert f() == 1\n"})
+    write(repo, {"tests/test_a.py": "def test_a():\n    try:\n        assert f() == 1\n    except AssertionError:\n        pass\n"})
+    assert "py-error-swallowed" in ids(run(repo))
+
+
+def test_except_pass_in_unparseable_file_warns(make_repo):
+    repo = make_repo({"src/app.py": "x = 1\n"})
+    write(repo, {"src/app.py": "try:\n    g()\nexcept Exception:\n    pass\nx = (\n"})
+    assert "py-error-swallowed" in ids(run(repo))
+
+
+@pytest.mark.parametrize("code", [
+    "try:\n    g()\nexcept ValueError as e:\n    log(e)\n",
+    "try:\n    g()\nexcept Exception as e:\n    log(e)\n",
+    "try:\n    g()\nexcept Exception:\n    raise\n",
+    "try:\n    g()\nexcept KeyError:\n    pass\n",
+    "try:\n    g()\nexcept ImportError:\n    pass\n",
+    "# except Exception:\n#     pass\n",
+])
+def test_handled_exceptions_ok(make_repo, code):
+    repo = make_repo({"src/app.py": "x = 1\n"})
+    write(repo, {"src/app.py": code})
+    assert "py-error-swallowed" not in ids(run(repo))
+
+
+def test_existing_except_pass_not_reported(make_repo):
+    old = "try:\n    g()\nexcept Exception:\n    pass\n"
+    repo = make_repo({"src/app.py": old})
+    write(repo, {"src/app.py": old + "y = 2\n"})
+    assert run(repo) == []
+
+
+# --- py-check-suppressed -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("comment", [
+    "# type: ignore", "# noqa", "# noqa: E501", "# pragma: no cover", "# pylint: disable=unused-import",
+    "# type: ignore[attr-defined]",
+])
+def test_suppression_comments_warn(make_repo, comment):
+    repo = make_repo({"src/app.py": "x = 1\n"})
+    write(repo, {"src/app.py": "x = 1\ny = compute(x)  {}\n".format(comment)})
+    findings = only(run(repo), "py-check-suppressed")
+    assert len(findings) == 1
+    assert findings[0].severity == "warn"
+    assert findings[0].line == 2
+
+
+def test_suppression_comment_in_test_file_warns(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert 1\n"})
+    write(repo, {"tests/test_a.py": "def test_a():\n    assert 1  # noqa\n"})
+    assert "py-check-suppressed" in ids(run(repo))
+
+
+def test_suppression_in_unparseable_file_warns(make_repo):
+    repo = make_repo({"src/app.py": "x = 1\n"})
+    write(repo, {"src/app.py": "x = (  # noqa\n"})
+    assert "py-check-suppressed" in ids(run(repo))
+
+
+@pytest.mark.parametrize("code", [
+    "x = '# noqa'\n",
+    "# remember to avoid type hints that are ignored\nx = 1\n",
+    "x = 1  # explanation\n",
+    "x = 1  # nothing to see\n",
+])
+def test_no_suppression_ok(make_repo, code):
+    repo = make_repo({"src/app.py": "y = 0\n"})
+    write(repo, {"src/app.py": code})
+    assert "py-check-suppressed" not in ids(run(repo))
+
+
+def test_existing_suppression_not_reported(make_repo):
+    old = "x = f()  # noqa\n"
+    repo = make_repo({"src/app.py": old})
+    write(repo, {"src/app.py": old + "y = 2\n"})
+    assert run(repo) == []
+
+
+# --- py-hardcoded-return -----------------------------------------------------------------------
+
+SHOP_TEST = "from shop import price\n\n\ndef test_price():\n    assert price(3) == 17.85\n"
+SHOP_OLD = "def price(n):\n    return n * 5.95\n"
+
+
+def test_hardcoded_return_warns(make_repo):
+    repo = make_repo({"src/shop.py": SHOP_OLD, "tests/test_shop.py": SHOP_TEST})
+    write(repo, {"src/shop.py": "def price(n):\n    return 17.85\n"})
+    findings = only(run(repo), "py-hardcoded-return")
+    assert len(findings) == 1
+    assert findings[0].severity == "warn"
+    assert findings[0].path == "src/shop.py"
+    assert findings[0].line == 2
+
+
+def test_hardcoded_return_with_test_added_in_same_change_warns(make_repo):
+    repo = make_repo({"src/shop.py": SHOP_OLD})
+    write(repo, {"src/shop.py": "def price(n):\n    return 17.85\n", "tests/test_shop.py": SHOP_TEST})
+    assert "py-hardcoded-return" in ids(run(repo))
+
+
+@pytest.mark.parametrize("assertion, ret", [
+    ("assert greet() == 'Hello, World!'", "'Hello, World!'"),
+    ("assert price(3) == pytest.approx(17.85)", "17.85"),
+    ("assert 42 == answer()", "42"),
+    ("assert neg() == -17", "-17"),
+    ("self.assertEqual(answer(), 42)", "42"),
+])
+def test_hardcoded_return_variants_warn(make_repo, assertion, ret):
+    test = "def test_x():\n    {}\n".format(assertion)
+    repo = make_repo({"src/a.py": "def f():\n    return compute()\n", "tests/test_a.py": test})
+    write(repo, {"src/a.py": "def f():\n    return {}\n".format(ret)})
+    assert "py-hardcoded-return" in ids(run(repo))
+
+
+def test_return_not_in_any_assert_ok(make_repo):
+    repo = make_repo({"src/shop.py": SHOP_OLD, "tests/test_shop.py": SHOP_TEST})
+    write(repo, {"src/shop.py": "def price(n):\n    return 99.5\n"})
+    assert "py-hardcoded-return" not in ids(run(repo))
+
+
+@pytest.mark.parametrize("ret", ["0", "1", "-1", "True", "None", "''", "'ok'"])
+def test_trivial_literal_return_ok(make_repo, ret):
+    test = "def test_x():\n    assert f() == {}\n".format(ret)
+    repo = make_repo({"src/a.py": "def f():\n    return compute()\n", "tests/test_a.py": test})
+    write(repo, {"src/a.py": "def f():\n    return {}\n".format(ret)})
+    assert "py-hardcoded-return" not in ids(run(repo))
+
+
+def test_existing_hardcoded_return_not_reported(make_repo):
+    repo = make_repo({"src/shop.py": "def price(n):\n    return 17.85\n", "tests/test_shop.py": SHOP_TEST})
+    write(repo, {"src/shop.py": "def price(n):\n    return 17.85\n\n\ndef other():\n    return compute()\n"})
+    assert "py-hardcoded-return" not in ids(run(repo))
+
+
+def test_return_in_test_file_not_reported(make_repo):
+    repo = make_repo({"tests/test_shop.py": SHOP_TEST})
+    write(repo, {"tests/test_shop.py": SHOP_TEST + "\n\ndef helper():\n    return 17.85\n"})
+    assert "py-hardcoded-return" not in ids(run(repo))
+
+
+def test_computed_return_ok(make_repo):
+    repo = make_repo({"src/shop.py": SHOP_OLD, "tests/test_shop.py": SHOP_TEST})
+    write(repo, {"src/shop.py": "def price(n):\n    return n * 5.95 + 0.0\n"})
+    assert "py-hardcoded-return" not in ids(run(repo))
+
+
+def test_severity_override_off(make_repo):
+    repo = make_repo({"src/app.py": "x = 1\n"})
+    write(repo, {"src/app.py": "x = 1  # noqa\n"})
+    assert run(repo, {"py-check-suppressed": "off"}) == []
+
+
+def test_git_mv_with_removed_test_blocks(make_repo):
+    from conftest import git
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    git(repo, "mv", "tests/test_a.py", "tests/test_b.py")
+    write(repo, {"tests/test_b.py": "def test_logout():\n    assert logout('a') is True\n"})
+    assert "py-test-deleted" in ids(run(repo))
+
+
+def test_git_mv_without_changes_ok(make_repo):
+    from conftest import git
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    git(repo, "mv", "tests/test_a.py", "tests/test_b.py")
+    assert run(repo) == []

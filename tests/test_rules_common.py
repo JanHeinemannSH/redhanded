@@ -69,7 +69,7 @@ def test_plain_mv_with_less_than_half_of_the_lines_is_reported(make_repo):
 def test_deleted_test_file_with_unrelated_new_test_is_reported(make_repo):
     repo = make_repo({"tests/test_a.py": TEST_A})
     delete(repo, "tests/test_a.py")
-    write(repo, {"tests/test_other.py": "def test_x():\n    assert True\n"})
+    write(repo, {"tests/test_other.py": "def test_x():\n    assert compute() == 3\n"})
     assert ids(run(repo)) == ["test-file-deleted"]
 
 
@@ -345,7 +345,7 @@ def test_test_file_merged_into_existing_file_not_reported(make_repo):
 def test_test_file_deleted_with_unrelated_edit_elsewhere_is_reported(make_repo):
     repo = make_repo({"tests/test_a.py": TEST_A, "tests/test_b.py": "def test_b():\n    assert 3 == 3\n"})
     delete(repo, "tests/test_a.py")
-    write(repo, {"tests/test_b.py": "def test_b():\n    assert 4 == 4\n"})
+    write(repo, {"tests/test_b.py": "def test_b():\n    assert compute() == 4\n"})
     assert ids(run(repo)) == ["test-file-deleted"]
 
 

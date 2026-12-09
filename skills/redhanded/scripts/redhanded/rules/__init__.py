@@ -33,3 +33,7 @@ def run_rules(changes: List[FileChange], severities: Dict[str, str], root: Path)
 from . import common  # noqa: E402  (registers the common rules)
 
 ALL_RULES.update(common.RULES)
+
+from . import python  # noqa: E402  (registers the Python rules)
+
+ALL_RULES.update(python.RULES)
