@@ -790,3 +790,33 @@ def test_two_same_named_methods_one_deleted_reported(make_repo):
     repo = make_repo({"tests/test_a.py": both})
     write(repo, {"tests/test_a.py": CLASS_A})
     assert "py-test-deleted" in ids(run(repo))
+
+
+def test_moved_stripped_test_with_preexisting_same_name_below_reported(make_repo):
+    dest = "import unittest\n\n\nclass TestB(unittest.TestCase):\n    def test_empty(self):\n        self.assertEqual(g([]), 0)\n"
+    repo = make_repo({"tests/test_a.py": CLASS_A, "tests/test_b.py": dest})
+    write(repo, {
+        "tests/test_a.py": CLASS_A.replace("    def test_empty(self):\n        self.assertEqual(f([]), 0)\n\n", ""),
+        "tests/test_b.py": "import unittest\n\n\ndef test_empty():\n    f([])\n\n\n" + dest.split("\n\n\n", 1)[1],
+    })
+    assert ids(run(repo)) == ["py-assert-removed"]
+
+
+def test_deleted_setup_asserts_not_hidden_by_other_file_setup(make_repo):
+    old_a = ("import unittest\n\n\nclass TestA(unittest.TestCase):\n"
+             "    def setUp(self):\n        self.assertTrue(db_ok())\n\n"
+             "    def test_one(self):\n        self.assertEqual(f([1]), 1)\n")
+    repo = make_repo({"tests/test_a.py": old_a, "tests/test_b.py": "def test_k():\n    assert k() == 1\n"})
+    write(repo, {
+        "tests/test_a.py": old_a.replace("    def setUp(self):\n        self.assertTrue(db_ok())\n\n", ""),
+        "tests/test_b.py": "import unittest\n\n\ndef test_k():\n    assert k() == 1\n\n\n"
+                           "class TestNew(unittest.TestCase):\n    def setUp(self):\n        self.assertTrue(other())\n\n"
+                           "    def test_n(self):\n        self.assertEqual(n(), 1)\n",
+    })
+    assert ids(run(repo)) == ["py-assert-removed"]
+
+
+def test_removed_comment_does_not_hide_new_multiline_trivial_assert(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    # assert (True)\n    assert f() == 1\n"})
+    write(repo, {"tests/test_a.py": "def test_a():\n    assert f() == 1\n    assert (\n        True\n    )\n"})
+    assert [(f.rule_id, f.line) for f in run(repo)] == [("py-assert-trivial", 3)]

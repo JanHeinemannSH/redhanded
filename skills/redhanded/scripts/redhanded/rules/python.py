@@ -14,7 +14,7 @@ import warnings
 from collections import Counter
 from io import StringIO
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from ..git import MAX_FILE_BYTES
 from ..model import FileChange, Finding
@@ -141,18 +141,6 @@ def _def_map(text: str, tree: Optional[ast.AST], tests_only: bool) -> DefMap:
     return found
 
 
-def _arrived(change: FileChange, tests_only: bool) -> DefMap:
-    """Functions that are new in a changed file: a qualified name that occurs more often in the
-    new text than in the old text. The nodes are the surplus ones (the last occurrences)."""
-    old_text = change.old_text or ""
-    old = _def_map(old_text, _parse(old_text), tests_only) if old_text else {}
-    new = _def_map(change.new_text or "", _parse(change.new_text), tests_only)
-    return {
-        key: nodes[-(len(nodes) - len(old.get(key, []))):]
-        for key, nodes in new.items() if len(nodes) > len(old.get(key, []))
-    }
-
-
 def _bare(key: str) -> str:
     return key.rsplit(".", 1)[-1]
 
@@ -164,23 +152,44 @@ def _bare_counts(defs: DefMap) -> Counter:
     return counts
 
 
-def _arrived_bare(change: FileChange, tests_only: bool) -> Dict[str, List[Optional[ast.AST]]]:
-    """Like `_arrived`, but by bare name (`test_x`, whatever class it is in): the surplus nodes of
-    every bare name that occurs more often in the new text than in the old text."""
+class Arrival(NamedTuple):
+    """Functions of one name that are new in a changed file."""
+
+    count: int  # how many more occurrences the new text has than the old text
+    fresh: List[Optional[ast.AST]]  # occurrences whose source matches no function of the old text
+    nodes: List[Optional[ast.AST]]  # all occurrences in the new text
+
+    def asserts(self) -> int:
+        """Assertions the arrival can be credited with. Which occurrence is the new one is not
+        known for sure, so this is the fewest among those that can be it (the fresh ones; all of
+        them if none is fresh). Unlimited if the new text does not parse."""
+        return min(sys.maxsize if n is None else _count_asserts(n) for n in self.fresh or self.nodes)
+
+
+def _arrived(change: FileChange, tests_only: bool, bare: bool = False) -> Dict[str, Arrival]:
+    """Functions that are new in a changed file: a name that occurs more often in the new text
+    than in the old text. Names are qualified (`Class.name`), or with `bare` just `name`
+    (whatever class the function is in)."""
     old_text = change.old_text or ""
-    old = _def_map(old_text, _parse(old_text), tests_only) if old_text else {}
+    old_tree = _parse(old_text) if old_text else None
+    old = _def_map(old_text, old_tree, tests_only) if old_text else {}
     new = _def_map(change.new_text or "", _parse(change.new_text), tests_only)
-    old_counts = _bare_counts(old)
-    grouped: Dict[str, List[Optional[ast.AST]]] = {}
-    for key, nodes in new.items():
-        grouped.setdefault(_bare(key), []).extend(nodes)
-    result: Dict[str, List[Optional[ast.AST]]] = {}
-    for name, nodes in grouped.items():
-        extra = len(nodes) - old_counts[name]
+    old_sources = {ast.dump(n) for n in ast.walk(old_tree) if isinstance(n, _FUNC)} if old_tree else set()
+
+    def grouped(defs: DefMap) -> DefMap:
+        result: DefMap = {}
+        for key, nodes in defs.items():
+            result.setdefault(_bare(key) if bare else key, []).extend(nodes)
+        return result
+
+    old_groups = grouped(old)
+    arrivals: Dict[str, Arrival] = {}
+    for name, nodes in grouped(new).items():
+        extra = len(nodes) - len(old_groups.get(name, []))
         if extra > 0:
-            nodes.sort(key=lambda n: getattr(n, "lineno", 0))
-            result[name] = nodes[-extra:]
-    return result
+            fresh = [n for n in nodes if n is None or ast.dump(n) not in old_sources]
+            arrivals[name] = Arrival(extra, fresh, nodes)
+    return arrivals
 
 
 # --- py-test-deleted ---------------------------------------------------------------------------
@@ -210,10 +219,11 @@ def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChan
     if not candidates:
         return []
     arrived = {id(c): _arrived(c, True) for c in test_changes}
-    arrived_bare = {id(c): _arrived_bare(c, True) for c in test_changes}
+    arrived_bare = {id(c): _arrived(c, True, bare=True) for c in test_changes}
     new_bodies = {
         _body_signature(node)
-        for tests in arrived.values() for nodes in tests.values() for node in nodes if node is not None
+        for tests in arrived.values() for arrival in tests.values() for node in arrival.fresh
+        if node is not None
     }
     missing: List[Tuple[FileChange, str]] = []
     for change in candidates:
@@ -224,10 +234,10 @@ def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChan
         moved_in_bare: Counter = Counter()
         for other in test_changes:
             if other is not change:
-                for key, nodes in arrived[id(other)].items():
-                    moved_in[key] += len(nodes)
-                for name, nodes in arrived_bare[id(other)].items():
-                    moved_in_bare[name] += len(nodes)
+                for key, arrival in arrived[id(other)].items():
+                    moved_in[key] += arrival.count
+                for name, arrival in arrived_bare[id(other)].items():
+                    moved_in_bare[name] += arrival.count
         old_bare, new_bare = _bare_counts(old), _bare_counts(new)
         bare_deficit = {n: old_bare[n] - new_bare[n] - moved_in_bare[n] for n in old_bare}
         for key in sorted(old):
@@ -438,7 +448,8 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
 
     Assertions of functions that py-test-deleted reports are not counted again (one cheat, one
     finding). A function that arrived in another changed test file (a move) takes its assertions
-    along only up to the number the destination function holds.
+    along only up to the number the destination function holds. Functions are matched by qualified
+    name; a test (not `setUp` or a helper) also by bare name, since it may have changed class.
     Limit: a unit rewritten into fewer assertions (for example a parametrized test) also fires.
     """
     test_changes = _python_test_changes(changes, root)
@@ -459,16 +470,16 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
             if old_count > new_count:
                 old_defs = _def_map(change.old_text, old_tree, False)
                 new_defs = _def_map(change.new_text or "", new_tree, False)
+                old_tests = _def_map(change.old_text, old_tree, True)
                 reported = {key for c, key in deleted() if c is change}
                 landed: Dict[str, int] = {}
-                landed_bare: Dict[str, int] = {}
+                landed_bare: Dict[str, int] = {}  # tests only: setUp and helpers keep their class
                 for other in test_changes:
                     if other is not change:
                         for found, table in ((_arrived(other, False), landed),
-                                             (_arrived_bare(other, False), landed_bare)):
-                            for name, nodes in found.items():
-                                count = max(sys.maxsize if n is None else _count_asserts(n) for n in nodes)
-                                table[name] = max(table.get(name, 0), count)
+                                             (_arrived(other, True, bare=True), landed_bare)):
+                            for name, arrival in found.items():
+                                table[name] = max(table.get(name, 0), arrival.asserts())
                 for key, nodes in old_defs.items():
                     lost = len(nodes) - len(new_defs.get(key, []))
                     if lost <= 0:
@@ -478,7 +489,7 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                         old_count -= asserts
                     elif key in landed:  # a move keeps assertions up to what the destination holds
                         old_count -= min(asserts, landed[key])
-                    elif _bare(key) in landed_bare:  # moved into or out of a class
+                    elif key in old_tests and _bare(key) in landed_bare:  # a test moved into or out of a class
                         old_count -= min(asserts, landed_bare[_bare(key)])
         else:
             old_count = len(_ASSERT_LINE.findall(change.old_text))
