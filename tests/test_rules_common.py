@@ -54,21 +54,35 @@ def test_plain_mv_test_file_not_reported(make_repo):
     assert run_rules(changes, {}, repo) == []
 
 
-FOUR_LINES = "def test_a():\n    assert a() == 1\ndef test_b():\n    assert b() == 2\n"
+SIX_LINES = "def test_a():\n    assert a() == 1\ndef test_b():\n    assert b() == 2\ndef test_c():\n    assert c() == 3\n"
 
 
 def test_plain_mv_with_half_of_the_lines_kept_not_reported(make_repo):
-    repo = make_repo({"tests/test_a.py": FOUR_LINES})
+    repo = make_repo({"tests/test_a.py": SIX_LINES})
     delete(repo, "tests/test_a.py")
-    write(repo, {"tests/test_b.py": "def test_a():\n    assert a() == 1\nnew = 5\n"})
+    write(repo, {"tests/test_b.py": "def test_a():\n    assert a() == 1\ndef test_b():\nnew = 5\n"})
     assert run(repo) == []
 
 
 def test_plain_mv_with_less_than_half_of_the_lines_is_reported(make_repo):
-    repo = make_repo({"tests/test_a.py": FOUR_LINES})
+    repo = make_repo({"tests/test_a.py": SIX_LINES})
     delete(repo, "tests/test_a.py")
-    write(repo, {"tests/test_b.py": "def test_a():\nnew = 5\n"})
+    write(repo, {"tests/test_b.py": "def test_a():\n    assert a() == 1\nnew = 5\n"})
     assert ids(run(repo)) == ["test-file-deleted"]
+
+
+def test_tiny_test_file_replaced_by_an_unrelated_one_is_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert a() == 1\n"})
+    delete(repo, "tests/test_a.py")
+    write(repo, {"tests/test_b.py": "def test_a():\n    assert b() == 2\n"})
+    assert ids(run(repo)) == ["test-file-deleted"]
+
+
+def test_tiny_test_file_moved_with_a_line_added_not_reported(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert a() == 1\n"})
+    delete(repo, "tests/test_a.py")
+    write(repo, {"tests/unit/test_a.py": "import a\ndef test_a():\n    assert a() == 1\n"})
+    assert run(repo) == []
 
 
 @pytest.mark.parametrize("path, text", [

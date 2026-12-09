@@ -452,6 +452,22 @@ def test_dbt_singular_test_deleted(make_repo):
 SINGULAR = "select * from {{ ref('orders') }} where id < 0\n"
 
 
+def test_tiny_singular_test_replaced_by_an_unrelated_one_is_deleted(make_repo):
+    # the two files share only `select *`: half of a two-line file, but not a move
+    repo = repo_with(make_repo, **{"tests/assert_no_null_ids.sql": "select *\nfrom {{ ref('orders') }} where id is null\n"})
+    delete(repo, "tests/assert_no_null_ids.sql")
+    write(repo, {"tests/assert_positive.sql": "select *\nfrom {{ ref('orders') }} where amount < 0\n"})
+    assert "test-file-deleted" in ids(run(repo))
+
+
+def test_tiny_singular_test_moved_unchanged_ok(make_repo):
+    text = "select *\nfrom {{ ref('orders') }} where id is null\n"
+    repo = repo_with(make_repo, **{"tests/assert_no_null_ids.sql": text})
+    delete(repo, "tests/assert_no_null_ids.sql")
+    write(repo, {"tests/orders/assert_no_null_ids.sql": text})
+    assert run(repo) == []
+
+
 def test_new_singular_test_with_severity_warn_not_reported(make_repo):
     repo = repo_with(make_repo)
     write(repo, {"tests/assert_new.sql": "{{ config(severity='warn') }}\n" + SINGULAR})

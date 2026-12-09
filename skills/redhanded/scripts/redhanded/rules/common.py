@@ -10,8 +10,11 @@ from ..model import FileChange, Finding
 from ..testfiles import is_test_file, language_of
 from . import javascript, python
 
-# A deleted test file counts as moved if test files in the change set add this share of its lines.
+# A deleted test file counts as moved if test files in the change set add this share of its lines,
+# and at least this many of them (fewer only if the file has fewer): one shared `select *` of a
+# two-line file is not a move.
 MOVED_LINE_SHARE = 0.5
+MOVED_MIN_LINES = 3
 
 CONFIG_NAMES = {
     "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", ".coveragerc", "package.json",
@@ -61,6 +64,16 @@ def _content_lines(lines) -> List[str]:
     return [line.strip() for line in lines if line.strip()]
 
 
+def carried_share(old_lines: Counter, new_lines: Counter) -> float:
+    """Share of the old non-blank lines that the new lines carry; 0.0 if fewer than
+    `MOVED_MIN_LINES` are shared (or all of them, for a shorter file)."""
+    total = sum(old_lines.values())
+    shared = sum((old_lines & new_lines).values())
+    if total == 0 or shared < min(MOVED_MIN_LINES, total):
+        return 0.0
+    return shared / total
+
+
 def _is_moved(deleted: FileChange, changes: List[FileChange]) -> bool:
     """True if test files in the change set carry the deleted file's content.
 
@@ -77,7 +90,7 @@ def _is_moved(deleted: FileChange, changes: List[FileChange]) -> bool:
         if total == 0:
             continue
         added = Counter(_content_lines(text for _, text in other.added))
-        if sum((old_lines & added).values()) / total >= MOVED_LINE_SHARE:
+        if carried_share(old_lines, added) >= MOVED_LINE_SHARE:
             return True
     return False
 
