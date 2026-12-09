@@ -886,14 +886,47 @@ def test_wrapping_tests_in_a_new_describe_is_quiet(make_repo):
 def test_skip_with_named_body_blocks(make_repo):
     old = "it('a', testBody);\n"
     repo = make_repo({"src/a.test.js": old})
-    write(repo, {"src/a.test.js": "it.skip('a', testBody);\nit.skip(name, run);\n"})
+    write(repo, {"src/a.test.js": "it.skip('a', testBody);\nit.skip('b', () => {});\n"})
     assert [(f.severity, f.line) for f in only(run(repo), "js-test-skipped")] == [("block", 1), ("block", 2)]
 
 
-def test_playwright_skip_with_reason_variable_is_conditional(make_repo):
+def test_title_skip_still_blocks(make_repo):
     repo = make_repo({"src/a.test.js": "// base\n"})
-    write(repo, {"src/a.test.js": "// base\ntest.skip(isCI, 'flaky on ci');\n"})
+    write(repo, {"src/a.test.js": "// base\ntest.skip('title', async ({ page }) => {});\ntest.skip(`t`, () => {});\n"})
+    assert [(f.severity, f.line) for f in only(run(repo), "js-test-skipped")] == [("block", 2), ("block", 3)]
+
+
+def test_playwright_conditional_skip_identifier_reason_warns(make_repo):
+    repo = make_repo({"src/a.test.js": "// base\n"})
+    write(repo, {"src/a.test.js": "// base\ntest.skip(isCI, REASON);\n"})
     assert [f.severity for f in only(run(repo), "js-test-skipped")] == ["warn"]
+    assert "js-test-deleted" not in ids(run(repo))
+
+
+@pytest.mark.parametrize("line", [
+    "test.skip(browserName === 'webkit', reason);",
+    "test.skip(!process.env.DB, SKIP_MSG);",
+    "test.skip(os.platform() === 'win32' && !CI, why);",
+    "test.fixme(isCI, reason);",
+])
+def test_playwright_conditional_skip_expression_warns(make_repo, line):
+    repo = make_repo({"src/a.test.js": "// base\n"})
+    write(repo, {"src/a.test.js": "// base\n" + line + "\n"})
+    assert [f.severity for f in only(run(repo), "js-test-skipped")] == ["warn"]
+
+
+def test_fixme_is_skip(make_repo):
+    old = "test('a', async () => {\n  expect(f()).toBe(1);\n});\n"
+    repo = make_repo({"src/a.test.js": old})
+    write(repo, {"src/a.test.js": old.replace("test('a'", "test.fixme('a'")})
+    assert ids(run(repo)) == ["js-test-skipped"]
+    assert [f.severity for f in run(repo)] == ["block"]
+
+
+def test_pending_with_arguments_is_not_a_skip(make_repo):
+    repo = make_repo({"src/a.test.js": "// base\n"})
+    write(repo, {"src/a.test.js": "// base\npending(order);\nfunction pending(x) {}\n"})
+    assert "js-test-skipped" not in ids(run(repo))
 
 
 def test_deleted_test_hidden_by_renamed_describe_with_same_body_reported(make_repo):
@@ -940,3 +973,23 @@ def test_functions_named_like_focus_markers_are_not_tests(make_repo):
     repo = make_repo({"src/a.test.js": old})
     write(repo, {"src/a.test.js": old + "const model = fit(data);\nconst x = xit(3);\nfdescribe(summary);\n"})
     assert run(repo) == []
+
+
+OTHER_MISC = "describe('misc', () => {\n  it('logs in', () => {\n    expect(login('b')).toBe(true);\n  });\n});\n"
+
+
+def test_describe_rename_in_other_file_does_not_hide_deletion(make_repo):
+    repo = make_repo({"src/a.test.js": SPEC_A, "src/b.test.js": OTHER_MISC})
+    write(repo, {"src/a.test.js": LOGOUT_ONLY, "src/b.test.js": OTHER_MISC.replace("misc", "auth")})
+    findings = only(run(repo), "js-test-deleted")
+    assert len(findings) == 1 and "auth > logs in" in findings[0].message and findings[0].path == "src/a.test.js"
+
+
+def test_move_between_describes_other_file_does_not_hide_deletion(make_repo):
+    old_b = OTHER_MISC + "\ndescribe('auth', () => {\n  it('other', () => {\n    expect(1).toBe(1);\n  });\n});\n"
+    new_b = ("describe('misc', () => {\n});\n\ndescribe('auth', () => {\n  it('other', () => {\n    expect(1).toBe(1);\n  });\n\n"
+             "  it('logs in', () => {\n    expect(login('b')).toBe(true);\n  });\n});\n")
+    repo = make_repo({"src/a.test.js": SPEC_A, "src/b.test.js": old_b})
+    write(repo, {"src/a.test.js": LOGOUT_ONLY, "src/b.test.js": new_b})
+    findings = only(run(repo), "js-test-deleted")
+    assert len(findings) == 1 and findings[0].path == "src/a.test.js"

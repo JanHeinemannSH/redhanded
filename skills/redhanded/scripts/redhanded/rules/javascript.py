@@ -208,7 +208,7 @@ class Scan:
         return self._calls
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=16)
 def scan(text: str) -> Scan:
     return Scan(text)
 
@@ -282,7 +282,7 @@ _BASES = re.compile(
 )
 _DESCRIBE_BASES = {"describe", "suite", "context", "fdescribe", "xdescribe"}
 _MODIFIERS = {
-    "skip", "only", "todo", "concurrent", "sequential", "each", "for", "skipIf", "runIf",
+    "skip", "fixme", "only", "todo", "concurrent", "sequential", "each", "for", "skipIf", "runIf",
     "fails", "failing", "describe", "serial", "parallel",
 }
 _CALL_MODIFIERS = {"each", "for", "skipIf", "runIf"}  # take arguments of their own: it.each(table)(name, fn)
@@ -373,13 +373,16 @@ def _parse_call(scan_: Scan, m: "re.Match[str]") -> Optional[Call]:
         first = call.args[0]
         text = _string_literal(scan_, first)
         call.declares = text is not None or (len(call.args) >= 2 and _looks_like_function(masked, call.args[1]))
+        if text is None and ("skip" in mods or "fixme" in mods) and not (
+                len(call.args) >= 2 and re.match(r"(?:async\b|function\b|\(|[\w$]+\s*=>)", masked[call.args[1][0]:call.args[1][1]])):
+            call.declares = False  # `test.skip(isCI, reason)`: a condition, not a title
         call.name = text if text is not None else "<{}>".format(_squash(scan_.code[first[0]:first[1]]))
         if call.declares:
             call.head_end = first[1]
     if call.base in _PREFIXED_BASES and not call.declares:
         return None  # `fit(data)` is a function of the code under test
     if not call.declares:
-        if not call.args and "skip" not in mods:
+        if not call.args and "skip" not in mods and "fixme" not in mods:
             return None
         call.head_end = close + 1
     return call
@@ -577,12 +580,17 @@ def _losses(changes: List[FileChange], root: Path) -> List[_Loss]:
     by_body: Dict[str, List[_Arrival]] = {}
     for change in test_changes:
         old, new = tests[id(change)]
-        for pool, attr in ((by_key, "key"), (by_name, "name")):
-            for value, items in _arrivals(old, new, attr).items():
-                pool.setdefault(value, []).extend(arrival(change, i, t) for i, t in items)
-        for items in _arrivals(old, new, "name").values():  # a test with a new name may be a renamed one
-            for index, test in items:
+        name_arrivals = _arrivals(old, new, "name")
+        for value, items in name_arrivals.items():
+            by_name.setdefault(value, []).extend(arrival(change, i, t) for i, t in items)
+            for index, test in items:  # a test with a new name may be a renamed one
                 by_body.setdefault(test.sig, []).append(arrival(change, index, test))
+        for value, items in _arrivals(old, new, "key").items():
+            # A key can go up without a test arriving (a renamed describe block, a test moved
+            # between describe blocks), so it only counts where the bare name occurs more often too.
+            for index, test in items:
+                if any(i == index for i, _ in name_arrivals.get(test.name, [])):
+                    by_key.setdefault(value, []).append(arrival(change, index, test))
 
     def take(pool: Dict[str, List[_Arrival]], value: str, change: FileChange, own: bool) -> Optional[_Arrival]:
         for item in pool.get(value, []):
@@ -723,19 +731,22 @@ def _skip_kind(scan_: Scan, call: Call) -> Optional[str]:
         return "warn"
     if "todo" in mods:
         return "block"
-    if "skip" not in mods:
+    if "skip" not in mods and "fixme" not in mods:
         return None
     if call.args is None:  # `cond ? it.skip : it`
         return "warn"
-    if call.declares:
-        return "block"
     if not call.args:  # bare `test.skip()`
         return "block" if _is_direct(scan_.masked, call.start) else "warn"
-    first = scan_.masked[call.args[0][0]:call.args[0][1]]
-    return "block" if first == "true" else "warn"
+    # The first argument tells a test definition (a title: block) from a Playwright condition (warn).
+    first = call.args[0]
+    if _string_literal(scan_, first) is not None or scan_.masked[first[0]:first[1]] == "true":
+        return "block"
+    return "warn"
 
 
-_SKIP_CALL = re.compile(r"(?<![\w$.])this\s*\.\s*skip\s*\(\s*\)|(?<![\w$.])pending\s*\(")
+_SKIP_CALL = re.compile(
+    r"""(?<![\w$.])this\s*\.\s*skip\s*\(\s*\)|(?<![\w$.])pending\s*\(\s*(?:["'][^"']*["'])?\s*\)"""
+)
 
 
 def _call_hit(scan_: Scan, call: Call, severity: str) -> Hit:

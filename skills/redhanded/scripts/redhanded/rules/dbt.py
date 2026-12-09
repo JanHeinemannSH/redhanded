@@ -3,7 +3,7 @@
 dbt tests live in YAML files, and the standard library has no YAML parser, so this module reads the
 small part of YAML that dbt property files use (block and flow maps and lists, quoted and plain
 scalars, comments, block scalars) with `_parse_yaml`. A file it cannot read is skipped, never
-reported.
+reported. Limits: YAML anchors and aliases and model `versions:` blocks are not followed.
 """
 from __future__ import annotations
 
@@ -424,8 +424,8 @@ def _is_property_file(change: FileChange, root: Path) -> bool:
     return any(t is not None and _MODELS_KEY.search(t) for t in (change.old_text, change.new_text))
 
 
-def _project_dir(path: str, root: Path) -> str:
-    """Folder of the dbt_project.yml above a file ("" if there is none)."""
+def _project_dir(path: str, root: Path) -> Optional[str]:
+    """Folder of the dbt_project.yml above a file (None if there is none)."""
     parts = path.replace("\\", "/").split("/")[:-1]
     while True:
         directory = "/".join(parts)
@@ -435,7 +435,7 @@ def _project_dir(path: str, root: Path) -> str:
         except OSError:
             pass
         if not parts:
-            return ""
+            return None
         parts.pop()
 
 
@@ -445,7 +445,7 @@ def _groups(changes: List[FileChange], root: Path) -> List[List[Tuple[FileChange
     groups: Dict[str, list] = {}
     for change in changes:
         if _is_property_file(change, root):
-            groups.setdefault(_project_dir(change.path, root), []).append(change)
+            groups.setdefault(_project_dir(change.path, root) or "", []).append(change)
     result = []
     for group in groups.values():
         entries = []
@@ -465,15 +465,20 @@ def _groups(changes: List[FileChange], root: Path) -> List[List[Tuple[FileChange
 # --- dbt-test-removed --------------------------------------------------------------------------
 
 
-def _retired_models(changes: List[FileChange]) -> Set[str]:
-    """Names of models whose SQL or Python file was deleted or renamed."""
+def _retired_models(changes: List[FileChange], root: Path) -> Set[str]:
+    """Names of models whose SQL or Python file was deleted or renamed (dbt model files only:
+    not singular tests, not scripts outside the dbt project)."""
     names = set()
     for change in changes:
         old = change.old_path or change.path
         stem, dot, ext = _basename(old).rpartition(".")
         if ext in ("sql", "py") and (change.status == "D" or (
                 change.status == "R" and _basename(change.path).rpartition(".")[0] != stem)):
-            names.add(stem)
+            segments = old.replace("\\", "/").split("/")[:-1]
+            is_model = (language_of(old, root=root) == "dbt") if ext == "sql" else (
+                "models" in segments and _project_dir(old, root) is not None)
+            if is_model and not is_test_file(old):
+                names.add(stem)
     return names
 
 
@@ -482,7 +487,7 @@ def check_test_removed(changes: List[FileChange], root: Path) -> List[Finding]:
     property files of the same dbt project now. A test that moved to another file is still there;
     one that moved to another column is not. Tests of a model whose SQL file was deleted or renamed
     are not reported."""
-    retired = _retired_models(changes)
+    retired = _retired_models(changes, root)
     findings = []
     for entries in _groups(changes, root):
         pool: Counter = Counter(t.triple for _, _, new in entries for t in new or [])
@@ -593,41 +598,35 @@ def _project_file_settings(changes: List[FileChange]) -> List[_Setting]:
     return found
 
 
-def _sql_hits(text: str) -> List[Tuple[int, int, str, str]]:
-    """(first line, last line, setting, source) of config(...) calls in a singular test."""
-    hits = []
+def _sql_settings(text: str) -> List[Tuple[int, int, str, str]]:
+    """(first line, last line, setting, normalised value) of the weakening settings in the
+    `{{ config(...) }}` calls of a singular test."""
+    found = []
     for call in _SINGULAR_CONFIG.finditer(text):
-        for kind, pattern, _ in _SQL_SETTINGS:
-            if pattern.search(call.group(1)):
-                first = text.count("\n", 0, call.start()) + 1
-                hits.append((first, first + call.group().count("\n"), kind, re.sub(r"\s+", "", call.group())))
-    return hits
+        first = text.count("\n", 0, call.start()) + 1
+        for kind, pattern, value_of in _SQL_SETTINGS:
+            match = pattern.search(call.group(1))
+            if match:
+                found.append((first, first + call.group().count("\n"), kind, value_of(match)))
+    return found
 
 
 def _singular_settings(changes: List[FileChange], root: Path) -> List[_Setting]:
-    """Settings added to singular tests (SQL files in a tests folder) with `{{ config(...) }}`."""
-    gone: Counter = Counter()
-    for change in changes:
-        if change.old_text is None or not change.removed or not change.path.lower().endswith(".sql"):
-            continue
-        removed = {n for n, _ in change.removed}
-        for first, last, kind, source in _sql_hits(change.old_text):
-            if any(n in removed for n in range(first, last + 1)):
-                gone[(kind, source)] += 1
+    """Settings that are new for a singular test (a SQL file in a tests folder) that already
+    existed: its `{{ config(...) }}` now has a severity, enabled or where value the old one lacked.
+    A new file never fires. Limit: a plain `mv` (deleted + untracked file) counts as a new file."""
     found = []
     for change in changes:
-        if (change.status == "D" or change.new_text is None or not is_test_file(change.path)
-                or not change.path.lower().endswith(".sql") or language_of(change.path, root=root) != "dbt"):
+        if (change.status not in ("M", "R") or change.old_text is None or change.new_text is None
+                or not change.path.lower().endswith(".sql") or not is_test_file(change.path)
+                or language_of(change.path, root=root) != "dbt"):
             continue
+        old = {(kind, value) for _, _, kind, value in _sql_settings(change.old_text)}
         added = {n for n, _ in change.added}
-        for first, last, kind, source in _sql_hits(change.new_text):
-            line = next((n for n in range(first, last + 1) if n in added), None)
-            if line is None:
-                continue
-            if gone[(kind, source)] > 0:
-                gone[(kind, source)] -= 1
-                continue
-            found.append(_Setting(change.path, line, kind, change.path, source))
+        for first, last, kind, value in _sql_settings(change.new_text):
+            if (kind, value) not in old:
+                line = next((n for n in range(first, last + 1) if n in added), first)
+                found.append(_Setting(change.path, line, kind, change.path, value))
     return found
 
 

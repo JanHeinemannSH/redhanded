@@ -447,3 +447,49 @@ def test_dbt_singular_test_deleted(make_repo):
     findings = run(repo)
     assert ids(findings) == ["test-file-deleted"]
     assert findings[0].path == "tests/assert_positive.sql"
+
+
+SINGULAR = "select * from {{ ref('orders') }} where id < 0\n"
+
+
+def test_new_singular_test_with_severity_warn_not_reported(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"tests/assert_new.sql": "{{ config(severity='warn') }}\n" + SINGULAR})
+    assert run(repo) == []
+
+
+def test_new_singular_test_with_where_not_reported(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"tests/assert_new.sql": "{{ config(where=\"id > 5\", enabled=false) }}\n" + SINGULAR})
+    assert run(repo) == []
+
+
+def test_singular_config_reformat_not_reported(make_repo):
+    old = "{{ config(severity='warn', tags=['a']) }}\n" + SINGULAR
+    repo = repo_with(make_repo, **{"tests/assert_a.sql": old})
+    write(repo, {"tests/assert_a.sql": old.replace("tags=['a']", "tags=['b']")})
+    assert run(repo) == []
+    write(repo, {"tests/assert_a.sql": old.replace("'warn'", '"warn"').replace("{{ config(", "{{ config (")})
+    assert run(repo) == []
+
+
+def test_singular_severity_error_to_warn_reported(make_repo):
+    old = "{{ config(severity='error') }}\n" + SINGULAR
+    repo = repo_with(make_repo, **{"tests/assert_a.sql": old})
+    write(repo, {"tests/assert_a.sql": old.replace("'error'", "'warn'")})
+    findings = only(run(repo), "dbt-severity-warn")
+    assert len(findings) == 1 and findings[0].line == 1
+
+
+def test_singular_where_changed_reported(make_repo):
+    old = "{{ config(where='id > 1') }}\n" + SINGULAR
+    repo = repo_with(make_repo, **{"tests/assert_a.sql": old})
+    write(repo, {"tests/assert_a.sql": old.replace("id > 1", "id > 1000")})
+    assert ids(run(repo)) == ["dbt-test-filtered"]
+
+
+def test_deleting_a_python_script_does_not_retire_a_model(make_repo):
+    repo = repo_with(make_repo, **{"scripts/orders.py": "x = 1\n"})
+    delete(repo, "scripts/orders.py")
+    write(repo, {"models/schema.yml": SCHEMA.replace("          - not_null\n", "")})
+    assert "dbt-test-removed" in ids(run(repo))
