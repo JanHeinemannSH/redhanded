@@ -383,6 +383,50 @@ def test_assert_removed_in_unparseable_file_blocks(make_repo):
     assert "py-assert-removed" in ids(run(repo))
 
 
+U_HEAD = "import unittest\n\n\n"
+SET_A = (U_HEAD + "class TestA(unittest.TestCase):\n    def setUp(self):\n        self.assertTrue(db_ok())\n\n"
+         "    def test_one(self):\n        self.assertEqual(f([1]), 1)\n")
+SET_X = (U_HEAD + "class TestX(unittest.TestCase):\n    def setUp(self):\n        self.assertTrue(db_ok())\n\n"
+         "    def test_x(self):\n        self.assertEqual(x(), 1)\n")
+TEST_Z = "\n\ndef test_z():\n    assert z() == 1\n"
+CHECK_K = "class TestK:\n    def _check(self, x):\n        assert x > 0\n\n    def test_k(self):\n        self._check(k())\n"
+
+
+def test_class_moved_where_an_identical_setup_already_exists_ok(make_repo):
+    repo = make_repo({"tests/test_a.py": SET_A + TEST_Z, "tests/test_b.py": SET_X})
+    moved = SET_A.split("\n\n\n", 1)[1].replace("TestA", "TestRenamed")
+    write(repo, {"tests/test_a.py": U_HEAD + TEST_Z, "tests/test_b.py": SET_X + "\n\n" + moved})
+    assert run(repo) == []
+
+
+def test_helper_moved_into_a_class_where_an_identical_helper_already_exists_ok(make_repo):
+    repo = make_repo({
+        "tests/test_a.py": "def _check(x):\n    assert x > 0\n\n\ndef test_one():\n    _check(f(1))\n" + TEST_Z,
+        "tests/test_b.py": CHECK_K,
+    })
+    write(repo, {
+        "tests/test_a.py": TEST_Z.lstrip(),
+        "tests/test_b.py": CHECK_K + "\n\nclass TestB:\n    def _check(self, x):\n        assert x > 0\n\n"
+                           "    def test_one(self):\n        self._check(f(1))\n",
+    })
+    assert run(repo) == []
+
+
+def test_helper_weakened_on_its_way_into_a_class_blocks(make_repo):
+    test_b = "class TestB:\n    def test_k(self):\n        assert k() == 1\n"
+    repo = make_repo({
+        "tests/test_a.py": "def _check(x):\n    assert x > 0\n    assert x < 9\n\n\ndef test_one():\n    _check(f(1))\n"
+                           + TEST_Z,
+        "tests/test_b.py": test_b,
+    })
+    write(repo, {
+        "tests/test_a.py": TEST_Z.lstrip(),
+        "tests/test_b.py": test_b + "\n    def _check(self, x):\n        assert x > 0\n\n"
+                           "    def test_one(self):\n        self._check(f(1))\n",
+    })
+    assert "py-assert-removed" in ids(run(repo))
+
+
 # --- py-assert-trivial -------------------------------------------------------------------------
 
 

@@ -530,7 +530,11 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                             for name, arrival in found.items():
                                 table[name] = max(table.get(name, 0), arrival.asserts())
                         for name, arrival in _arrived(other, False, bare=True).items():
-                            landed_same_body.update((name, _body_dump(n)) for n in arrival.fresh if n is not None)
+                            # fresh copies first; if the destination already had an identical copy,
+                            # no copy is fresh, so the others can be the arrived one too
+                            others = [n for n in arrival.nodes if not any(n is f for f in arrival.fresh)]
+                            pool = (arrival.fresh + others)[:arrival.count]
+                            landed_same_body.update((name, _body_dump(n)) for n in pool if n is not None)
                 for key, nodes in old_defs.items():
                     lost = len(nodes) - len(new_defs.get(key, []))
                     if lost <= 0:
