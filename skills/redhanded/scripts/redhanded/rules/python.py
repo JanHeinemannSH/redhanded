@@ -240,6 +240,12 @@ def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChan
     return missing
 
 
+def holds_tests(text: str) -> bool:
+    """True if a Python file has a test function or an assertion (or does not parse, so it may)."""
+    tree = _parse(text)
+    return tree is None or bool(_def_map(text, tree, True)) or _count_asserts(tree) > 0
+
+
 def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
     """A test function that left its file and did not turn up as a new test anywhere else.
 

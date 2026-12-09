@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from ..model import FileChange, Finding
-from ..testfiles import is_test_file
+from ..testfiles import is_test_file, language_of
+from . import javascript, python
 
 # A deleted test file counts as moved if test files in the change set add this share of its lines.
 MOVED_LINE_SHARE = 0.5
@@ -81,10 +82,24 @@ def _is_moved(deleted: FileChange, changes: List[FileChange]) -> bool:
     return False
 
 
+def _holds_tests(deleted: FileChange, root: Path) -> bool:
+    """True if a deleted file held tests: a test function or an assertion (Python, JavaScript), or a
+    singular test of a dbt project. An empty `__init__.py`, a helper without assertions or a fixture
+    file did not."""
+    language = language_of(deleted.path, root=root)
+    if language == "python":
+        return python.holds_tests(deleted.old_text or "")
+    if language == "javascript":
+        return javascript.holds_tests(deleted.old_text or "")
+    return language == "dbt"
+
+
 def check_test_file_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
+    """A deleted test file whose tests did not move to another test file. A deleted file under a
+    test folder that held no tests (see `_holds_tests`) is not reported."""
     findings = []
     for change in changes:
-        if change.status != "D" or not is_test_file(change.path):
+        if change.status != "D" or not is_test_file(change.path) or not _holds_tests(change, root):
             continue
         if _is_moved(change, changes):
             continue

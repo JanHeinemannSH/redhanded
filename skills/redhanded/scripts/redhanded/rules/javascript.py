@@ -615,6 +615,11 @@ def _losses(changes: List[FileChange], root: Path) -> List[_Loss]:
     return losses
 
 
+def holds_tests(text: str) -> bool:
+    """True if a JavaScript file declares a test or has an assertion."""
+    return bool(_tests(text)) or _ASSERT.search(scan(text).masked) is not None
+
+
 def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
     """A test that left its file and did not turn up as a new test anywhere else.
 

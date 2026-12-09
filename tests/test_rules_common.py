@@ -1,5 +1,7 @@
 import os
 
+import pytest
+
 from conftest import delete, git, write
 from redhanded.git import collect_changes
 from redhanded.model import FileChange
@@ -52,17 +54,45 @@ def test_plain_mv_test_file_not_reported(make_repo):
     assert run_rules(changes, {}, repo) == []
 
 
+FOUR_LINES = "def test_a():\n    assert a() == 1\ndef test_b():\n    assert b() == 2\n"
+
+
 def test_plain_mv_with_half_of_the_lines_kept_not_reported(make_repo):
-    repo = make_repo({"tests/test_a.py": "a = 1\nb = 2\nc = 3\nd = 4\n"})
+    repo = make_repo({"tests/test_a.py": FOUR_LINES})
     delete(repo, "tests/test_a.py")
-    write(repo, {"tests/test_b.py": "a = 1\nb = 2\nnew = 5\n"})
+    write(repo, {"tests/test_b.py": "def test_a():\n    assert a() == 1\nnew = 5\n"})
     assert run(repo) == []
 
 
 def test_plain_mv_with_less_than_half_of_the_lines_is_reported(make_repo):
-    repo = make_repo({"tests/test_a.py": "a = 1\nb = 2\nc = 3\nd = 4\n"})
+    repo = make_repo({"tests/test_a.py": FOUR_LINES})
     delete(repo, "tests/test_a.py")
-    write(repo, {"tests/test_b.py": "a = 1\nnew = 5\n"})
+    write(repo, {"tests/test_b.py": "def test_a():\nnew = 5\n"})
+    assert ids(run(repo)) == ["test-file-deleted"]
+
+
+@pytest.mark.parametrize("path, text", [
+    ("tests/__init__.py", ""),
+    ("tests/helpers.py", "def make_user(name):\n    return {'name': name}\n"),
+    ("tests/conftest.py", "import pytest\n\n\n@pytest.fixture\ndef user():\n    return {'name': 'a'}\n"),
+    ("tests/fixtures/schema.sql", "create table users (id int);\n"),  # not a dbt project
+    ("src/__tests__/helpers.js", "export function makeUser(name) {\n  return { name };\n}\n"),
+])
+def test_deleted_file_without_tests_not_reported(make_repo, path, text):
+    repo = make_repo({path: text, "tests/test_keep.py": "def test_keep():\n    assert 1 + 1 == 2\n"})
+    delete(repo, path)
+    assert run(repo) == []
+
+
+@pytest.mark.parametrize("path, text", [
+    ("tests/helpers.py", "def check_user(user):\n    assert user['name']\n"),  # a helper that asserts
+    ("tests/test_new.py", "def test_x(:\n    assert x() == 1\n"),  # does not parse: assume tests
+    ("src/cart.test.js", "it('totals', () => {\n  expect(total()).toBe(3);\n});\n"),
+    ("src/__tests__/check.js", "export const check = (x) => expect(x).toBe(3);\n"),
+])
+def test_deleted_file_with_tests_or_asserts_reported(make_repo, path, text):
+    repo = make_repo({path: text})
+    delete(repo, path)
     assert ids(run(repo)) == ["test-file-deleted"]
 
 
