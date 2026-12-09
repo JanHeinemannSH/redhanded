@@ -215,6 +215,14 @@ def read_regular_file(path: Path, limit: int = MAX_FILE_BYTES) -> Optional[str]:
     return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def is_tracked(root: Path, relative: str) -> bool:
+    """True if git tracks `relative` (a repo-relative path)."""
+    try:
+        return _run(root, "ls-files", "--error-unmatch", "--", relative, check=False).returncode == 0
+    except GitError:
+        return False
+
+
 def worktree_files(root: Path) -> List[str]:
     """Repo-relative paths of tracked files and untracked files that are not ignored ([] if git fails).
 

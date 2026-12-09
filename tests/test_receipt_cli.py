@@ -662,7 +662,7 @@ def test_hook_internal_error_exits_0(monkeypatch, capsys, skip_repo):
     monkeypatch.setattr(cli, "run_rules", boom)
     code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hook", "claude", stdin="{}")
     payload = json.loads(out)
-    assert code == 0 and payload == {"systemMessage": "redhanded: internal error: boom"}
+    assert code == 0 and payload == {"systemMessage": "redhanded: internal error: boom (please report)"}
 
 
 def test_untracked_config_present_at_baseline_not_reported(monkeypatch, capsys, make_repo):
@@ -850,3 +850,21 @@ def test_config_changed_against_a_ref_says_when_it_clears(monkeypatch, capsys, m
     message = config_findings(repo)[0]["message"]
     assert message.endswith("It clears once the change is in HEAD.")
     assert "Commit it" not in message
+
+
+def test_internal_error_exits_2_not_the_blocked_code(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+
+    def boom(*args):
+        raise RuntimeError("kaputt")
+
+    monkeypatch.setattr(cli, "_check", boom)
+    code, out, err = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 2 and "redhanded: internal error: kaputt (please report)" in err
+
+
+def test_json_target_that_git_tracks_is_refused(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n", "docs/report.json": "{}\n"})
+    code, _, err = run_cli(monkeypatch, capsys, repo, "check", "--json", "docs/report.json")
+    assert code == 2 and "docs/report.json is tracked by git" in err
+    assert (repo / "docs" / "report.json").read_text(encoding="utf-8") == "{}\n"

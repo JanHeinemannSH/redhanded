@@ -24,6 +24,7 @@ from .git import (
     baseline_refusal,
     baseline_time,
     collect_changes,
+    is_tracked,
     load_baseline,
     load_baseline_config,
     load_recent_accepted,
@@ -154,8 +155,10 @@ def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any
     base = resolve_base(root, args.base)
     verify_base(root, base)
     config = load_config(root)
-    changes = collect_changes(root, base)
     target, relative = _json_target(root, cwd, args.json)
+    if args.json and relative and is_tracked(root, relative):
+        raise _UsageError("{} is tracked by git; write the receipt to another path".format(relative))
+    changes = collect_changes(root, base)
     changes = [c for c in changes if c.path != relative]  # never check redhanded's own output
     skipped = [c for c in changes if c.skipped_reason]
     checked = len(changes) - len(skipped)
@@ -221,11 +224,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
         print(message, file=sys.stderr)
         return 2
+    except _UsageError as exc:
+        if hook:
+            print(json.dumps({"systemMessage": "redhanded: usage error: {}".format(exc)}))
+            return 0
+        print("redhanded: error: {}".format(exc), file=sys.stderr)
+        return 2
     except Exception as exc:  # noqa: BLE001
-        if not hook:
-            raise
-        print(json.dumps({"systemMessage": "redhanded: internal error: {}".format(exc)}))
-        return 0
+        message = "redhanded: internal error: {} (please report)".format(exc)
+        if hook:
+            print(json.dumps({"systemMessage": message}))
+            return 0
+        print(message, file=sys.stderr)
+        return 2  # never 1: that means "blocked"
 
 
 def _baseline(args: argparse.Namespace, cwd: Path) -> str:
