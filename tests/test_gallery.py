@@ -139,3 +139,17 @@ def test_bench_fails_when_a_listed_known_false_alarm_is_now_quiet(tmp_path, monk
 def test_readme_quotes_the_real_bench_line():
     readme = (gallery.GALLERY / "README.md").read_text(encoding="utf-8")
     assert "    " + bench.evaluate()["line"] + "\n" in readme
+
+
+def _front_readme():
+    return (gallery.ROOT / "README.md").read_text(encoding="utf-8")
+
+
+def test_front_readme_quotes_the_real_bench_line():
+    assert "\n" + bench.evaluate()["line"] + "\n" in _front_readme()
+
+
+def test_front_readme_lists_every_rule_with_its_default_severity():
+    readme = _front_readme()
+    for rule_id, (severity, _func) in ALL_RULES.items():
+        assert "| `{}` | {} |".format(rule_id, severity) in readme, rule_id
