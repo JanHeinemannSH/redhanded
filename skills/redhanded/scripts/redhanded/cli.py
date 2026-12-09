@@ -19,6 +19,7 @@ from .allow import apply_allows
 from .config import CONFIG_NAME, META_RULES, ConfigError, config_changed_finding, load_config
 from .git import (
     GitError,
+    NothingToCheck,
     accept_config,
     baseline_refusal,
     collect_changes,
@@ -148,9 +149,9 @@ def _meta_findings(root: Path, base: str, label: str, args: argparse.Namespace, 
 def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any]]:
     """Run a check. Returns (exit code, verdict, markdown receipt, findings)."""
     root = repo_root(cwd)
-    config = load_config(root)
     base = resolve_base(root, args.base)
     verify_base(root, base)
+    config = load_config(root)
     changes = collect_changes(root, base)
     target, relative = _json_target(root, cwd, args.json)
     changes = [c for c in changes if c.path != relative]  # never check redhanded's own output
@@ -205,6 +206,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     hook = getattr(args, "hook", None)
     try:
         return _run(args, Path.cwd())
+    except NothingToCheck as exc:
+        if hook:  # plugins install user-wide: outside a repo, every session and turn would show it
+            print("{}")
+            return 0
+        print("redhanded: {}".format(exc), file=sys.stderr)
+        return 2
     except (GitError, ConfigError, OSError) as exc:
         message = "redhanded: {}".format(exc)
         if hook:  # a broken repo or config must not trap the agent

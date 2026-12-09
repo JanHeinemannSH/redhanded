@@ -24,6 +24,10 @@ class GitError(Exception):
     pass
 
 
+class NothingToCheck(GitError):
+    """Not a git repository, or one without commits: there is no state to compare with."""
+
+
 def _run(cwd: Path, *args: str, check: bool = True) -> "subprocess.CompletedProcess[str]":
     try:
         proc = subprocess.run(
@@ -46,15 +50,15 @@ def _run(cwd: Path, *args: str, check: bool = True) -> "subprocess.CompletedProc
 
 def repo_root(cwd: Path) -> Path:
     if not Path(cwd).is_dir():
-        raise GitError("not a git repository")
+        raise NothingToCheck("not a git repository")
     try:
         proc = _run(cwd, "rev-parse", "--show-toplevel", check=False)
     except GitError as exc:
         if "executable not found" in str(exc):
             raise
-        raise GitError("not a git repository")
+        raise NothingToCheck("not a git repository")
     if proc.returncode != 0 or not proc.stdout.strip():
-        raise GitError("not a git repository")
+        raise NothingToCheck("not a git repository")
     return Path(proc.stdout.strip())
 
 
@@ -255,7 +259,7 @@ def save_baseline(root: Path, force: bool = False, new_session: bool = False) ->
     """
     head = _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
     if head.returncode != 0:
-        raise GitError("repository has no commits yet")
+        raise NothingToCheck("repository has no commits yet")
     sha = _run(root, "stash", "create").stdout.strip() or head.stdout.strip()
     path = _baseline_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -589,6 +593,6 @@ def collect_changes(root: Path, base: str) -> List[FileChange]:
 def verify_base(root: Path, base: str) -> None:
     """Raise a clear GitError if the repository has no commits or `base` is not a commit."""
     if _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False).returncode != 0:
-        raise GitError("repository has no commits yet")
+        raise NothingToCheck("repository has no commits yet")
     if _run(root, "rev-parse", "--verify", "--quiet", base + "^{commit}", check=False).returncode != 0:
         raise GitError("unknown base ref '{}'".format(base))

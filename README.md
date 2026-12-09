@@ -97,7 +97,7 @@ Claude Code plugin. It adds the hooks: a baseline when the session starts, a che
 /plugin install redhanded@redhanded
 ```
 
-A blocking finding sends the agent back to work once. If the Stop hook fires again (`stop_hook_active`), it only reports, so an agent that cannot fix a finding is not trapped.
+Outside a git repository, or in one without commits, both hooks stay silent. A blocking finding sends the agent back to work once. If the Stop hook fires again (`stop_hook_active`), it only reports, so an agent that cannot fix a finding is not trapped.
 
 ```
 pip install redhanded        # (after the PyPI release)

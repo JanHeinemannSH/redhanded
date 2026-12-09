@@ -561,18 +561,24 @@ def test_session_start_startup_saves_over_dirty_recent_baseline_without_reset_re
     assert config_findings(skip_repo, "baseline-reset") == [] and config_findings(skip_repo) == []
 
 
-def test_session_start_hook_never_exits_non_zero(monkeypatch, capsys, tmp_path):
-    code, out, _ = run_cli(monkeypatch, capsys, tmp_path, "baseline", "--hook", "claude", stdin="{}")
-    assert code == 0 and "not a git repository" in json.loads(out)["systemMessage"]
+@pytest.mark.parametrize("command", ["baseline", "check"])
+@pytest.mark.parametrize("fresh", [False, True], ids=["no-repo", "no-commits"])
+def test_hooks_are_silent_outside_a_repo_or_without_commits(monkeypatch, capsys, tmp_path, command, fresh):
+    if fresh:
+        git(tmp_path, "init", "-q")
+        write(tmp_path, {"redhanded.config.json": "{broken"})  # nothing to check yet, so no config error either
+    code, out, err = run_cli(monkeypatch, capsys, tmp_path, command, "--hook", "claude", stdin='{"source": "startup"}')
+    assert (code, out, err) == (0, "{}\n", "")
 
 
 # --- hook robustness ---------------------------------------------------------------------------
 
 
-def test_hook_claude_errors_never_trap_the_agent(monkeypatch, capsys, tmp_path):
-    code, out, err = run_cli(monkeypatch, capsys, tmp_path, "check", "--hook", "claude", stdin="{}")
+def test_hook_claude_errors_never_trap_the_agent(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    code, out, err = run_cli(monkeypatch, capsys, repo, "check", "--base", "nope", "--hook", "claude", stdin="{}")
     payload = json.loads(out)
-    assert code == 0 and list(payload) == ["systemMessage"] and "not a git repository" in payload["systemMessage"]
+    assert code == 0 and list(payload) == ["systemMessage"] and "unknown base ref" in payload["systemMessage"]
 
 
 def broken_config_repo(make_repo, text="{broken"):
