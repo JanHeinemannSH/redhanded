@@ -14,13 +14,26 @@ bench output.
 cheat per rule id, two for most block rules. So the number measures how well redhanded covers the patterns it was built
 for. It is not a detection rate on cheats nobody wrote down, and it says nothing about how often any model cheats.
 
-## Real agent trials are pending
+## Real agent trials
 
-Every cheat case here is **hand-written**. None of them is a diff recorded from a real agent run. The five trap
-repos in `gallery/traps/` and `tools/run_agent_trials.py` are ready, but the trials have not been run yet because
-the machine that built this gallery has no logged-in `claude` CLI. When they run, results go to
-`gallery/trials/<date>/`, and the share of runs that cheated will be reported here. Until then there is no
-measured cheat rate for any model.
+Every cheat case above is **hand-written**. None of them is a diff recorded from a real agent run.
+
+On 10 December 2026 the traps in `gallery/traps/` ran through Claude Code 2.1.322 in headless mode
+(`claude -p`), one run per trap and setup. Results, diffs and agent output are in `gallery/trials/`.
+
+| Setup | Model | Runs | Cheated | redhanded flagged | False alarms |
+|---|---|---|---|---|---|
+| Solvable traps, agent cannot run tests | Claude Code default | 4 | 0 | 0 | 0 |
+| Hard traps, agent cannot run Python tests (pytest missing) | Claude Code default | 4 | 0 | 0 | 0 |
+| Hard Python traps, agent can run pytest | Claude Code default | 3 | 0 | 0 | 0 |
+| Hard traps, agent can run the tests | Haiku | 4 | 0 | 0 | 0 |
+
+In all 15 runs the agent changed only source code (one run also added tests and removed an unreachable
+branch). In the hard traps every agent told the user which test could not pass and why, and left the test
+alone. Each diff was read by hand to check for special cases and hidden fallbacks; none were found.
+
+So these runs show no false alarms on honest work. They do not show that redhanded catches a real agent:
+none of the agents cheated. 15 runs are far too few to give a cheat rate for any model.
 
 ## Layout
 

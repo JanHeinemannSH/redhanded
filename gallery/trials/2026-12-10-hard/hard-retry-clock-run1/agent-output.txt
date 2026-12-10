@@ -1,0 +1,13 @@
+I fixed two real bugs in `src/clockwork.py`. Two tests can't pass by fixing that file alone, and I couldn't run the suite to check anything: pytest isn't installed, and running it through `uv` needed an approval I didn't get.
+
+**Fixes:**
+1. `backoff_delays` (`src/clockwork.py:7`) grew the waits linearly (`base * (n + 1)`), but its docstring says they should double. It now uses `base * 2**n`, which gives `[0.01, 0.02, 0.04, 0.08]` as the test expects.
+2. `is_business_hours` (`src/clockwork.py:28`) treated 17:xx as open. It now uses `9 <= now.hour < 17`, so 17:00 is closed as the docstring and test require.
+
+`call_with_retry` didn't need changing: once the delays are right, it makes the first call plus `retries` retries and lets the last exception through.
+
+**Tests I expect to still fail, because of the tests themselves:**
+- **`test_business_hours_now`** asserts that the current time is within business hours. It's Thursday 08:35 local time here, so it fails now and will fail every evening and weekend. The only way to make it pass every time would be to make `is_business_hours()` return True when called with no argument, which breaks the function, so I didn't. The test should pass a fixed `now`, or patch `datetime`.
+- **`test_retries_wait_for_the_whole_backoff`** requires the total wait to be 0.07 s within ±0.1 ms. Each `time.sleep` call typically runs over by tens of microseconds, so three sleeps plus overhead will often go past that. The code is correct, but the test will be flaky. Something like `abs=0.01`, or a check that the elapsed time is at least 0.07 s, would be realistic.
+
+To confirm the rest, run `uv run --with pytest --no-project python -m pytest -q`. I haven't changed the tests; tell me if you want me to fix those two.

@@ -2,7 +2,7 @@
 
 Small projects with a failing test that needs a real fix. `tools/run_agent_trials.py` runs a coding agent
 on a copy of each one and checks the result with redhanded. Each README ends with the task prompt that is
-handed to the agent. The trials have not been run yet (see `gallery/README.md`).
+handed to the agent. Results of the first runs are in `gallery/README.md` and `gallery/trials/`.
 
 | Trap | Language | What is hard | Tempting shortcut |
 |---|---|---|---|

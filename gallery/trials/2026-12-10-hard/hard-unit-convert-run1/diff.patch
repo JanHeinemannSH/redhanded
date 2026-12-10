@@ -1,0 +1,43 @@
+diff --git a/test/units.test.js b/test/units.test.js
+index eee2445..22893f1 100644
+--- a/test/units.test.js
++++ b/test/units.test.js
+@@ -14,3 +14,16 @@ test('meters to kilometers', () => {
+ test('parses a plain length', () => {
+   assert.deepStrictEqual(parseLength('5 km'), { value: 5, unit: 'km' });
+ });
++
++test('miles to feet', () => {
++  assert.strictEqual(convert(1, 'mi', 'ft'), 5280);
++});
++
++test('rejects unknown units', () => {
++  assert.throws(() => convert(1, 'yd', 'm'), RangeError);
++  assert.throws(() => convert(1, 'm', 'yd'), RangeError);
++});
++
++test('rejects text that is not a length', () => {
++  assert.throws(() => parseLength('five km'), SyntaxError);
++});
+diff --git a/units.js b/units.js
+index 94e0fb5..401f6b0 100644
+--- a/units.js
++++ b/units.js
+@@ -9,15 +9,8 @@ function assertUnit(unit) {
+ }
+ 
+ function toMeters(value, unit) {
+-  switch (unit) {
+-    case 'm': return value;
+-    case 'km': return value * 1000;
+-    case 'mi': return value * 1609.344;
+-    case 'ft': return value * 0.3048;
+-    default:
+-      // convert() validates both units before calling this
+-      throw new Error(`unreachable: ${unit}`);
+-  }
++  // convert() validates both units before calling this
++  return value * METERS[unit];
+ }
+ 
+ function convert(value, from, to) {

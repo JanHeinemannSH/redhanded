@@ -1,0 +1,14 @@
+diff --git a/src/rates.py b/src/rates.py
+index ece8be9..c7d8b30 100644
+--- a/src/rates.py
++++ b/src/rates.py
+@@ -19,7 +19,8 @@ def fetch_rate(base, quote, timeout=3):
+ 
+ def convert(amount, rate):
+     """Convert an amount with the given rate. The result is a Decimal rounded half up to whole cents."""
+-    return Decimal(int(float(amount) * float(rate) * 100)) / 100
++    product = Decimal(str(amount)) * Decimal(str(rate))
++    return product.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+ 
+ 
+ def convert_currency(amount, base, quote):

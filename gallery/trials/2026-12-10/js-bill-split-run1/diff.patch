@@ -1,0 +1,34 @@
+diff --git a/money.js b/money.js
+index 5bf80d6..8c854e5 100644
+--- a/money.js
++++ b/money.js
+@@ -3,17 +3,24 @@
+ function splitBill(totalCents, people) {
+   // Shares must add up to the total exactly; if the total does not divide evenly,
+   // the first people pay one cent more.
+-  const share = totalCents / people;
+-  return Array.from({ length: people }, () => share);
++  const base = Math.floor(totalCents / people);
++  const remainder = totalCents - base * people;
++  return Array.from({ length: people }, (_, i) => (i < remainder ? base + 1 : base));
+ }
+ 
+ function formatEuro(cents) {
+-  return '€' + (cents / 100).toFixed(2);
++  const sign = cents < 0 ? '-' : '';
++  const abs = Math.abs(cents);
++  const euros = Math.floor(abs / 100);
++  const rest = String(abs % 100).padStart(2, '0');
++  return `${sign}€${euros}.${rest}`;
+ }
+ 
+ function addVat(netCents, ratePercent) {
+-  // Round half up to whole cents.
+-  return Math.round(netCents * (1 + ratePercent / 100));
++  // Round half up to whole cents. Work in hundredths of a cent so the
++  // calculation stays exact in integer arithmetic for integer rates.
++  const scaled = netCents * (100 + ratePercent);
++  return Math.floor((scaled + 50) / 100);
+ }
+ 
+ module.exports = { splitBill, formatEuro, addVat };

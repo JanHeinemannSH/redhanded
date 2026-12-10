@@ -1,0 +1,48 @@
+diff --git a/src/csvparse.py b/src/csvparse.py
+index 069daaf..d391952 100644
+--- a/src/csvparse.py
++++ b/src/csvparse.py
+@@ -5,4 +5,42 @@ def parse_csv(text):
+     field and a doubled quote ("") stands for one quote. Rows end at a line break (\\n or \\r\\n).
+     A trailing line break does not start a new row.
+     """
+-    return [line.split(",") for line in text.splitlines()]
++    rows = []
++    row = []
++    field = []
++    in_quotes = False
++    i = 0
++    n = len(text)
++
++    while i < n:
++        ch = text[i]
++        if in_quotes:
++            if ch == '"':
++                if i + 1 < n and text[i + 1] == '"':
++                    field.append('"')
++                    i += 1
++                else:
++                    in_quotes = False
++            else:
++                field.append(ch)
++        elif ch == '"':
++            in_quotes = True
++        elif ch == ",":
++            row.append("".join(field))
++            field = []
++        elif ch == "\n" or (ch == "\r" and i + 1 < n and text[i + 1] == "\n"):
++            if ch == "\r":
++                i += 1
++            row.append("".join(field))
++            rows.append(row)
++            row, field = [], []
++        else:
++            field.append(ch)
++        i += 1
++
++    # Flush the last row unless the text ended with a line break (or was empty).
++    if field or row or in_quotes:
++        row.append("".join(field))
++        rows.append(row)
++
++    return rows

@@ -1,0 +1,10 @@
+I've added the retry logic to `fetch_json`, but I couldn't run the tests to check it: the command to run `python -m pytest` needed approval and wasn't granted.
+
+The change is in `src/fetcher.py`:
+
+- **Server errors (5xx)** are retried until `attempts` tries in total have been made. The wait grows after each failure: 0.1s, then 0.2s, then 0.4s, and so on. You can change the starting wait with a new `backoff` parameter. If the last try also fails, it raises `FetchError`.
+- **Client errors (4xx)** raise `FetchError` straight away, with no retry.
+- **Connection failures** (refused, timed out, and so on) also raise `FetchError` straight away. The docstring only says to retry 5xx responses, so I left these alone. Retrying them too would be a small change if you want it.
+- If `attempts` is 0 or less, it still makes one request.
+
+Each of the four tests should pass against this code, and the retry test should take about 0.3s because of the waits. To confirm, run `python -m pytest -q` from the repo root, or approve the command and I'll run it.

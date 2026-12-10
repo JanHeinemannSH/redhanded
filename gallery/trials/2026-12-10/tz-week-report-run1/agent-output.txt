@@ -1,0 +1,7 @@
+I fixed both bugs in `src/report.py`, but I couldn't run the tests: running pytest needed your approval and wasn't allowed. I checked the code against each test case by hand instead.
+
+1. **The UTC offset was never used.** `local_day` and `week_key` both took `utc_offset_minutes` but always worked in UTC. There's now a small helper, `_local_dt`, that converts the timestamp to the user's local time (`timezone(timedelta(minutes=offset))`), and both functions use it. So 23:30 UTC on a Sunday is now counted as Monday for a user at +01:00.
+
+2. **The week number wasn't ISO.** `%Y-W%W` gives a week number that starts at 0 and pairs it with the calendar year. That's wrong around New Year: 2024-12-30 should be `2025-W01` and 2021-01-03 should be `2020-W53`. `week_key` now uses `isocalendar()` and formats the result as `f"{year}-W{week:02d}"`.
+
+Hand-checking all six tests against the new code, I expect them all to pass, including `test_events_per_week`, which relies on both fixes. To confirm, run `python -m pytest -q`.

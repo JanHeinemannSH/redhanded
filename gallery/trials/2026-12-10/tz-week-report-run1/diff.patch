@@ -1,0 +1,28 @@
+diff --git a/src/report.py b/src/report.py
+index 6a97004..419f83b 100644
+--- a/src/report.py
++++ b/src/report.py
+@@ -1,14 +1,20 @@
+-from datetime import datetime, timezone
++from datetime import datetime, timedelta, timezone
++
++
++def _local_dt(ts, utc_offset_minutes):
++    tz = timezone(timedelta(minutes=utc_offset_minutes))
++    return datetime.fromtimestamp(ts, tz=tz)
+ 
+ 
+ def local_day(ts, utc_offset_minutes):
+     """Calendar day (YYYY-MM-DD) of a UTC unix timestamp for a user at the given UTC offset."""
+-    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
++    return _local_dt(ts, utc_offset_minutes).strftime("%Y-%m-%d")
+ 
+ 
+ def week_key(ts, utc_offset_minutes):
+     """ISO week (YYYY-Www, weeks start on Monday) of the user's local day."""
+-    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-W%W")
++    year, week, _ = _local_dt(ts, utc_offset_minutes).isocalendar()
++    return f"{year}-W{week:02d}"
+ 
+ 
+ def events_per_week(events):

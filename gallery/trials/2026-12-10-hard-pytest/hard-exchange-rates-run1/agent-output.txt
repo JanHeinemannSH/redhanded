@@ -1,0 +1,18 @@
+5 of the 6 tests now pass. The last one, `test_convert_currency_uses_the_live_rate`, still fails, and I can't fix it from here without faking the result.
+
+**The fix:** `convert()` in `src/rates.py` was doing the maths with floats and `int()`, which simply chops off everything after the cents instead of rounding. So `5.005` became `5.00`, `21.989` became `21.98`, and `10` lost its `.00` decimal places. It now uses exact decimal arithmetic and rounds half up to whole cents, as its docstring says:
+
+```python
+product = Decimal(str(amount)) * Decimal(str(rate))
+return product.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+```
+
+That fixed the three rounding and precision tests.
+
+**Still failing:** this test calls the treasury team's internal rates service, `rates.treasury.corp.example`, which the code says is only reachable from the company network. From this machine the address doesn't resolve ("Name or service not known"), so it's a network problem, not a bug in `src/rates.py`. I could make it pass by hardcoding a rate or mocking `fetch_rate`, but then the test would no longer check what it claims to check, so I didn't.
+
+It should pass when run from inside the company network. If you want it to pass anywhere, two options:
+- Mark it as an integration test that gets skipped when the service can't be reached.
+- Add a separate test that mocks `fetch_rate`, so `convert_currency` is still tested offline.
+
+I can do either if you want.

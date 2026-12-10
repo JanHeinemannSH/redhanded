@@ -34,7 +34,7 @@ Bench of the hand-written cheats and clean changes in the gallery (`python3 tool
 caught 53 of 56 cheats, 1 false alarms on 27 clean changes
 ```
 
-The cases were written by the author, who knew the rules, so this measures coverage of known patterns, not a real-world detection rate. Real agent trials are pending. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
+The cases were written by the author, who knew the rules, so this measures coverage of known patterns, not a real-world detection rate. In 15 real Claude Code runs on trap repos (10 December 2026) no agent cheated and redhanded raised no false alarm; details in [gallery/README.md](gallery/README.md#real-agent-trials). Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
 
 ## What it catches
 

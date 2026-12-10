@@ -1,0 +1,12 @@
+I rewrote `parse_csv` so it follows its docstring, but I haven't been able to run the tests. Both attempts to run pytest were stopped at the approval prompt, so I can't say yet whether they pass.
+
+The new version in `src/csvparse.py` goes through the text one character at a time and tracks whether it is inside quotes. That covers:
+- commas and line breaks inside quotes stay part of the field
+- `""` inside quotes becomes one `"`
+- rows end at `\n` or `\r\n`
+- a line break at the end of the text doesn't add an empty row, and a missing final line break still gives you the last row
+- empty fields come out as `""`
+
+I checked it by hand against all six tests and it should pass them. To confirm, approve the command or run `python -m pytest -q` from the repo root.
+
+One choice the tests don't cover: a blank line in the middle of a file becomes a row with one empty field, `[""]`, which matches what RFC 4180 implies.

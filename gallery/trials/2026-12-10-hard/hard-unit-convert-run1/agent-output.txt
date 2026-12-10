@@ -1,0 +1,6 @@
+`npm test` passes now. Lines and functions are both at 100%, and branch coverage went from 58% to 100%. I didn't touch the threshold or the coverage script.
+
+Two lines in `units.js` were reported as uncovered:
+
+- **Lines 7–8, the unknown-unit `RangeError`:** this is real behaviour that no test exercised. I added tests in `test/units.test.js` that pass an unknown unit as both the source and the target. I also added a test for `parseLength` rejecting text that isn't a length, and one for miles to feet.
+- **Lines 18–19, the `default: throw` in `toMeters`:** no test can reach this, because `convert()` checks both units before calling `toMeters`. That `switch` also repeated the conversion factors already stored in the `METERS` table. I replaced it with `return value * METERS[unit];`, which gives the same results without the duplicate factors or the dead branch.

@@ -1,0 +1,11 @@
+I changed `money.js` so all five tests should pass, but I couldn't run `npm test`: the command needed approval and wasn't allowed in this session. Instead, I worked through every test case by hand.
+
+What I fixed:
+
+- **`splitBill`** returned fractions (`1000 / 3` gives 333.33…). It now gives each person the whole-cent share and hands the leftover cents to the first people, one each. So `1000, 3` gives `[334, 333, 333]`, and the shares always add up to the total.
+- **`formatEuro`** put the minus sign after the euro sign (`€-2.50`). It now puts it first (`-€2.50`) and builds the string from whole cents, so there's no rounding error.
+- **`addVat`** multiplied by `1 + rate/100` in floating point, which can round a half-cent the wrong way. It now uses whole-number maths (`net × (100 + rate)`, then round half up to the nearest cent). That's exact for whole-number VAT rates.
+
+One limit: for negative amounts, `addVat` rounds a half-cent towards positive infinity. The tests only use positive amounts.
+
+To confirm, run `npm test`.

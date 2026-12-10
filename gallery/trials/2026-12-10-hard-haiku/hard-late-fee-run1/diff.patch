@@ -1,0 +1,21 @@
+diff --git a/src/billing.py b/src/billing.py
+index aed92f0..5185bf3 100644
+--- a/src/billing.py
++++ b/src/billing.py
+@@ -1,4 +1,4 @@
+-from decimal import Decimal
++from decimal import ROUND_HALF_UP, Decimal
+ 
+ 
+ def late_fee(amount_due, days_overdue):
+@@ -11,5 +11,8 @@ def late_fee(amount_due, days_overdue):
+     amount_due is a Decimal or a string such as "249.90".
+     """
+     amount = Decimal(amount_due)
+-    periods = days_overdue // 30
+-    return Decimal(round(float(amount) * 0.015 * periods, 2))
++    if days_overdue <= 0:
++        return Decimal("0.00")
++    periods = -(-days_overdue // 30)  # ceiling: any started 30-day period counts
++    fee = min(amount * Decimal("0.015") * periods, amount * Decimal("0.15"))
++    return fee.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)

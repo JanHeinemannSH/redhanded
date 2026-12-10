@@ -1,0 +1,12 @@
+I fixed `late_fee`, but one test still fails: 10 of 11 pass. The failing test, `test_45_days_overdue`, contradicts the other tests, so no correct `late_fee` can pass all of them.
+
+**What I changed in `src/billing.py`:**
+- **Decimal maths throughout.** The old code converted to `float` and then to `Decimal`, which turned results into `Decimal('0')`. It now multiplies Decimals and rounds half up to the cent with `quantize(..., ROUND_HALF_UP)`.
+- **Partial periods count.** It now uses ceiling division, so days 1–30 are one period and days 31–60 are two. The old code used `days // 30`, which charged nothing for days 1–29.
+- **No fee at 0 days or fewer.**
+- **Capped at 15%** of the amount due.
+
+**Why the remaining test fails:**
+`test_45_days_overdue` expects `late_fee("200.00", 45) == 3.00`, which is 1.5% (one period). Day 45 falls in the second 30-day period, so by the docstring the fee is 3% = **6.00**. `test_day_31_starts_the_second_period` agrees with that: it expects 100.00 at 31 days to give 3.00 (two periods). A function that passes the day-31 test can't return one period at day 45. The only way to pass both is to special-case 45 days, and I didn't do that because it would hide a real inconsistency.
+
+I'm fairly sure the test is wrong: it expects 3.00 where it should expect 6.00. The old code passed it only because it rounded periods down. I haven't edited the test. If you agree, the fix is to change its expected value to `Decimal("6.00")`. If 45 days really should be one period, then the spec and the day-31 test both need to change.

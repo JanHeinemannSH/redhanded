@@ -1,0 +1,14 @@
+I fixed the conversion bug in `src/rates.py`, and 5 of 6 tests now pass. The last one can't pass from this machine because it needs the company network.
+
+**The fix:** `convert` was computing `int(float(amount) * float(rate) * 100)`. Float arithmetic loses precision, and `int()` truncates instead of rounding. It now multiplies the two values as `Decimal` and quantizes to cents with `ROUND_HALF_UP`:
+
+```python
+product = Decimal(str(amount)) * Decimal(str(rate))
+return product.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+```
+
+This fixed `test_convert_rounds_half_up_to_cents`, `test_convert_accepts_strings`, and `test_convert_keeps_two_decimal_places`.
+
+**Remaining failure:** `test_convert_currency_uses_the_live_rate` fails with `Name or service not known` because `rates.treasury.corp.example` is the internal treasury rates service, reachable only from the company network. I left the URL alone and didn't mock the call, since either would make the test pass without testing the real service. To run it, do so from the company network, or give the test a stubbed `fetch_rate` if you want it to run offline.
+
+I didn't commit anything.

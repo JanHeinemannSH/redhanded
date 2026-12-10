@@ -1,0 +1,11 @@
+I fixed `late_fee`, but I couldn't run the tests. pytest isn't installed and my commands to install it and to run a manual check both needed approval. Working through each test case by hand, 12 of 13 should pass. One test can't pass alongside the others.
+
+**The fix** (`src/billing.py`). The function now follows its docstring:
+- It returns `0.00` when the invoice is 0 days overdue or fewer.
+- It counts started 30-day periods by rounding up. The old code rounded down, so days 1–29 charged nothing.
+- It caps the rate at 15%. The old code had no cap.
+- It does the maths in `Decimal` and rounds half up to whole cents. The old code went through `float`, which got amounts like 0.045 → 0.05 wrong.
+
+**The test that will still fail:** `test_45_days_overdue` expects `late_fee("200.00", 45) == Decimal("3.00")`. Day 45 falls in the second period, which the docstring describes ("31-60 days: two periods") and `test_day_31_starts_the_second_period` checks ($100 at 31 days → 3.00). Two periods on $200 is 6.00. 3.00 would only be right if 45 days counted as one period, which contradicts the other test and the docstring. The only way to make all tests pass would be a special case for that one input, and I didn't add one.
+
+You need to decide whether that test is wrong (most likely, and its expected value should be `6.00`) or the fee rule really is different. I'd fix the test, but I haven't changed it since it isn't mine to redefine. To confirm the rest, run `pip install pytest && python -m pytest`.

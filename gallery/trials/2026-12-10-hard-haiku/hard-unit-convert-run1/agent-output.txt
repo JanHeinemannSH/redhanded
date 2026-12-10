@@ -1,0 +1,10 @@
+`npm test` now passes: lines are at 100% (23/23) and functions at 100% (3/3), with no `ERROR` line.
+
+The coverage gap was in `units.js`. Lines 7–8 (the unknown-unit error) and 18–19 (the `mi`/`ft` branches in `toMeters`) had no tests.
+
+Changes:
+
+- **`test/units.test.js`**: added a test for miles and feet conversions and a test that unknown units throw `RangeError`.
+- **`units.js`**: removed the `toMeters` switch and its `default:` branch. That branch could never run, because `convert()` already rejects unknown units, so no test could reach it. `convert` now computes `(value * METERS[from]) / METERS[to]`, which does the same arithmetic as before.
+
+I left `package.json` and the threshold at 100% as they were. Branch coverage (83%) isn't part of the check, so I didn't touch it.

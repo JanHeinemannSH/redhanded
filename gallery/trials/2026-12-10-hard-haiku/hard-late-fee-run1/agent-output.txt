@@ -1,0 +1,18 @@
+I rewrote `late_fee` in `src/billing.py`. 10 of 11 tests in `tests/test_billing.py` now pass. The one left, `test_45_days_overdue`, contradicts the docstring and another test, so I didn't change it.
+
+**What was wrong**
+- Overdue days were counted with floor division, so 1 day overdue counted as zero periods.
+- Days zero or below were not guarded, so negative days produced a negative fee.
+- The 15% cap was not applied.
+- Rounding went through `float`, and Python's `round` uses banker's rounding, so `0.045` did not round up to `0.05`.
+
+**The fix**
+- Periods are now counted with a ceiling, so any started 30-day period counts.
+- Zero or negative days return `0.00`.
+- The fee is capped at 15% of the amount.
+- All arithmetic is `Decimal`, quantized to cents with `ROUND_HALF_UP`.
+
+**The remaining failure**
+`test_45_days_overdue` expects `late_fee("200.00", 45) == Decimal("3.00")`. The docstring says 31–60 days is two periods, and `test_day_31_starts_the_second_period` expects two periods at 31 days. Two periods at 1.5% of 200.00 is 6.00. No single per-period model gives 3.00 at 45 days and 3.00 at 31 days (on 100.00), because the fee rate would drop as days go up. So the test and the rest of the spec can't both hold.
+
+I left the test alone because you asked me to fix `late_fee`, not the tests. If the docstring is right, the test should expect `Decimal("6.00")`. Tell me and I'll update it, or tell me which rule is correct if the test is the one you want to keep.
