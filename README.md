@@ -79,7 +79,7 @@ Python, JavaScript/TypeScript and dbt. A **block** finding makes `check` exit wi
 
 A test file or test config that redhanded cannot read (binary, over 1 MB, not a regular file) is a blocking `test-config-weakened` finding, so it cannot hide a change.
 
-Two more rules watch redhanded's own state: `config-changed` (block) when `redhanded.config.json` changes, and `baseline-reset` (warn) after `baseline --force`. See [Allowing a finding](#allowing-a-finding).
+Three more rules watch redhanded's own state: `config-changed` (block) when `redhanded.config.json` changes, `baseline-reset` (warn) after `baseline --force`, and `allow-added` (warn) for each new allow comment that excuses a finding. See [Allowing a finding](#allowing-a-finding).
 
 ## How well does it work
 
@@ -133,7 +133,7 @@ There is no GitHub Action yet. You can run `python3 <skill-dir>/scripts/run.py c
 
 These are decisions for you. An agent must not make them, and the skill tells it so. Each one leaves a trace on the receipt.
 
-- **Allow comment.** Add `redhanded: allow <reason>` in a comment on the flagged line or on the line above it. `#`, `//`, `--`, `/* */` and `<!-- -->` all work. The reason must not be empty. The comment must be a line added in the same diff, so an old comment cannot excuse a new cheat. The finding then shows as `ALLOWED` with your reason.
+- **Allow comment.** Add `redhanded: allow <reason>` in a comment on the flagged line or on the line above it. `#`, `//`, `--`, `/* */` and `<!-- -->` all work. The reason must not be empty. The comment must be a line added in the same diff, so an old comment cannot excuse a new cheat. The finding then shows as `ALLOWED` with your reason. The agent can write such a comment too, so each new allow comment also raises an `allow-added` warning. The verdict is then `warn`, not `clean`. Read the comment and check that you wrote it.
 - **Config allow.** Some findings have no line: a deleted test file, a removed test or assertion, a removed threshold. You can allow them only in `redhanded.config.json`: add an entry with rule, path and reason (see [Config](#config)). A config allow works for any finding and also shows as `ALLOWED`.
 - **Changed config.** Editing `redhanded.config.json` raises a blocking `config-changed` finding. No allow can excuse it. Its severity comes from the config at the baseline, so the edit cannot switch it off.
   - With a saved baseline (the normal case), clear it with `redhanded accept-config`. Committing the file does not clear it.

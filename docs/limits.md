@@ -79,6 +79,7 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 
 ## Allows and paths
 
+- An allow comment raises an `allow-added` warning as long as it is part of the diff, also when you wrote it. It goes away once the comment is committed and a new baseline is saved.
 - Config allows match one exact path. There are no globs or exclude lists, so a repo with many fixtures needs one entry per finding.
 - `package.json` has no comments, so a finding there can only be allowed in `redhanded.config.json`. That raises `config-changed`, so you also run `redhanded accept-config`.
 - Renaming a test and changing its body counts as deleting it (`py-test-deleted`). Removing a feature together with its test file needs a config allow too.

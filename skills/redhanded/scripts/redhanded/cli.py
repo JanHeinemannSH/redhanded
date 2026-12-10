@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 from . import __version__
-from .allow import apply_allows
+from .allow import added_allow_findings, apply_allows
 from .config import CONFIG_NAME, META_RULES, ConfigError, config_changed_finding, load_config
 from .git import (
     GitError,
@@ -213,6 +213,8 @@ def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any
     findings = run_rules(changes, config["rules"], root)
     findings += _meta_findings(root, base, label, args, config)
     apply_allows(findings, changes, config["allow"])
+    findings += added_allow_findings(findings, changes,
+                                     config["rules"].get("allow-added", META_RULES["allow-added"]))
     rules_off = sorted(rule for rule, severity in config["rules"].items() if severity == "off")
     accepted = [{"time": a.time.isoformat() if a.time else "unknown time", "sha1": a.sha1}
                 for a in load_recent_accepted(root)]

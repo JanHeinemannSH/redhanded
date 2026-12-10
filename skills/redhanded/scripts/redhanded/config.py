@@ -16,7 +16,7 @@ from .rules import ALL_RULES
 CONFIG_NAME = "redhanded.config.json"
 SEVERITIES = ("block", "warn", "off")
 # Findings that redhanded itself raises in the CLI (not by scanning changes): rule id -> default severity.
-META_RULES = {"config-changed": "block", "baseline-reset": "warn"}
+META_RULES = {"config-changed": "block", "baseline-reset": "warn", "allow-added": "warn"}
 EMPTY_CONFIG: Dict[str, Any] = {"rules": {}, "allow": []}
 
 

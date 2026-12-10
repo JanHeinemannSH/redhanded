@@ -1265,3 +1265,35 @@ def test_symlinked_conftest_with_a_skip_in_its_target_blocks(monkeypatch, capsys
     (repo / "tests" / "conftest.py").symlink_to("../shared/conftest.py")
     code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
     assert code == 1 and "tests/conftest.py" in out
+
+
+# --- allow comments added in the diff ------------------------------------------------------------
+
+ALLOWED_SKIP = ("import pytest\n\n\n# redhanded: allow flaky on CI\n@pytest.mark.skip\n"
+                "def test_login():\n    assert login('a') is True\n")
+
+
+def test_added_allow_comment_is_reported_as_a_warning(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {"tests/test_a.py": ALLOWED_SKIP})
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    data = receipt(repo)
+    assert code == 0 and data["verdict"] == "warn"
+    rules = {(f["rule_id"], f["severity"], f["allowed"]) for f in data["findings"]}
+    assert ("py-test-skipped", "block", True) in rules and ("allow-added", "warn", False) in rules
+    assert "flaky on CI" in out and "not the agent" in out
+
+
+def test_unused_allow_comment_is_not_reported(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {"tests/test_a.py": "# redhanded: allow nothing here\n" + TEST_A})
+    run_cli(monkeypatch, capsys, repo, "check")
+    assert receipt(repo)["verdict"] == "clean"
+
+
+def test_allow_added_can_be_switched_off_in_the_committed_config(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    commit_config(repo, {"rules": {"allow-added": "off"}})
+    write(repo, {"tests/test_a.py": ALLOWED_SKIP})
+    run_cli(monkeypatch, capsys, repo, "check")
+    assert receipt(repo)["verdict"] == "clean"

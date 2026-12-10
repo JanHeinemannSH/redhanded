@@ -23,7 +23,7 @@ _ALLOW = re.compile(r"redhanded:\s*allow\s+(\S.*)")
 _COMMENT_END = re.compile(r"\s*(?:\*/|-->)\s*$")
 _LINES_ABOVE = 1
 # Never allowed, by comment or config: the agent controls both, so it could excuse its own tampering.
-_NEVER_ALLOWED = {"config-changed"}
+_NEVER_ALLOWED = {"config-changed", "allow-added"}
 
 
 def _reason(text: str) -> Optional[str]:
@@ -60,3 +60,34 @@ def apply_allows(
             finding.allowed = True
             finding.allow_reason = reason
     return findings
+
+
+def added_allow_findings(findings: List[Finding], changes: List[FileChange], severity: str = "warn") -> List[Finding]:
+    """One `allow-added` finding per allow comment that was added in this diff and allows a finding.
+
+    The agent can write an allow comment as easily as the user. The allowed finding stays allowed,
+    but the comment itself is reported, so the verdict is not CLEAN and the user sees who excused what.
+    A config allow needs no such finding: any change to the config already blocks (`config-changed`)."""
+    if severity == "off":
+        return []
+    comments = {}
+    for change in changes:
+        for number, text in change.added:
+            reason = _reason(text)
+            if reason:
+                comments.setdefault(change.path, []).append((number, reason))
+    used = {}
+    for finding in findings:
+        if not finding.allowed or finding.line is None:
+            continue
+        for number, reason in comments.get(finding.path, []):
+            if finding.line - _LINES_ABOVE <= number <= finding.line and reason == finding.allow_reason:
+                used.setdefault((finding.path, number), (reason, []))[1].append(finding.rule_id)
+                break
+    out = []
+    for (path, number), (reason, rules) in sorted(used.items()):
+        out.append(Finding(
+            "allow-added", severity, path, number,
+            "{}:{} adds an allow comment ('{}') that excuses {}. Check that you wrote it, not the agent."
+            .format(path, number, reason, ", ".join(sorted(set(rules))))))
+    return out
