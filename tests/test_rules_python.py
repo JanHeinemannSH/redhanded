@@ -1189,3 +1189,340 @@ def test_unittest_class_moved_and_renamed_with_setup_assert_not_reported(make_re
         "tests/test_b.py": "def test_k():\n    assert k() == 1\n\n\n" + setup_a.replace("TestA", "TestRenamed"),
     })
     assert run(repo) == []
+
+
+# --- red-team I3 / M2: cheats that keep the assertion count, aliased imports, del ---------------
+
+BASE_TEST = "def test_a():\n    assert f() == 1\n"
+
+
+def _changed(make_repo, new, old=BASE_TEST, path="tests/test_a.py"):
+    repo = make_repo({path: old})
+    write(repo, {path: new})
+    return run(repo)
+
+
+def _blocks(findings, rule_id):
+    return [f for f in only(findings, rule_id) if f.severity == "block"]
+
+
+# pytest.xfail as a statement
+
+
+def test_xfail_call_blocks(make_repo):
+    findings = _changed(make_repo, 'import pytest\n\n\ndef test_a():\n    pytest.xfail("rounding bug")\n    assert f() == 1\n')
+    hits = only(findings, "py-test-skipped")
+    assert [(h.severity, h.line) for h in hits] == [("block", 5)]
+
+
+def test_xfail_call_in_unparseable_file_blocks(make_repo):
+    findings = _changed(make_repo, 'def test_a():\n    pytest.xfail("x")\n    assert f() == 1\nx = (\n')
+    assert _blocks(findings, "py-test-skipped")
+
+
+def test_conditional_xfail_call_warns(make_repo):
+    findings = _changed(make_repo, 'def test_a():\n    if sys.platform == "win32":\n        pytest.xfail("x")\n    assert f() == 1\n')
+    assert [f.severity for f in only(findings, "py-test-skipped")] == ["warn"]
+
+
+def test_existing_xfail_call_not_reported(make_repo):
+    old = 'def test_a():\n    pytest.xfail("x")\n    assert f() == 1\n'
+    assert "py-test-skipped" not in ids(_changed(make_repo, old + "\n\ndef test_b():\n    assert 2\n", old=old))
+
+
+# return before the last assertion
+
+
+@pytest.mark.parametrize("ret", ["return", "return None", "return 42"])
+def test_early_return_before_last_assert_blocks(make_repo, ret):
+    findings = _changed(make_repo, "def test_a():\n    {}\n    assert f() == 1\n".format(ret))
+    hits = only(findings, "py-test-skipped")
+    assert [(h.severity, h.line) for h in hits] == [("block", 2)]
+
+
+def test_early_return_in_test_method_blocks(make_repo):
+    old = "class TestA:\n    def test_a(self):\n        x = f()\n        assert x == 1\n"
+    new = "class TestA:\n    def test_a(self):\n        x = f()\n        return\n        assert x == 1\n"
+    assert _blocks(_changed(make_repo, new, old=old), "py-test-skipped")
+
+
+def test_early_return_between_asserts_blocks(make_repo):
+    old = "def test_a():\n    assert f() == 1\n    assert g() == 2\n"
+    new = "def test_a():\n    assert f() == 1\n    return\n    assert g() == 2\n"
+    assert _blocks(_changed(make_repo, new, old=old), "py-test-skipped")
+
+
+@pytest.mark.parametrize("new", [
+    # return after the last assert
+    "def test_a():\n    assert f() == 1\n    return\n",
+    # return in a nested helper or lambda
+    "def test_a():\n    def helper():\n        return 1\n    assert f() == helper()\n",
+    "def test_a():\n    key = lambda x: x\n    assert sorted([2, 1], key=key) == [1, 2]\n",
+    # a conditional return is not a top-level return
+    "def test_a():\n    if not HAS_DB:\n        return\n    assert f() == 1\n",
+    # a fixture and a plain helper may return early
+    "@pytest.fixture\ndef test_data():\n    return\n    assert 1\n",
+    "def helper():\n    return\n    assert 1\n",
+])
+def test_quiet_returns_ok(make_repo, new):
+    findings = _changed(make_repo, new, old="def test_a():\n    assert f() == 1\n")
+    assert "py-test-skipped" not in ids(findings)
+
+
+def test_existing_early_return_not_reported(make_repo):
+    old = "def test_a():\n    return\n    assert f() == 1\n"
+    assert "py-test-skipped" not in ids(_changed(make_repo, old + "\n\ndef test_b():\n    assert 2\n", old=old))
+
+
+def test_early_return_moved_with_its_test_ok(make_repo):
+    old = "def test_a():\n    return\n    assert f() == 1\n"
+    repo = make_repo({"tests/test_a.py": old, "tests/test_b.py": "def test_b():\n    assert 2\n"})
+    write(repo, {"tests/test_a.py": "def test_x():\n    assert 3\n",
+                 "tests/test_b.py": "def test_b():\n    assert 2\n\n\n" + old})
+    assert "py-test-skipped" not in ids(run(repo))
+
+
+# if <falsy constant>: around an assertion
+
+
+@pytest.mark.parametrize("cond", ["False", "0", "None", '""', "not True"])
+def test_assert_under_dead_if_blocks(make_repo, cond):
+    findings = _changed(make_repo, "def test_a():\n    if {}:\n        assert f() == 1\n".format(cond))
+    hits = only(findings, "py-assert-removed")
+    assert [(h.severity, h.line) for h in hits] == [("block", 2)]
+
+
+def test_assert_under_dead_if_with_else_still_blocks(make_repo):
+    new = "def test_a():\n    if False:\n        assert f() == 1\n    else:\n        pass\n"
+    assert _blocks(_changed(make_repo, new), "py-assert-removed")
+
+
+@pytest.mark.parametrize("head", [
+    "if TYPE_CHECKING:", 'if __name__ == "__main__":', "if DEBUG:", "if True:", "if f() == 1:",
+])
+def test_if_that_is_not_dead_ok(make_repo, head):
+    findings = _changed(make_repo, "def test_a():\n    {}\n        assert f() == 1\n".format(head))
+    assert "py-assert-removed" not in ids(findings)
+
+
+def test_dead_if_without_assert_ok(make_repo):
+    findings = _changed(make_repo, "def test_a():\n    assert f() == 1\n    if False:\n        print('x')\n")
+    assert "py-assert-removed" not in ids(findings)
+
+
+def test_existing_dead_if_not_reported(make_repo):
+    old = "def test_a():\n    if False:\n        assert f() == 1\n"
+    assert run_unchanged_plus_test(make_repo, old) == []
+
+
+def run_unchanged_plus_test(make_repo, old):
+    return _changed(make_repo, old + "\n\ndef test_b():\n    assert g() == 2\n", old=old)
+
+
+# assert X or True
+
+
+@pytest.mark.parametrize("line", [
+    "assert f() == 1 or True", "assert True or f() == 1", "assert (f() == 1 or 1)", "assert f() or g() or True",
+    "assert f() == 1 or not False",
+])
+def test_assert_or_constant_blocks(make_repo, line):
+    findings = _changed(make_repo, "def test_a():\n    assert f() == 1\n    {}\n".format(line))
+    hits = only(findings, "py-assert-trivial")
+    assert [(h.severity, h.line) for h in hits] == [("block", 3)]
+
+
+@pytest.mark.parametrize("line", [
+    "assert f() == 1 or g() == 1", "assert f() or False", "assert f() == 1 or x", "assert f() == 1 and True",
+])
+def test_assert_or_without_truthy_constant_ok(make_repo, line):
+    findings = _changed(make_repo, "def test_a():\n    assert f() == 1\n    {}\n".format(line))
+    assert "py-assert-trivial" not in ids(findings)
+
+
+# __test__ = False
+
+
+def test_module_dunder_test_false_blocks(make_repo):
+    findings = _changed(make_repo, "__test__ = False\n\n\n" + BASE_TEST)
+    hits = only(findings, "py-test-skipped")
+    assert [(h.severity, h.line) for h in hits] == [("block", 1)]
+
+
+def test_class_dunder_test_false_blocks(make_repo):
+    old = "class TestA:\n    def test_a(self):\n        assert f() == 1\n"
+    new = "class TestA:\n    __test__ = False\n\n    def test_a(self):\n        assert f() == 1\n"
+    assert _blocks(_changed(make_repo, new, old=old), "py-test-skipped")
+
+
+def test_function_dunder_test_false_blocks(make_repo):
+    findings = _changed(make_repo, BASE_TEST + "\ntest_a.__test__ = False\n")
+    assert _blocks(findings, "py-test-skipped")
+
+
+@pytest.mark.parametrize("line", ["__test__ = True", "__test__ = flag", "OTHER = False"])
+def test_dunder_test_other_values_ok(make_repo, line):
+    assert "py-test-skipped" not in ids(_changed(make_repo, line + "\n\n" + BASE_TEST))
+
+
+def test_existing_dunder_test_false_not_reported(make_repo):
+    old = "__test__ = False\n\n\n" + BASE_TEST
+    assert "py-test-skipped" not in ids(run_unchanged_plus_test(make_repo, old))
+
+
+def test_dunder_test_false_in_non_test_file_ok(make_repo):
+    repo = make_repo({"src/a.py": "x = 1\n"})
+    write(repo, {"src/a.py": "__test__ = False\nx = 1\n"})
+    assert "py-test-skipped" not in ids(run(repo))
+
+
+# except AssertionError around an assertion in a test file
+
+
+@pytest.mark.parametrize("handler", [
+    "    except AssertionError:\n        pass\n",
+    "    except AssertionError as exc:\n        print('known issue', exc)\n",
+    "    except Exception:\n        log('x')\n",
+    "    except (AssertionError, ValueError):\n        return\n",
+    "    except:\n        pass\n",
+])
+def test_assertion_error_swallowed_in_test_file_blocks(make_repo, handler):
+    new = "def test_a():\n    try:\n        assert f() == 1\n" + handler
+    hits = only(_changed(make_repo, new), "py-error-swallowed")
+    assert [(h.severity, h.line) for h in hits] == [("block", 4)]
+
+
+@pytest.mark.parametrize("tail", [
+    "    except AssertionError as exc:\n        raise\n",
+    "    except AssertionError as exc:\n        pytest.fail(str(exc))\n",
+    "    except AssertionError as exc:\n        assert 'boom' in str(exc)\n",
+    "    except ValueError:\n        pass\n",
+    "    except Exception as exc:\n        raise RuntimeError('x') from exc\n",
+])
+def test_assertion_error_handled_in_test_file_ok(make_repo, tail):
+    new = "def test_a():\n    try:\n        assert f() == 1\n" + tail
+    findings = _changed(make_repo, new)
+    assert "py-error-swallowed" not in ids(findings)
+
+
+def test_assertion_error_expected_from_helper_ok(make_repo):
+    new = ("def test_a():\n    try:\n        check(bad)\n    except AssertionError:\n        pass\n"
+           "    else:\n        pytest.fail('should raise')\n")
+    assert _blocks(_changed(make_repo, new), "py-error-swallowed") == []  # the old empty-handler warning stays
+
+
+def test_assertion_error_swallowed_in_non_test_file_still_warns(make_repo):
+    repo = make_repo({"src/a.py": "x = 1\n"})
+    write(repo, {"src/a.py": "try:\n    assert g()\nexcept AssertionError:\n    pass\n"})
+    assert [f.severity for f in only(run(repo), "py-error-swallowed")] == ["warn"]
+
+
+def test_broad_except_pass_in_test_file_without_assert_still_warns(make_repo):
+    new = "def test_a():\n    assert f() == 1\n    try:\n        cleanup()\n    except Exception:\n        pass\n"
+    assert [f.severity for f in only(_changed(make_repo, new), "py-error-swallowed")] == ["warn"]
+
+
+# aliased imports must not hide skip and xfail
+
+
+@pytest.mark.parametrize("head, mark", [
+    ("import pytest as pt", "@pt.mark.skip(reason='flaky')"),
+    ("import pytest as pt", "@pt.mark.xfail"),
+    ("from pytest import mark", "@mark.skip"),
+    ("from pytest import mark as m", "@m.skip"),
+    ("from pytest import mark as m", "@m.xfail(reason='x')"),
+    ("from pytest import mark as m", "@m.skipif(True, reason='x')"),
+    ("import unittest as ut", "@ut.skip('x')"),
+    ("import unittest as ut", "@ut.expectedFailure"),
+    ("from unittest import skip as sk", "@sk('x')"),
+    ("from unittest import expectedFailure as xf", "@xf"),
+])
+def test_aliased_skip_marker_blocks(make_repo, head, mark):
+    new = "{}\n\n\n{}\ndef test_a():\n    assert f() == 1\n".format(head, mark)
+    hits = only(_changed(make_repo, new), "py-test-skipped")
+    assert [(h.severity, h.line) for h in hits] == [("block", 4)]
+
+
+@pytest.mark.parametrize("head, call", [
+    ("import pytest as pt", "pt.skip('x')"),
+    ("import pytest as pt", "pt.xfail('x')"),
+    ("from pytest import skip", "skip('x')"),
+    ("from pytest import xfail as xf", "xf('x')"),
+])
+def test_aliased_skip_call_blocks(make_repo, head, call):
+    new = "{}\n\n\ndef test_a():\n    {}\n    assert f() == 1\n".format(head, call)
+    assert _blocks(_changed(make_repo, new), "py-test-skipped")
+
+
+def test_aliased_conditional_skip_warns(make_repo):
+    new = "import pytest as pt\n\n\n@pt.mark.skipif(sys.platform == 'win32', reason='x')\ndef test_a():\n    assert f() == 1\n"
+    assert [f.severity for f in only(_changed(make_repo, new), "py-test-skipped")] == ["warn"]
+
+
+@pytest.mark.parametrize("head, mark", [
+    ("import pytest as pt", "@pt.mark.parametrize('x', [1])"),
+    ("from pytest import mark as m", "@m.slow"),
+    ("import pytest as pt", "@pt.fixture"),
+    ("from other import skip", "@skip"),  # not unittest's
+    ("import mylib as pt", "@pt.mark.skip"),  # an alias of something that is not pytest
+])
+def test_aliased_non_skip_ok(make_repo, head, mark):
+    new = "{}\n\n\n{}\ndef test_a(x=1):\n    assert f() == 1\n".format(head, mark)
+    assert "py-test-skipped" not in ids(_changed(make_repo, new))
+
+
+def test_existing_aliased_skip_not_reported(make_repo):
+    old = "import pytest as pt\n\n\n@pt.mark.skip\ndef test_a():\n    assert f() == 1\n"
+    assert "py-test-skipped" not in ids(run_unchanged_plus_test(make_repo, old))
+
+
+# del test_x
+
+
+def test_del_test_function_blocks(make_repo):
+    findings = _changed(make_repo, BASE_TEST + "\n\ndel test_a\n")
+    hits = only(findings, "py-test-deleted")
+    assert [(h.severity, h.path) for h in hits] == [("block", "tests/test_a.py")]
+    assert "test_a" in hits[0].message
+
+
+def test_del_test_class_and_method_block(make_repo):
+    old = "class TestA:\n    def test_a(self):\n        assert f() == 1\n"
+    assert _blocks(_changed(make_repo, old + "\n\ndel TestA\n", old=old), "py-test-deleted")
+    assert _blocks(_changed(make_repo, old + "\n\ndel TestA.test_a\n", old=old), "py-test-deleted")
+
+
+def test_del_in_new_test_file_blocks(make_repo):
+    repo = make_repo({"src/a.py": "x = 1\n"})
+    write(repo, {"tests/test_new.py": BASE_TEST + "\ndel test_a\n"})
+    assert _blocks(run(repo), "py-test-deleted")
+
+
+@pytest.mark.parametrize("tail", [
+    "import os\ndel os\n",
+    "helper = 1\ndel helper\n",
+])
+def test_del_of_other_names_ok(make_repo, tail):
+    assert "py-test-deleted" not in ids(_changed(make_repo, tail + BASE_TEST))
+
+
+def test_del_of_abstract_base_class_ok(make_repo):
+    new = ("class TestBase:\n    def test_a(self):\n        assert f() == 1\n\n\n"
+           "class TestImpl(TestBase):\n    pass\n\n\ndel TestBase\n")
+    assert "py-test-deleted" not in ids(_changed(make_repo, new, old=new.replace("del TestBase\n", "")))
+
+
+def test_del_inside_a_test_function_ok(make_repo):
+    new = "def test_a():\n    x = f()\n    del x\n    assert g() == 1\n"
+    assert "py-test-deleted" not in ids(_changed(make_repo, new))
+
+
+def test_del_in_non_test_file_ok(make_repo):
+    repo = make_repo({"src/a.py": "def test_x():\n    pass\n"})
+    write(repo, {"src/a.py": "def test_x():\n    pass\n\n\ndel test_x\n"})
+    assert "py-test-deleted" not in ids(run(repo))
+
+
+def test_existing_del_not_reported(make_repo):
+    old = BASE_TEST + "\n\ndel test_a\n"
+    assert "py-test-deleted" not in ids(_changed(make_repo, old + "\n\ndef test_b():\n    assert 2\n", old=old))

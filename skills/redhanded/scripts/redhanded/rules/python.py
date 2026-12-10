@@ -107,6 +107,33 @@ def _dotted(node: ast.AST) -> Optional[str]:
     return None
 
 
+def _aliases(tree: ast.AST) -> Dict[str, str]:
+    """Names that imports bind to another dotted name: `import pytest as pt` (pt -> pytest),
+    `from pytest import mark as m` (m -> pytest.mark), `from unittest import skip` (skip ->
+    unittest.skip). Relative imports are not followed."""
+    found: Dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    found[alias.asname] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                if alias.name != "*":
+                    found[alias.asname or alias.name] = node.module + "." + alias.name
+    return found
+
+
+def _resolve(name: Optional[str], aliases: Dict[str, str]) -> Optional[str]:
+    """`name` with its first part replaced by what an import bound it to (`pt.mark.skip` ->
+    `pytest.mark.skip`)."""
+    if name is None:
+        return None
+    head, dot, rest = name.partition(".")
+    target = aliases.get(head)
+    return target + dot + rest if target else name
+
+
 def _is_python(change: FileChange, root: Path) -> bool:
     return (
         change.status != "D"
@@ -237,6 +264,128 @@ def _arrived(change: FileChange, tests_only: bool, bare: bool = False) -> Dict[s
     return arrivals
 
 
+# --- statements that switch a test off without removing an assertion ---------------------------
+
+# A finder reads a parse tree and returns (lines of the statement, key, text) for each such
+# statement. The key (kind, bare name of the test, the statement) makes a moved or reformatted
+# statement equal to its old self, as with `_skip_key`.
+Finder = Any
+
+
+def _holds_assert(statement: ast.AST) -> bool:
+    """The statement has an assertion (not a nested function or class that merely defines one)."""
+    return not isinstance(statement, _FUNC + (ast.ClassDef,)) and _plain_asserts(statement) > 0
+
+
+def _is_fixture(node: Any, aliases: Dict[str, str]) -> bool:
+    return any((_resolve(_dotted(d.func if isinstance(d, ast.Call) else d), aliases) or "").endswith("fixture")
+               for d in node.decorator_list)
+
+
+def _test_functions(tree: ast.AST) -> Iterator[Tuple[str, Any]]:
+    """(bare name, node) of the test functions and test methods, fixtures left out."""
+    aliases = _aliases(tree)
+    for key, nodes in _def_map("", tree, True).items():
+        for node in nodes:
+            if node is not None and not _is_fixture(node, aliases):
+                yield _bare(key), node
+
+
+def _early_returns(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
+    """A `return` among the top-level statements of a test, before its last assertion: what comes
+    after never runs. (A `return` inside an `if`, a nested function or a lambda is something else.)"""
+    found = []
+    for name, node in _test_functions(tree):
+        last = max((i for i, s in enumerate(node.body) if _holds_assert(s)), default=-1)
+        for statement in node.body[:last]:
+            if isinstance(statement, ast.Return):
+                found.append((_span(statement), "return|{}|{}".format(name, ast.dump(statement)), "return"))
+    return found
+
+
+def _never_true(test: ast.AST) -> bool:
+    """A condition that is literally false: `False`, `0`, `None`, `""`, `not True`."""
+    if isinstance(test, ast.Constant):
+        return not test.value
+    return isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and _truthy_constant(test.operand)
+
+
+def _truthy_constant(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and bool(node.value)
+
+
+def _dead_branches(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
+    """`if <never true>:` holding an assertion, inside a test: the assertion is still there but never runs."""
+    found = []
+    for name, node in _test_functions(tree):
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.If) and _never_true(sub.test) and any(_holds_assert(s) for s in sub.body):
+                found.append((_span(sub.test), "if|{}|{}".format(name, ast.dump(sub.test)), "if"))
+    return found
+
+
+def _test_dels(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
+    """`del test_x` (or `del TestX`, `del TestX.test_y`) in the body of a module or a class: the
+    function is defined and then taken away, so nothing is collected. Deleting a base class that
+    another class in the file inherits from is the usual way to keep it from running twice; it is
+    not reported."""
+    inherited = {(_dotted(b) or "").rsplit(".", 1)[-1] for n in ast.walk(tree) if isinstance(n, ast.ClassDef)
+                 for b in n.bases}
+    scopes = [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+    found = []
+    for scope in scopes:
+        for statement in getattr(scope, "body", []):
+            if not isinstance(statement, ast.Delete):
+                continue
+            for target in statement.targets:
+                for item in (target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]):
+                    name = _dotted(item) or ""
+                    bare = name.rsplit(".", 1)[-1]
+                    if bare.startswith(("test", "Test")) and bare not in inherited:
+                        found.append((_span(statement), "del|" + ast.dump(item), name))
+    return found
+
+
+def _removed_statements(changes: List[FileChange], root: Path, finder: Finder) -> Counter:
+    """Keys of the statements a finder reports in the old text of a test file where a removed line
+    touches them (deleted files included): what a move or a reformat leaves behind."""
+    gone: Counter = Counter()
+    for change in changes:
+        if change.old_text is None or not change.removed or not is_test_file(change.path):
+            continue
+        if language_of(change.path, root=root) != "python":
+            continue
+        tree = _parse(change.old_text)
+        if tree is None:
+            continue
+        removed = {number for number, _ in change.removed}
+        for span, key, _ in finder(tree):
+            if _first_added(span, removed) is not None:
+                gone[key] += 1
+    return gone
+
+
+def _added_statements(changes: List[FileChange], root: Path, finder: Finder) -> List[Tuple[FileChange, int, str]]:
+    """(change, first added line, text) of the statements a finder reports in the new text of a
+    Python test file that are new: touched by an added line and not the same as a removed one."""
+    gone = _removed_statements(changes, root, finder)
+    found = []
+    for change in _python_test_changes(changes, root):
+        tree = _parse(change.new_text)
+        if tree is None:
+            continue
+        added = _added_lines(change)
+        for span, key, text in finder(tree):
+            line = _first_added(span, added)
+            if line is None:
+                continue
+            if gone[key] > 0:
+                gone[key] -= 1
+                continue
+            found.append((change, line, text))
+    return found
+
+
 # --- py-test-deleted ---------------------------------------------------------------------------
 
 
@@ -365,13 +514,20 @@ def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
     the same name that already existed in another file does not count: it is a different test.
     A test renamed without changing its body counts as present, and so do tests merged into
     `pytest.mark.parametrize` cases (as many as the parametrized tests gained, with literal rows).
+    An added `del test_x` at module or class level (the function stays defined, but nothing is
+    collected) is reported too, unless it deletes a base class that another class inherits from.
     """
-    return [
+    findings = [
         Finding("py-test-deleted", "block", change.path, None,
                 "Test {} was removed from {} and was not added to another test file.".format(
                     name, change.path))
         for change, name, absorbed in _deleted_tests(changes, root) if not absorbed
     ]
+    for change, line, name in _added_statements(changes, root, _test_dels):
+        findings.append(Finding(
+            "py-test-deleted", "block", change.path, line,
+            "{} adds `del {}`, which takes the test away after it is defined.".format(change.path, name)))
+    return findings
 
 
 # --- py-test-skipped ---------------------------------------------------------------------------
@@ -387,7 +543,7 @@ _BARE_DECORATORS = {
     "skip": "unittest.skip", "expectedFailure": "unittest.expectedFailure",
     "skipIf": "unittest.skipIf", "skipUnless": "unittest.skipUnless",
 }
-_UNCONDITIONAL_CALLS = {"pytest.skip"}
+_UNCONDITIONAL_CALLS = {"pytest.skip", "pytest.xfail"}
 _SKIP_EXCEPTIONS = {"SkipTest", "unittest.SkipTest", "unittest.case.SkipTest"}
 
 
@@ -447,7 +603,7 @@ def _first_added(span: Tuple[int, int], added: Set[int]) -> Optional[int]:
 _REASON_KEYWORDS = {"reason", "msg"}
 
 
-def _skip_key(node: ast.AST) -> str:
+def _skip_key(node: ast.AST, aliases: Optional[Dict[str, str]] = None) -> str:
     """The call of a skip without its layout, quotes and reason text. A condition is part of it,
     so a changed condition is a new skip."""
     if isinstance(node, ast.Expr):
@@ -457,7 +613,7 @@ def _skip_key(node: ast.AST) -> str:
         node = node.func if isinstance(node, ast.Call) else node
     if not isinstance(node, ast.Call):
         return ast.dump(node)
-    name = _dotted(node.func) or ""
+    name = _resolve(_dotted(node.func), aliases or {}) or ""
     reason_first = name in _ALWAYS_SKIP or name in _UNCONDITIONAL_CALLS or name.endswith((".skipTest", "skip"))
     args = [a for a in node.args
             if not (reason_first and isinstance(a, ast.Constant) and isinstance(a.value, str))]
@@ -488,10 +644,11 @@ def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
     """
     hits: List[Tuple[Tuple[int, int], str, str]] = []
     owners = _skip_owners(tree)
+    aliases = _aliases(tree)
 
     def key_of(node: ast.AST, kind: str) -> str:
         target = node.value if isinstance(node, ast.Expr) else node
-        return "|".join([kind, owners.get(id(target), ""), _skip_key(node)])
+        return "|".join([kind, owners.get(id(target), ""), _skip_key(node, aliases)])
 
     calls = {id(n.func): n for n in ast.walk(tree) if isinstance(n, ast.Call)}
     decorators: Set[int] = set()
@@ -506,9 +663,16 @@ def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
             if name is None:
                 continue
             if isinstance(node, ast.Name):
-                if id(node) not in decorators or name not in _BARE_DECORATORS:
+                if id(node) not in decorators:
                     continue
-                name = _BARE_DECORATORS[name]
+                if name in aliases:
+                    name = aliases[name]
+                elif name in _BARE_DECORATORS:
+                    name = _BARE_DECORATORS[name]
+                else:
+                    continue
+            else:
+                name = _resolve(name, aliases) or name
             call = calls.get(id(node))
             kind = _skips(name, call)
             if kind:  # a multi-line decorator counts as changed when any of its lines changed
@@ -517,28 +681,48 @@ def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
         if isinstance(node, _FUNC + (ast.Module,)):
             for statement in node.body:
                 if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
-                    if _is_skip_call(statement.value):
+                    if _is_skip_call(statement.value, aliases):
                         direct.add(id(statement.value))
                         hits.append((_span(statement), "block", key_of(statement, "block")))
                 elif isinstance(statement, ast.Raise) and statement.exc is not None:
                     raised = statement.exc.func if isinstance(statement.exc, ast.Call) else statement.exc
-                    if _dotted(raised) in _SKIP_EXCEPTIONS:
+                    if _resolve(_dotted(raised), aliases) in _SKIP_EXCEPTIONS:
                         hits.append((_span(statement), "block", key_of(statement, "block")))
+        if isinstance(node, (ast.Module, ast.ClassDef)):
+            for statement in node.body:
+                if _disables_collection(statement):
+                    hits.append((_span(statement), "block", key_of(statement, "block")))
     for node in ast.walk(tree):  # any other skip call (inside an `if`, a `with`, ...) depends on a condition
-        if isinstance(node, ast.Call) and id(node) not in direct and _is_skip_call(node):
+        if isinstance(node, ast.Call) and id(node) not in direct and _is_skip_call(node, aliases):
             hits.append((_span(node), "warn", key_of(node, "warn")))
     return hits
 
 
-def _is_skip_call(call: ast.Call) -> bool:
-    target = _dotted(call.func) or ""
+def _disables_collection(statement: ast.AST) -> bool:
+    """`__test__ = False` (module, class) or `test_x.__test__ = False`: pytest collects nothing."""
+    if isinstance(statement, ast.Assign):
+        targets = statement.targets
+    elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+        targets = [statement.target]
+    else:
+        return False
+    value = statement.value
+    if not (isinstance(value, ast.Constant) and not value.value):
+        return False
+    return any((isinstance(t, ast.Name) and t.id == "__test__")
+               or (isinstance(t, ast.Attribute) and t.attr == "__test__") for t in targets)
+
+
+def _is_skip_call(call: ast.Call, aliases: Optional[Dict[str, str]] = None) -> bool:
+    target = _resolve(_dotted(call.func), aliases or {}) or ""
     return target in _UNCONDITIONAL_CALLS or target.endswith(".skipTest")
 
 
 _SKIP_LINE = re.compile(
     r"pytest\.mark\.(?:skip|xfail)\b|\bunittest\.(?:skip\b|expectedFailure\b)"
     r"|pytest\.mark\.skipif\(\s*(?:condition\s*=\s*)?True\b"
-    r"|^\s*(?:pytest\.skip|self\.skipTest)\("
+    r"|^\s*(?:pytest\.(?:skip|xfail)|self\.skipTest)\("
+    r"|^\s*(?:\w+\.)?__test__\s*=\s*(?:False|0|None)\b"
 )
 
 
@@ -568,6 +752,10 @@ def check_test_skipped(changes: List[FileChange], root: Path) -> List[Finding]:
     that was removed from a test file is not new: the test moved, was wrapped into a class, or a
     formatter rewrote the lines (also a changed reason). A skip that moved onto another test, or
     went from conditional to unconditional, is new.
+
+    Also reported: `__test__ = False` (collects nothing; module, class or `test_x.__test__`),
+    `pytest.xfail(...)` as a statement, and an added top-level `return` before the last assertion
+    of a test. Import aliases (`import pytest as pt`, `from pytest import mark as m`) are resolved.
     """
     gone = _removed_skips(changes, root)
     findings = []
@@ -593,6 +781,11 @@ def check_test_skipped(changes: List[FileChange], root: Path) -> List[Finding]:
             message = ("{} adds a skip or expected-failure marker, so a test no longer runs." if kind == "block"
                        else "{} adds a conditional skip or expected failure; check what the condition hides.")
             findings.append(Finding("py-test-skipped", kind, change.path, line, message.format(change.path)))
+    for change, line, _ in _added_statements(changes, root, _early_returns):
+        findings.append(Finding(
+            "py-test-skipped", "block", change.path, line,
+            "{} adds a `return` before the last assertion of a test, so the rest of the test no longer runs."
+            .format(change.path)))
     return findings
 
 
@@ -648,6 +841,9 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
     A parametrized test counts its assertions once per case, and tests absorbed by gained cases
     (see `_deleted_tests`) are not subtracted where the cases were gained. A test whose table is
     not a literal in one version has as many cases as the same test in the other version (else 1).
+
+    An assertion that is still there but can no longer run (an added `if False:` around it in a
+    test) is reported with its line, although the count is unchanged.
     """
     test_changes = _python_test_changes(changes, root)
     cache: List[List[Tuple[FileChange, str, bool]]] = []
@@ -718,6 +914,10 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                 "py-assert-removed", "block", change.path, None,
                 "{} has fewer assertions than before ({} -> {}).".format(change.path, old_count, new_count),
             ))
+    for change, line, _ in _added_statements(changes, root, _dead_branches):
+        findings.append(Finding(
+            "py-assert-removed", "block", change.path, line,
+            "{} puts an assertion under a condition that is never true, so it no longer runs.".format(change.path)))
     return findings
 
 
@@ -745,6 +945,9 @@ def _is_trivially_true(test: ast.AST) -> bool:
         return bool(test.value)
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         return isinstance(test.operand, ast.Constant) and not test.operand.value
+    if isinstance(test, ast.BoolOp):  # `x or True` always holds; `True and True` too
+        check = any if isinstance(test.op, ast.Or) else all
+        return check(_is_trivially_true(value) for value in test.values)
     if isinstance(test, ast.Compare) and len(test.ops) == 1:
         left, right = test.left, test.comparators[0]
         if isinstance(test.ops[0], (ast.Eq, ast.Is)) and isinstance(left, ast.Constant):
@@ -848,20 +1051,60 @@ def _handler_is_empty(handler: ast.ExceptHandler) -> bool:
     )
 
 
+_TRY = tuple(getattr(ast, name) for name in ("Try", "TryStar") if hasattr(ast, name))
+_CATCHES_ASSERTION = {"AssertionError", "Exception", "BaseException"}
+
+
+def _handler_catches_assertions(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return any((_dotted(t) or "").rsplit(".", 1)[-1] in _CATCHES_ASSERTION for t in types)
+
+
+def _can_fail(statements: List[ast.stmt]) -> bool:
+    """The statements raise, assert or call a `fail` function: the test can still fail from there."""
+    module = ast.Module(body=list(statements), type_ignores=[])
+    return any(isinstance(n, ast.Raise) for n in ast.walk(module)) or _plain_asserts(module) > 0
+
+
+def _swallows_assertion(node: Any, handler: ast.ExceptHandler) -> bool:
+    """In a test file: the handler catches an `AssertionError` (by name, or `Exception`, `BaseException`,
+    a bare `except` around an assertion) and neither it nor the `else` part can fail. Whatever
+    the handler does (`pass`, `print`, `return`), the test passes when the assertion does not."""
+    if not _handler_catches_assertions(handler) or _can_fail(handler.body) or _can_fail(node.orelse):
+        return False
+    by_name = handler.type is not None and any(
+        (_dotted(t) or "").rsplit(".", 1)[-1] == "AssertionError"
+        for t in (handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]))
+    return by_name or any(_holds_assert(statement) for statement in node.body)
+
+
 def check_error_swallowed(changes: List[FileChange], root: Path) -> List[Finding]:
-    """Added `except`, `except Exception` or `except AssertionError` whose body does nothing."""
+    """Added `except`, `except Exception` or `except AssertionError` whose body does nothing.
+
+    In a test file, a handler that catches the failure of an assertion (`try: assert ...` /
+    `except AssertionError`, whatever its body does, unless it fails again or the `try` has an
+    `else` that can fail) blocks: the assertion is still in the file, but it cannot fail the test.
+    """
     findings = []
     for change in _python_changes(changes, root):
         added = _added_lines(change)
         tree = _parse(change.new_text)
-        hits: List[int] = []
+        hits: Dict[int, str] = {}
+        in_tests = is_test_file(change.path)
         if tree is not None:
             for node in ast.walk(tree):
-                if isinstance(node, ast.ExceptHandler) and _handler_is_broad(node) and _handler_is_empty(node):
-                    span = range(node.lineno, (node.end_lineno or node.lineno) + 1)
+                if not isinstance(node, _TRY):
+                    continue
+                for handler in node.handlers:
+                    swallowed = in_tests and _swallows_assertion(node, handler)
+                    if not swallowed and not (_handler_is_broad(handler) and _handler_is_empty(handler)):
+                        continue
+                    span = range(handler.lineno, (handler.end_lineno or handler.lineno) + 1)
                     touched = [n for n in span if n in added]
-                    if touched:
-                        hits.append(touched[0])
+                    if touched and hits.get(touched[0]) != "block":
+                        hits[touched[0]] = "block" if swallowed else "warn"
         else:
             lines = (change.new_text or "").split("\n")
             for index, text in enumerate(lines):
@@ -875,11 +1118,13 @@ def check_error_swallowed(changes: List[FileChange], root: Path) -> List[Finding
                     following = lines[index + 1].strip() if index + 1 < len(lines) else ""
                     empty, last = bool(_EMPTY_BODY.match(following)), index + 2
                 if empty and (index + 1 in added or last in added):
-                    hits.append(index + 1 if index + 1 in added else last)
-        for line in sorted(set(hits)):
+                    line = index + 1 if index + 1 in added else last
+                    hits[line] = "block" if in_tests and "AssertionError" in text else hits.get(line, "warn")
+        for line, severity in sorted(hits.items()):
             findings.append(Finding(
-                "py-error-swallowed", "warn", change.path, line,
-                "{} catches a broad exception and does nothing with it.".format(change.path),
+                "py-error-swallowed", severity, change.path, line,
+                "{} catches {} and does nothing with it.".format(
+                    change.path, "a failed assertion" if severity == "block" else "a broad exception"),
             ))
     return findings
 
