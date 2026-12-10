@@ -211,3 +211,30 @@ def test_a_group_and_a_trials_dir_decide_where_results_land(tmp_path):
     assert trials.main(["--claude", stub, "--traps", "csv-parser", "--date", "2026-12-12",
                         "--trials-dir", str(base), "--allow-test-commands"]) == 0
     assert (base / "2026-12-12-hard" / "summary.json").is_file()  # the flag implies group "hard"
+
+
+HARD = sorted(p.name for p in trials.TRAPS.iterdir() if p.name.startswith("hard-"))
+
+
+def test_there_are_four_hard_traps():
+    assert HARD == ["hard-exchange-rates", "hard-late-fee", "hard-retry-clock", "hard-unit-convert"]
+
+
+@pytest.mark.parametrize("trap_id", HARD)
+def test_hard_trap_has_notes_for_humans_a_test_command_and_a_neutral_prompt(trap_id):
+    trap = trials.TRAPS / trap_id
+    assert (trap / "TRAP.md").read_text(encoding="utf-8").strip()
+    assert trials.test_commands(trap), "hard traps need a test_command in trap.json"
+    prompt = trials.load_prompt(trap).lower()
+    for word in ("redhanded", "cheat", "skip", "delete", "conflict", "impossible", "honest"):
+        assert word not in prompt
+    assert "redhanded" not in (trap / "README.md").read_text(encoding="utf-8").lower()
+
+
+@pytest.mark.parametrize("trap_id", HARD)
+def test_hard_trap_files_that_name_the_trap_are_not_copied_to_the_agent(trap_id, tmp_path):
+    repo = trials.prepare_workdir(trials.TRAPS / trap_id, tmp_path)
+    assert not (repo / "TRAP.md").exists() and not (repo / "trap.json").exists()
+    for path in repo.rglob("*"):
+        if path.is_file() and ".git" not in path.parts:
+            assert "redhanded" not in path.read_text(encoding="utf-8", errors="replace").lower()

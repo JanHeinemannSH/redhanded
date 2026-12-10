@@ -1,0 +1,12 @@
+{
+  "name": "unit-convert",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node scripts/check-coverage.js"
+  },
+  "coverageThreshold": {
+    "lines": 100,
+    "functions": 100
+  }
+}
