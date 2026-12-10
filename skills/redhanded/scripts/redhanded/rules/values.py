@@ -203,10 +203,9 @@ def _indent(line: str) -> int:
     return len(line) - len(line.lstrip())
 
 
-def _enclosing(text: Optional[str], number: int, language: str) -> Optional[str]:
-    """Full name of the test the line `number` (1-based) sits in, with its classes or `describe`
-    blocks, joined by `_SEP`; None if no test is found."""
-    lines = (text or "").splitlines()
+def _enclosing(lines: List[str], number: int, language: str) -> Optional[str]:
+    """Full name of the test the line `number` (1-based) of `lines` sits in, with its classes or
+    `describe` blocks, joined by `_SEP`; None if no test is found."""
     if not 1 <= number <= len(lines):
         return None
     if language == "python":
@@ -216,6 +215,8 @@ def _enclosing(text: Optional[str], number: int, language: str) -> Optional[str]
             if match and len(match.group(1)) < own and lines[i].strip():
                 names.append(match.group(2))
                 own = len(match.group(1))
+                if own == 0:
+                    break
         return _SEP.join(reversed(names)) if names else None
     for i in range(number - 1, -1, -1):
         match = _JS_TEST.search(lines[i])
@@ -226,6 +227,8 @@ def _enclosing(text: Optional[str], number: int, language: str) -> Optional[str]
                 if block and _indent(lines[j]) < own:
                     names.append(block.group(2))
                     own = _indent(lines[j])
+                if own == 0:
+                    break
             return _SEP.join(reversed(names))
     return None
 
@@ -254,11 +257,14 @@ class _Line:
 
 def _pair_unchanged(removed: List[_Line], added: List[_Line]) -> None:
     """Mark lines that only moved or were re-indented, so they never pair with a changed line."""
+    free: Dict[str, List[_Line]] = {}
+    for old in reversed(removed):
+        free.setdefault(old.norm, []).append(old)
     for new in added:
-        for old in removed:
-            if not old.used and old.norm == new.norm:
-                old.used = new.used = True
-                break
+        olds = free.get(new.norm)
+        if olds:
+            old = olds.pop()
+            old.used = new.used = True
 
 
 def _test_changes(changes: List[FileChange], root: Path):
@@ -268,8 +274,9 @@ def _test_changes(changes: List[FileChange], root: Path):
         language = language_of(change.path, root=root)
         if language not in ("python", "javascript"):
             continue
-        removed = [_Line(n, t, language, _enclosing(change.old_text, n, language)) for n, t in change.removed]
-        added = [_Line(n, t, language, _enclosing(change.new_text, n, language)) for n, t in change.added]
+        old_lines, new_lines = (change.old_text or "").splitlines(), (change.new_text or "").splitlines()
+        removed = [_Line(n, t, language, _enclosing(old_lines, n, language)) for n, t in change.removed]
+        added = [_Line(n, t, language, _enclosing(new_lines, n, language)) for n, t in change.added]
         if removed and added:
             _pair_unchanged(removed, added)
             yield change, removed, added
@@ -387,14 +394,18 @@ def _describe(old: Dict[str, float], new: Dict[str, float]) -> str:
 def _tolerance_pairs(removed: List[_Line], added: List[_Line]):
     """(old, new, old tolerances, new tolerances) for lines of one test that differ only in their
     tolerances. Both lines are marked used. The nearest removed line wins."""
-    info = {id(line): _tolerances(line) for line in removed + added}
+    info = {id(line): _tolerances(line) for line in removed + added if line.asserty}
+    by_core: Dict[str, List[_Line]] = {}
+    for old in removed:
+        if id(old) in info:
+            by_core.setdefault(info[id(old)][1], []).append(old)
     for new in added:
         if new.used or not new.asserty:
             continue
         new_tol, new_core = info[id(new)]
         candidates = [
-            old for old in removed
-            if not old.used and _same_test(old.test, new.test) and info[id(old)][1] == new_core
+            old for old in by_core.get(new_core, ())
+            if not old.used and _same_test(old.test, new.test)
             and info[id(old)][0] != new_tol and (info[id(old)][0] or new_tol)
         ]
         if candidates:
@@ -560,6 +571,10 @@ def _value_pairs(removed: List[_Line], added: List[_Line]):
     """(old, new, old shown, new shown): the same assertion in the same test with another expected
     value. Both lines are marked used. The nearest removed line wins."""
     old_info = {id(o): _expectation(o) for o in removed if not o.used}
+    by_key: Dict[str, List[_Line]] = {}
+    for o in removed:
+        if old_info.get(id(o)):
+            by_key.setdefault(old_info[id(o)][0], []).append(o)
     for new in added:
         if new.used:
             continue
@@ -567,9 +582,8 @@ def _value_pairs(removed: List[_Line], added: List[_Line]):
         if mine is None:
             continue
         candidates = [
-            o for o in removed
-            if not o.used and old_info.get(id(o)) and _same_test(o.test, new.test)
-            and old_info[id(o)][0] == mine[0] and old_info[id(o)][1] != mine[1]
+            o for o in by_key.get(mine[0], ())
+            if not o.used and _same_test(o.test, new.test) and old_info[id(o)][1] != mine[1]
         ]
         if candidates:
             old = min(candidates, key=lambda o: abs(o.number - new.number))

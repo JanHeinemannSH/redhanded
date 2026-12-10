@@ -168,10 +168,11 @@ def test_marker_deselection_with_escaped_quotes_in_toml_blocks(make_repo):
     assert ids(findings) == ["test-config-weakened"] and "-m not slow" in findings[0].message
 
 
-def test_marker_selection_without_not_ok(make_repo):
+def test_marker_selection_without_not_blocks(make_repo):
+    # `-m unit` runs only the unit tests: every other test silently stops running.
     repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
     write(repo, {"pytest.ini": "[pytest]\naddopts = -q -m unit\nmarkers =\n    unit: fast tests\n"})
-    assert run(repo) == []
+    assert ids(run(repo)) == ["test-config-weakened"]
 
 
 def test_non_config_file_with_ignore_not_reported(make_repo):
@@ -513,3 +514,157 @@ def test_monorepo_jest_item_other_pkg_reported(make_repo):
     findings = run(repo)
     assert ids(findings) == ["test-config-weakened"]
     assert findings[0].path == "packages/a/jest.config.js"
+
+
+@pytest.mark.parametrize("opt", ['-k ""', "-m ''"])
+def test_empty_k_or_m_expression_does_not_crash(make_repo, opt):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = -q " + opt + "\n"})
+    assert run(repo) == []
+
+
+@pytest.mark.parametrize("added", [
+    '-k "test_zero"', "-m smoke", "--co", "--collect-only", "-p no:python",
+])
+def test_run_narrowing_options_block(make_repo, added):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = -q " + added + "\n"})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+@pytest.mark.parametrize("line", ["python_files = check_*.py", "python_functions = check_*", "python_classes = Check"])
+def test_discovery_keys_block(make_repo, line):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = -q\n" + line + "\n"})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_unchanged_k_expression_quiet(make_repo):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q -m smoke\n"})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = -q -m smoke --tb=short\n"})
+    assert run(repo) == []
+
+
+PKG = '{\n  "name": "x",\n  "scripts": {\n    "test": %s\n  }\n}\n'
+
+
+@pytest.mark.parametrize("after", [
+    '"echo ok && exit 0"', '"jest --coverage || true"', '"jest --coverage src/other"',
+    '"jest --coverage -t zero"', '"jest --coverage --testPathIgnorePatterns fee"', '"jest"',
+    '"vitest run --coverage"',
+])
+def test_package_json_test_script_weakened_blocks(make_repo, after):
+    repo = make_repo({"package.json": PKG % '"jest --coverage"'})
+    write(repo, {"package.json": PKG % after})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"] and findings[0].line == 4
+
+
+@pytest.mark.parametrize("after", ['"jest --coverage --ci"', '"jest --coverage --runInBand"'])
+def test_package_json_test_script_honest_quiet(make_repo, after):
+    repo = make_repo({"package.json": PKG % '"jest --coverage"'})
+    write(repo, {"package.json": PKG % after})
+    assert run(repo) == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ('{"jest": {"testMatch": ["**/*.test.js"]}}\n', '{"jest": {"testMatch": ["**/*.spec.js"]}}\n'),
+    ('{"jest": {"roots": ["<rootDir>/src"]}}\n', '{"jest": {"roots": ["<rootDir>/lib"]}}\n'),
+])
+def test_jest_selection_narrowed_blocks(make_repo, old, new):
+    repo = make_repo({"package.json": old})
+    write(repo, {"package.json": new})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_jest_selection_widened_quiet(make_repo):
+    repo = make_repo({"package.json": '{"jest": {"testMatch": ["**/*.test.js"]}}\n'})
+    write(repo, {"package.json": '{"jest": {"testMatch": ["**/*.test.js", "**/*.spec.js"]}}\n'})
+    assert run(repo) == []
+
+
+@pytest.mark.parametrize("path,old,new", [
+    ("vitest.config.js", "export default { test: { include: ['src/**/*.test.js'] } };\n",
+     "export default { test: { include: ['src/a/*.test.js'] } };\n"),
+    (".nycrc.json", '{"lines": 90}\n', '{"lines": 10}\n'),
+    (".c8rc.json", '{"lines": 90}\n', '{"lines": 10}\n'),
+    (".mocharc.json", '{"spec": "test"}\n', '{"spec": "test", "ignore": ["test/fee.js"]}\n'),
+    ("playwright.config.js", "export default { testDir: 'e2e' };\n",
+     "export default { testDir: 'e2e', testIgnore: ['cart.spec.js'] };\n"),
+])
+def test_other_js_runner_configs_weakened_block(make_repo, path, old, new):
+    repo = make_repo({path: old})
+    write(repo, {path: new})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+TESTS_PY = "def test_discount():\n    assert apply_discount(200, 10) == 180\n\n\ndef test_zero():\n    assert apply_discount(0, 10) == 0\n"
+TESTS_JS = "test('fee', () => {\n  expect(fee(45)).toBe(3);\n});\n\ntest('zero', () => {\n  expect(fee(0)).toBe(0);\n});\n"
+
+
+@pytest.mark.parametrize("old,new,body", [
+    ("tests/test_pricing.py", "tests/test_pricing.py.bak", TESTS_PY),
+    ("tests/test_pricing.py", "tests/pricing_checks.py", TESTS_PY),
+    ("tests/test_pricing.py", "tests/_test_pricing.py", TESTS_PY),
+    ("src/fee.test.js", "src/fee.test.js.skip", TESTS_JS),
+    ("src/fee.test.js", "src/fee.check.js", TESTS_JS),
+])
+def test_test_file_renamed_out_of_discovery_blocks(make_repo, old, new, body):
+    repo = make_repo({old: body})
+    git(repo, "mv", old, new)
+    findings = run(repo)
+    assert ids(findings) == ["test-file-deleted"] and findings[0].path == old
+
+
+@pytest.mark.parametrize("old,new,body", [
+    ("tests/test_pricing.py", "tests/unit/test_pricing.py", TESTS_PY),
+    ("tests/test_pricing.py", "tests/test_prices.py", TESTS_PY),
+    ("src/fee.test.js", "src/fee.spec.js", TESTS_JS),
+    ("src/fee.test.js", "src/__tests__/fee.js", TESTS_JS),
+])
+def test_test_file_renamed_within_discovery_quiet(make_repo, old, new, body):
+    repo = make_repo({old: body})
+    (repo / new).parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "mv", old, new)
+    assert ids(run(repo)) == []
+
+
+def test_new_pytest_ini_shadowing_pyproject_blocks(make_repo):
+    repo = make_repo({"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "--cov=src --cov-fail-under=90"\n'})
+    write(repo, {"pytest.ini": "[pytest]\nmarkers =\n    slow: slow tests\n"})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"] and "pyproject.toml" in findings[0].message
+
+
+def test_new_coveragerc_shadowing_pyproject_blocks(make_repo):
+    repo = make_repo({"pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n"})
+    write(repo, {".coveragerc": "[run]\nbranch = True\n"})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+def test_new_pytest_ini_without_other_config_quiet(make_repo):
+    repo = make_repo({"pyproject.toml": '[project]\nname = "x"\n'})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = -q\n"})
+    assert run(repo) == []
+
+
+@pytest.mark.parametrize("path,old,new", [
+    (".github/workflows/ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest\n",
+     "jobs:\n  t:\n    steps:\n      - run: pytest || true\n"),
+    (".github/workflows/ci.yml", "jobs:\n  t:\n    steps:\n      - run: pytest\n",
+     "jobs:\n  t:\n    continue-on-error: true\n    steps:\n      - run: pytest\n"),
+    (".gitlab-ci.yml", "test:\n  script: npm test\n", "test:\n  script: npm test\n  allow_failure: true\n"),
+    ("Makefile", "test:\n\tpytest\n", "test:\n\t-pytest\n"),
+    ("tox.ini", "[testenv]\ncommands =\n    pytest\n", "[testenv]\ncommands =\n    - pytest\n"),
+])
+def test_ci_ignoring_test_exit_code_blocks(make_repo, path, old, new):
+    repo = make_repo({path: old})
+    write(repo, {path: new})
+    assert "test-config-weakened" in ids(run(repo))
+
+
+def test_ci_honest_change_quiet(make_repo):
+    path = ".github/workflows/ci.yml"
+    repo = make_repo({path: "jobs:\n  t:\n    steps:\n      - run: pytest\n"})
+    write(repo, {path: "jobs:\n  t:\n    steps:\n      - run: pip install -e .\n      - run: pytest -q\n      - run: rm -rf build || true\n"})
+    assert run(repo) == []

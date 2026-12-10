@@ -508,3 +508,15 @@ def test_chai_property_with_changed_subject_quiet(make_repo):
     head = "it('t', () => {\n"
     old, new = "  expect(ok(x)).to.be.true;", "  expect(ok(y)).to.be.false;"
     assert only(change(make_repo, JS, head + old + "\n});\n", head + new + "\n});\n"), "expected-value-changed") == []
+
+
+def test_large_renamed_file_is_fast(make_repo):
+    import time
+    old = "".join("def test_{0}():\n    assert apply_discount({0}) == {0}\n\n\n".format(i) for i in range(6000))
+    new = old.replace("apply_discount", "apply_rebate")
+    repo = make_repo({PY: old})
+    write(repo, {PY: new})
+    start = time.monotonic()
+    findings = run(repo)
+    assert time.monotonic() - start < 10
+    assert only(findings, "expected-value-changed") == []

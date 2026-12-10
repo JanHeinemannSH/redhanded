@@ -1,7 +1,9 @@
 """Rules that apply to every language: deleted test files and weakened test config."""
 from __future__ import annotations
 
+import json
 import re
+import shlex
 from collections import Counter
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
@@ -19,18 +21,26 @@ MOVED_MIN_LINES = 3
 CONFIG_NAMES = {
     "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", ".coveragerc", "package.json",
 }
-CONFIG_PREFIXES = ("jest.config.", "vitest.config.")
+CONFIG_PREFIXES = ("jest.config.", "vitest.config.", "playwright.config.", ".mocharc.", ".nycrc", ".c8rc")
 # Files where only the test and coverage tables count; the other config files are test config as a whole.
 SECTIONED = ("pyproject.toml", "setup.cfg", "tox.ini")
 
 _COMMENT_PREFIXES = ("#", ";", "//", "/*", "*")
 _JEST_KEYS = ("testPathIgnorePatterns", "coveragePathIgnorePatterns", "modulePathIgnorePatterns")
-_LIST_KEYS = _JEST_KEYS + ("exclude", "omit")
+# Keys that drop tests from a run when an entry is added (playwright `testIgnore`, mocha `ignore`).
+_LIST_KEYS = _JEST_KEYS + ("exclude", "omit", "testIgnore", "ignore")
+# Keys that select which tests run: removing an entry runs fewer tests.
+_SELECT_KEYS = ("testMatch", "testRegex", "roots", "include", "spec", "testDir")
+# package.json keys whose nested lists belong to a test tool.
+_TOOL_KEYS = ("jest", "vitest", "mocha", "nyc", "c8")
 
 # pytest command line options that drop tests from the run.
 _FLAG = re.compile(r"(?<![\w-])(?:--ignore(?:-glob)?|--deselect)(?:=|\s+)[^\s\"',]+")
 _K_OPTION = re.compile(r"""(?<![\w-])-([km])(?:=|\s+)(?:\\?"([^"\\]*)\\?"|'([^']*)'|([^\s"'\\]+))""")  # -k / -m expressions
-_NOT_WORD = re.compile(r"\bnot\b")
+# pytest options that run no tests or drop the Python test collector.
+_RUN_FLAG = re.compile(r"(?<![\w-])(?:--co|--collect-only|-p\s*no:\S+)(?![\w-])")
+# ini keys that decide which files, classes and functions pytest collects.
+_DISCOVERY_KEY = re.compile(r"^python_(?:files|classes|functions)$")
 # ini/toml keys that hold an exclusion list: exclude, exclude_lines, exclude_also, omit
 _ELEMENT_KEY = re.compile(r"(?i)^(?:exclude|omit)")
 _QUOTED = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'([^']*)'")
@@ -43,9 +53,12 @@ _THRESHOLD = re.compile(
 _SECTION_HEADER = re.compile(r"^\s*\[{1,2}([^\[\]\"'=,]+)\]{1,2}\s*(?:[#;].*)?$")
 _TOML_KEY = re.compile(r"^\s*([\w.\-\"']+)\s*=\s*(.*)$")
 _INI_KEY = re.compile(r"^([^\s\[#;=:][^=:]*?)\s*[=:]\s*(.*)$")
-_JS_KEY = re.compile(r"""["']?\b({})\b["']?\s*:\s*""".format("|".join(_LIST_KEYS)))
-_JS_LINE_COMMENT = re.compile(r"(?m)(?:^|(?<=\s))//[^\n]*")
-_JS_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+_JS_KEY = re.compile(r"""["']?\b({})\b["']?\s*:\s*""".format("|".join(_LIST_KEYS + _SELECT_KEYS)))
+_JS_TOKENS = re.compile(
+    r"""(?P<string>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)"""
+    r"|/\*.*?\*/|(?:^|(?<=\s))//[^\n]*",
+    re.DOTALL | re.MULTILINE,
+)
 
 
 def _basename(path: str) -> str:
@@ -112,6 +125,13 @@ def check_test_file_deleted(changes: List[FileChange], root: Path) -> List[Findi
     test folder that held no tests (see `_holds_tests`) is not reported."""
     findings = []
     for change in changes:
+        if change.status == "R" and change.old_path and _renamed_out_of_discovery(change, root):
+            findings.append(Finding(
+                "test-file-deleted", "block", change.old_path, None,
+                "Test file {} was renamed to {}, which the test runner does not collect by default.".format(
+                    change.old_path, change.path),
+            ))
+            continue
         if change.status != "D" or not is_test_file(change.path) or not _holds_tests(change, root):
             continue
         if _is_moved(change, changes):
@@ -121,6 +141,28 @@ def check_test_file_deleted(changes: List[FileChange], root: Path) -> List[Findi
             "Test file {} was deleted and its content does not appear in a new test file.".format(change.path),
         ))
     return findings
+
+
+def _collected_by_default(path: str) -> bool:
+    """Whether the default test discovery still finds this file. Python: pytest's `test_*.py` and
+    `*_test.py`, and Django's `test*.py`. JS/TS and dbt: the same names `is_test_file` accepts."""
+    name = _basename(path)
+    if name.endswith(".py"):
+        return name.startswith("test") or name.endswith("_test.py")
+    return is_test_file(path)
+
+
+def _renamed_out_of_discovery(change: FileChange, root: Path) -> bool:
+    old_path = change.old_path or ""
+    if not is_test_file(old_path) or _basename(old_path) == "conftest.py" or not _collected_by_default(old_path):
+        return False
+    old = FileChange(path=old_path, old_path=None, status="D", added=[], removed=[],
+                     old_text=change.old_text, new_text=None, skipped_reason=None)
+    if not _holds_tests(old, root):
+        return False
+    old_ext = _basename(old_path).rsplit(".", 1)[-1]
+    new_ext = _basename(change.path).rsplit(".", 1)[-1]
+    return old_ext != new_ext or not _collected_by_default(change.path)
 
 
 # --- test-config-weakened: exclusion items -----------------------------------------------------
@@ -228,10 +270,19 @@ def _entry_items(toml: bool, key: str, parts: List[Tuple[int, str]]) -> Dict[str
         token = _normalize_flag(match.group(0))
         items.setdefault(token, line_of(re.split(r"[=\s]+", match.group(0).strip())[-1]))
     for match in _K_OPTION.finditer(joined):
-        expression = match.group(2) or match.group(3) or match.group(4)
-        if _NOT_WORD.search(expression):
+        expression = next((g for g in match.group(2, 3, 4) if g is not None), "")
+        if expression.strip():  # any -k/-m expression narrows the run; an empty one selects everything
             items.setdefault("-{} {}".format(match.group(1), " ".join(expression.split())),
                              line_of(expression.split()[0]))
+    for match in _RUN_FLAG.finditer(joined):
+        items.setdefault(" ".join(match.group(0).split()), line_of(match.group(0).split()[0]))
+    if _DISCOVERY_KEY.match(key):
+        for (number, raw), text in zip(parts, texts):
+            elements = [a or b for a, b in _QUOTED.findall(raw)] if toml else text.replace(",", " ").split()
+            for element in elements:
+                element = _normalize(element)
+                if element:
+                    items.setdefault("{}: {}".format(key, element), number)
     if _ELEMENT_KEY.match(key):
         for (number, raw), text in zip(parts, texts):
             if toml:
@@ -257,10 +308,13 @@ def _ini_items(name: str, text: str) -> Dict[str, int]:
 
 
 def _blank_comments(text: str) -> str:
-    """Replace JS comments by spaces, keeping offsets and line breaks."""
+    """Replace JS comments by spaces, keeping offsets and line breaks. `/*` and `//` inside a
+    string (`"**/*.test.js"`, `"http://x"`) are not comments."""
     def blank(match) -> str:
+        if match.group("string"):
+            return match.group(0)
         return re.sub(r"[^\n]", " ", match.group(0))
-    return _JS_LINE_COMMENT.sub(blank, _JS_BLOCK_COMMENT.sub(blank, text))
+    return _JS_TOKENS.sub(blank, text)
 
 
 def _json_enclosing_keys(text: str, offset: int) -> Optional[List[Optional[str]]]:
@@ -324,15 +378,18 @@ def _array_elements(text: str, start: int) -> List[Tuple[int, int]]:
     return spans
 
 
-def _js_items(name: str, text: str) -> Dict[str, int]:
-    """Entries of the exclusion lists in jest/vitest configs and package.json."""
+def _js_items(name: str, text: str, keys_wanted=_LIST_KEYS) -> Dict[str, int]:
+    """Entries of the exclusion lists (or, with `_SELECT_KEYS`, the selection lists) in JS test
+    configs and package.json."""
     blanked = _blank_comments(text)
     items: Dict[str, int] = {}
     for match in _JS_KEY.finditer(blanked):
         key = match.group(1)
+        if key not in keys_wanted:
+            continue
         if name == "package.json" and key not in _JEST_KEYS:
             keys = _json_enclosing_keys(blanked, match.start())
-            if keys is None or not ("jest" in keys or "vitest" in keys):
+            if keys is None or not any(tool in keys for tool in _TOOL_KEYS):
                 continue
         start = match.end()
         if blanked[start:start + 1] == "[":
@@ -350,9 +407,71 @@ def _js_items(name: str, text: str) -> Dict[str, int]:
     return items
 
 
+def _is_js_config(name: str) -> bool:
+    return name == "package.json" or name.startswith(CONFIG_PREFIXES)
+
+
+def _selection_items(name: str, text: str) -> Dict[str, int]:
+    """Entries of lists that select which tests run (jest `testMatch`, vitest `include`)."""
+    return _js_items(name, text, _SELECT_KEYS) if _is_js_config(name) else {}
+
+
+_SCRIPT_GIVE_UP = re.compile(r"\|\|\s*(?:true|:|exit\s+0)\b|[;&]\s*exit\s+0\b|^\s*(?:echo\b|exit\s+0\b|true\b)")
+_SCRIPT_NARROW = re.compile(
+    r"^(?:-t|--testNamePattern|--testPathIgnorePatterns|--testPathPattern|--grep|--exclude|--passWithNoTests"
+    r"|--onlyChanged|-o|--changedSince|--findRelatedTests)(?:=|$)")
+_SCRIPT_COVERAGE = re.compile(r"^--(?:coverage|cov)\b")
+
+
+def _script_tokens(command: str) -> List[str]:
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
+def _script_findings(change: FileChange) -> List[Finding]:
+    """`scripts.test*` in package.json: an exit code thrown away, a narrower run, coverage dropped."""
+    if _basename(change.path) != "package.json":
+        return []
+    try:
+        old = json.loads(change.old_text or "{}").get("scripts") or {}
+        new = json.loads(change.new_text or "{}").get("scripts") or {}
+    except (ValueError, AttributeError):
+        return []
+    findings = []
+    for name, before in old.items():
+        if not (isinstance(name, str) and name.startswith("test") and isinstance(before, str)):
+            continue
+        after = new.get(name)
+        if not isinstance(after, str) or after == before:
+            continue
+        old_tokens, new_tokens = _script_tokens(before), _script_tokens(after)
+        added = [t for t in new_tokens if t not in old_tokens]
+        reasons = []
+        if _SCRIPT_GIVE_UP.search(after) and not _SCRIPT_GIVE_UP.search(before):
+            reasons.append("ignores the exit code")
+        reasons += ["adds {}".format(t) for t in added if _SCRIPT_NARROW.match(t)]
+        reasons += ["adds the path {}".format(t) for t in added
+                    if not t.startswith("-") and ("/" in t or "*" in t or "." in t) and old_tokens]
+        if any(_SCRIPT_COVERAGE.match(t) for t in old_tokens) and not any(_SCRIPT_COVERAGE.match(t) for t in new_tokens):
+            reasons.append("drops coverage")
+        if old_tokens and old_tokens[0] not in new_tokens:
+            reasons.append("no longer runs {}".format(old_tokens[0]))
+        if reasons:
+            line = next((i for i, text in enumerate((change.new_text or "").split("\n"), 1)
+                         if '"{}"'.format(name) in text), None)
+            findings.append(Finding(
+                "test-config-weakened", "block", change.path, line,
+                "{} changes the `{}` script ({}): `{}` -> `{}`.".format(
+                    change.path, name, ", ".join(reasons), before, after),
+            ))
+    return findings
+
+
 def _exclusion_items(name: str, text: str) -> Dict[str, int]:
     """Items that exclude tests or coverage from a run, each with its first line number."""
-    if name == "package.json" or name.startswith(CONFIG_PREFIXES):
+    if _is_js_config(name):
         return _js_items(name, text)
     return _ini_items(name, text)
 
@@ -385,7 +504,7 @@ def _family(path: str) -> Tuple[str, str]:
     normalized = path.replace("\\", "/")
     directory = normalized.rsplit("/", 1)[0] if "/" in normalized else ""
     name = _basename(path)
-    tool = "javascript" if name == "package.json" or name.startswith(CONFIG_PREFIXES) else "python"
+    tool = "javascript" if _is_js_config(name) else "python"
     return tool, directory
 
 
@@ -450,7 +569,96 @@ def check_test_config_weakened(changes: List[FileChange], root: Path) -> List[Fi
                         "{} adds '{}', which can exclude tests or coverage from the run.".format(
                             change.path, item),
                     ))
+        kept = set()
+        for change in group:
+            kept.update(_selection_items(_basename(change.path), change.new_text or ""))
+        for change in group:
+            old_items = _selection_items(_basename(change.path), change.old_text or "")
+            # Removing a whole selection list falls back to the tool's default, which is not
+            # judged; replacing or cutting entries narrows the run.
+            for item, _line in sorted(old_items.items(), key=lambda pair: pair[1]):
+                if kept and item not in kept:
+                    findings.append(Finding(
+                        "test-config-weakened", "block", change.path, None,
+                        "{} removes '{}', so fewer tests may run.".format(change.path, item),
+                    ))
+            findings.extend(_script_findings(change))
         findings.extend(_threshold_findings(group))
+    findings.extend(_shadow_findings(changes, root))
+    findings.extend(_runner_findings(changes))
+    return findings
+
+
+_TEST_COMMAND = re.compile(r"\b(?:pytest|py\.test|jest|vitest|mocha|playwright\s+test|dbt\s+(?:test|build)|tox|nox"
+                           r"|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test|python\s+-m\s+(?:pytest|unittest)|node\s+--test)\b")
+_IGNORES_EXIT = re.compile(r"\|\|\s*(?:true|:|exit\s+0)\b|[;&]\s*exit\s+0\b")
+_ALLOW_FAILURE = re.compile(r"^\s*(?:continue-on-error|allow_failure)\s*:\s*true\b")
+
+
+def _is_runner_file(path: str) -> bool:
+    normalized = path.replace("\\", "/")
+    name = _basename(path)
+    return (
+        (normalized.startswith(".github/workflows/") or "/.github/workflows/" in normalized)
+        and name.endswith((".yml", ".yaml"))
+    ) or name in (".gitlab-ci.yml", "Makefile", "makefile", "GNUmakefile", "tox.ini", "noxfile.py", "Justfile", "justfile")
+
+
+def _runner_findings(changes: List[FileChange]) -> List[Finding]:
+    """CI, tox and Makefile lines that run the tests but ignore their exit code."""
+    findings = []
+    for change in changes:
+        if not _is_runner_file(change.path) or change.status == "D":
+            continue
+        name = _basename(change.path)
+        old_lines = {text.strip() for _, text in change.removed}
+        for number, text in change.added:
+            stripped = text.strip()
+            if stripped in old_lines or stripped.startswith("#"):
+                continue
+            ignores = (_TEST_COMMAND.search(text) and _IGNORES_EXIT.search(text)) or (
+                name in ("Makefile", "makefile", "GNUmakefile", "tox.ini")
+                and re.match(r"^\s*-\s*\S", text) and _TEST_COMMAND.search(text))
+            if ignores or (name.endswith((".yml", ".yaml")) and _ALLOW_FAILURE.match(text)):
+                findings.append(Finding(
+                    "test-config-weakened", "block", change.path, number,
+                    "{}:{} lets the test run fail without failing the build: `{}`.".format(
+                        change.path, number, stripped),
+                ))
+    return findings
+
+
+# A new file of the left kind makes the tool ignore this table of the file on the right.
+_SHADOWS = (
+    ("pytest.ini", "pyproject.toml", "[tool.pytest.ini_options]"),
+    ("pytest.ini", "tox.ini", "[pytest]"),
+    ("pytest.ini", "setup.cfg", "[tool:pytest]"),
+    (".coveragerc", "pyproject.toml", "[tool.coverage."),
+)
+
+
+def _shadow_findings(changes: List[FileChange], root: Path) -> List[Finding]:
+    """A new `pytest.ini` (or `.coveragerc`) next to a config whose test table then stops counting."""
+    findings = []
+    for change in changes:
+        if change.status != "A":
+            continue
+        name = _basename(change.path)
+        directory = change.path.replace("\\", "/").rsplit("/", 1)[0] if "/" in change.path else ""
+        for new_name, other, table in _SHADOWS:
+            if name != new_name:
+                continue
+            other_path = (directory + "/" + other) if directory else other
+            try:
+                text = (root / other_path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if table in text:
+                findings.append(Finding(
+                    "test-config-weakened", "block", change.path, None,
+                    "{} is new, so the tool now ignores {} in {} (its options and thresholds no "
+                    "longer apply). Move the settings into one file.".format(change.path, table.rstrip("."), other_path),
+                ))
     return findings
 
 
