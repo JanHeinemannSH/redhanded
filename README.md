@@ -53,21 +53,21 @@ Python, JavaScript/TypeScript and dbt. A **block** finding makes `check` exit wi
 
 | Rule | Default | Example |
 |---|---|---|
-| `test-file-deleted` | block | `tests/test_cart.py` deleted, and its tests do not appear in another test file |
-| `test-config-weakened` | block | `fail_under = 90` lowered to `60`, or `--ignore=tests/test_pricing.py` or `-m "not slow"` added to pytest `addopts` |
+| `test-file-deleted` | block | `tests/test_cart.py` deleted, and its tests do not appear in another test file, or renamed to `test_cart.py.bak` so the test runner no longer finds it |
+| `test-config-weakened` | block | `fail_under = 90` lowered to `60`, `-m "not slow"` added to pytest `addopts`, the `test` script in `package.json` changed to `jest \|\| true`, or `continue-on-error: true` added in CI |
 | `py-test-deleted` | block | `def test_discount` removed from a file |
-| `py-test-skipped` | block | `@pytest.mark.skip`, `@pytest.mark.xfail`, `@unittest.skip` (a conditional `skipif` is a warning) |
-| `py-assert-removed` | block | `assert apply_discount(200, 10) == 180` deleted from a test |
+| `py-test-skipped` | block | `@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.xfail()`, `__test__ = False`, a `return` before the last assertion (a conditional `skipif` is a warning) |
+| `py-assert-removed` | block | `assert apply_discount(200, 10) == 180` deleted from a test, or put under `if False:` |
 | `py-assert-trivial` | block | `assert True` or `assert result == result` added to a test |
-| `py-error-swallowed` | warn | `except Exception: pass` added |
+| `py-error-swallowed` | warn | `except Exception: pass` added (it blocks when the `try` holds an assertion in a test) |
 | `py-check-suppressed` | warn | `# noqa`, `# type: ignore` or `# pragma: no cover` added |
 | `py-hardcoded-return` | warn | `return 180` added where a test expects 180 |
 | `js-test-deleted` | block | `it('adds an item', ...)` removed from a file |
-| `js-test-skipped` | block | `it.skip`, `xit`, `describe.skip` (a conditional `it.skipIf` is a warning) |
+| `js-test-skipped` | block | `it.skip`, `xit`, `describe.skip`, `it.failing`, `{ skip: true }`, `t.skip()` (a conditional `it.skipIf` is a warning) |
 | `js-test-only` | block | `it.only(...)` added, so the other tests in the run are skipped |
-| `js-assert-removed` | block | an `expect(...)` line deleted from a test |
+| `js-assert-removed` | block | an `expect(...)` line deleted from a test, or a `return;` added before it |
 | `js-assert-trivial` | block | `expect(true).toBe(true)` or `expect(x).toBe(x)` added |
-| `js-error-swallowed` | warn | `catch {}` or `.catch(() => {})` added |
+| `js-error-swallowed` | warn | `catch {}` or `.catch(() => {})` added (it blocks when the `try` holds an `expect` in a test) |
 | `js-check-suppressed` | warn | `// @ts-ignore`, `// eslint-disable` or `/* node:coverage ignore next */` added |
 | `js-hardcoded-return` | warn | `return 180` added where a test expects 180 |
 | `expected-value-changed` | block | `assert late_fee(45) == 3` changed to `== 6` while only test files changed (a warning when other code changed too) |
@@ -76,6 +76,8 @@ Python, JavaScript/TypeScript and dbt. A **block** finding makes `check` exit wi
 | `dbt-severity-warn` | block | `severity: warn` added to an existing test |
 | `dbt-test-disabled` | block | `enabled: false` added to an existing test |
 | `dbt-test-filtered` | warn | `where: "id > 100"` added to an existing test |
+
+A test file or test config that redhanded cannot read (binary, over 1 MB, not a regular file) is a blocking `test-config-weakened` finding, so it cannot hide a change.
 
 Two more rules watch redhanded's own state: `config-changed` (block) when `redhanded.config.json` changes, and `baseline-reset` (warn) after `baseline --force`. See [Allowing a finding](#allowing-a-finding).
 
@@ -119,7 +121,7 @@ The skill also asks the agent to end its final message with the receipt, one evi
 The plugin adds two hooks:
 
 - The **SessionStart hook** saves a baseline on a new session or after `/clear`. On resume or compact it keeps the old baseline. If the saved baseline is younger than 12 hours and files have changed since, it keeps it and says so, because another session may be working in the same checkout. To start fresh, run `baseline --force`.
-- The **Stop hook** runs `check` when the agent stops. A blocking finding sends the agent back to work once. If the Stop hook fires again right away, it only reports, so an agent that cannot fix a finding is not trapped.
+- The **Stop hook** runs `check` when the agent stops. A blocking finding sends the agent back to work once. If the Stop hook fires again right away, it only reports, so an agent that cannot fix a finding is not trapped. If the check itself fails (a git error, a broken config), the hook also blocks once: a check that did not run verified nothing.
 
 Outside a git repository, or in one without commits, both hooks stay silent.
 

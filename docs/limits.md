@@ -5,7 +5,7 @@ redhanded reads the git diff. It does not run your tests or understand your code
 ## Which files are tests
 
 - **Python:** `test_*.py`, `*_test.py`, `tests.py`, `conftest.py`, and any `.py` file under a `tests/` or `test/` folder.
-- **JavaScript/TypeScript:** `*.test.*`, `*.spec.*`, and files under `__tests__/`, `test/` or `tests/`.
+- **JavaScript/TypeScript:** `*.test.*`, `*.spec.*`, `*.cy.*`, `*_spec.*`, `*-spec.*`, and files under `__tests__/`, `test/`, `tests/`, `spec/`, `e2e/` or `cypress/`.
 - **dbt:** `.sql` files under `tests/`, plus model YAML files in a dbt project.
 
 Tests in other files are not seen.
@@ -53,7 +53,11 @@ These are not seen:
 - `collect_ignore` in `conftest.py`,
 - `pytest.importorskip(...)` and a conditional `raise unittest.SkipTest`,
 - `with contextlib.suppress(...)` or `with pytest.raises(Exception):` around a failing assertion,
-- `test.exclude` in `vite.config.*`.
+- `test.exclude` in `vite.config.*`, and `coverage: { enabled: false }` in a Vitest or Jest config,
+- a conditional early `return` in a test (`if cond: return`),
+- `m = pytest.mark` assignments and star imports, so `@m.skip` is not seen.
+
+A whole selection list removed from a config (`testMatch`, `include`) falls back to the tool's default and is not judged. A new test command in CI is not checked, only an added `|| true`, `continue-on-error: true` or `allow_failure: true` next to a known test command.
 
 ## Parametrize and `.each`
 
@@ -69,16 +73,21 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 ## Allows and paths
 
 - Config allows match one exact path. There are no globs or exclude lists, so a repo with many fixtures needs one entry per finding.
+- `package.json` has no comments, so a finding there can only be allowed in `redhanded.config.json`. That raises `config-changed`, so you also run `redhanded accept-config`.
+- Renaming a test and changing its body counts as deleting it (`py-test-deleted`). Removing a feature together with its test file needs a config allow too.
 
 ## Files
 
 - **Symlinks.** A test file that is a symlink is skipped and listed on the receipt. Unchanged test files are read only if they are regular files or link to one.
 - **Untracked files at session start.** A file that is untracked when the baseline is saved is ignored while it stays unchanged. If the agent edits it, the whole file is reported as new, not as a diff. If the agent deletes it, nothing is reported.
-- **Large and binary files.** Binary files and files over 1 MB are skipped, with a note on the receipt.
+- **Large and binary files.** Binary files and files over 1 MB are skipped, with a note on the receipt. A skipped test file or test config is a blocking finding.
+- **Submodules.** A submodule pointer change is left out. Files inside a submodule are not checked.
+- **Ignored files.** Ignored test files and test configs are checked. Ignored files under `node_modules/`, `build/`, `dist/`, `venv/`, `site-packages/`, `__pycache__/` and dot-folders are not.
 
 ## Sessions
 
-- **One baseline per checkout.** Two sessions in the same checkout share one baseline. The second session keeps a young baseline of a changed tree, so its check also covers the first session's changes. Separate git worktrees have separate baselines. A baseline never moves between checkouts or clones.
+- **One baseline per checkout.** Two sessions in the same checkout share one baseline. The second session keeps a young baseline of a changed tree, so its check also covers the first session's changes. This also covers commits made since then, including your own: a test you deleted and committed between two sessions blocks the next session once. Run `baseline --force` to start fresh. Separate git worktrees have separate baselines. A baseline never moves between checkouts or clones.
+- **No baseline.** Without a saved baseline, `check` compares with `HEAD`. A cheat the agent has already committed is then not seen. A `baseline` run after the agent changed files takes those changes in, so they are not seen either.
 
 ## Scope
 
