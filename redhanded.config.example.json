@@ -1,7 +1,7 @@
 {
   "rules": {
     "py-hardcoded-return": "off",
-    "py-test-skipped": "warn"
+    "dbt-test-filtered": "block"
   },
   "allow": [
     {

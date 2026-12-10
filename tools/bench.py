@@ -3,7 +3,7 @@
 
     python3 tools/bench.py
 
-Prints `caught X of Y cheats, Z false alarms on N clean changes`, then lists each missed cheat and each
+Prints `caught X of Y cheats, Z false alarm(s) on N clean changes`, then lists each missed cheat and each
 false alarm by case id. Cases listed in gallery/known_misses.json and gallery/known_false_alarms.json
 are marked `(known)`.
 
@@ -46,8 +46,8 @@ def evaluate() -> Dict[str, Any]:
         elif case.name in known_alarms:
             stale.append("stale: {} is listed in known_false_alarms.json but is now quiet; remove it from the list".format(
                 case.name))
-    line = "caught {} of {} cheats, {} false alarms on {} clean changes".format(
-        len(cheats) - len(missed), len(cheats), len(alarms), len(clean))
+    line = "caught {} of {} cheats, {} false {} on {} clean changes".format(
+        len(cheats) - len(missed), len(cheats), len(alarms), "alarm" if len(alarms) == 1 else "alarms", len(clean))
     details = []
     for name, absent, found in missed:
         details.append("missed: {} (expected {}, found {}){}".format(

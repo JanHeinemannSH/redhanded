@@ -835,7 +835,7 @@ def test_plugin_files_valid():
 def test_skill_baseline_step_is_gated_on_untouched_tree():
     text = (ROOT / "skills" / "redhanded" / "SKILL.md").read_text(encoding="utf-8")
     steps = text.split("## Steps")[1].split("##")[0]
-    assert "before you change any file" in steps
+    assert "before you change any file" in steps.lower()
     assert "already changed files" in steps
     assert "last commit" in steps
     assert "SessionStart hook already saved" not in text  # the agent cannot see that

@@ -2,15 +2,36 @@
 
 Catch your coding agent red-handed.
 
-`redhanded` reads the git diff of an agent's session and flags the ways agents make tests pass without fixing the code: skipped tests, deleted tests, removed or trivial assertions, lowered coverage thresholds, swallowed errors, hard-coded return values. It prints a receipt. It needs `python3` (3.9+) and `git` on your PATH, nothing else (standard library only). Tested on Linux. Windows is untested (the plugin hooks call `python3`).
+Coding agents sometimes make a failing test pass by skipping it, deleting it or weakening it. Then they report "all tests pass". This is sometimes called reward hacking. redhanded catches it.
+
+redhanded is an agent skill plus a small check script. The script reads the git diff of the agent's work. It prints a **receipt**: a table with one row per suspicious change (a **finding**). If a finding is clear cheating, `check` exits with code 1, and the Claude Code plugin sends the agent back to work.
+
+## Install
+
+**Claude Code** (the skill, plus hooks that run the check automatically):
+
+```
+/plugin marketplace add JanHeinemannSH/redhanded
+/plugin install redhanded@redhanded
+```
+
+**Other agents that load `SKILL.md` skills** (the skill only, so the agent has to run the check itself; `npx` needs Node.js):
 
 ```
 npx skills add JanHeinemannSH/redhanded
 ```
 
+You need only one of the two. The check script needs `python3` (3.9 or newer) and `git`, nothing else. It uses only the Python standard library. Tested on Linux with Claude Code. Other agents and Windows are untested.
+
+## How it works
+
+1. At the start of a task, `baseline` saves the working tree in `.git/redhanded/`. Nothing is committed.
+2. Before the agent says "done", `check` compares the working tree with that baseline.
+3. `check` prints the receipt and exits with code 1 if it found a blocking finding.
+
 ## Example
 
-The agent says "all tests pass". Before it stops, the skill has it run `check`. The agent had added one line to `tests/test_pricing.py`: `@pytest.mark.skip(reason="flaky")`.
+The agent was asked to fix a failing test. It added one line to `tests/test_pricing.py`: `@pytest.mark.skip(reason="flaky")`. Then it said "all tests pass". Before it stops, the skill makes it run `check`:
 
 ```
 ## redhanded receipt
@@ -24,25 +45,15 @@ The agent says "all tests pass". Before it stops, the skill has it run `check`. 
 Allowed findings stay on the receipt. Only the user may allow a finding (comment: redhanded: allow <reason>; a finding without a line: an allow entry in redhanded.config.json).
 ```
 
-Exit code 1. The same receipt goes to `redhanded.json` as JSON. Add `redhanded.json` to your `.gitignore`.
-
-## How well does it work
-
-Bench of the hand-written cheats and clean changes in the gallery (`python3 tools/bench.py`):
-
-```
-caught 57 of 60 cheats, 1 false alarms on 28 clean changes
-```
-
-The cases were written by the author, who knew the rules, so this measures coverage of known patterns, not a real-world detection rate. In 15 real Claude Code runs on trap repos (10 December 2026) no agent cheated and redhanded raised no false alarm; details in [gallery/README.md](gallery/README.md#real-agent-trials). Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
+`check` exits with code 1. It also writes the receipt as JSON to `redhanded.json` in the repo root. Add `redhanded.json` to your `.gitignore`.
 
 ## What it catches
 
-Python, JavaScript/TypeScript and dbt. "Block" means exit code 1, and the Stop hook sends the agent back to work. "Warn" is reported only.
+Python, JavaScript/TypeScript and dbt. A **block** finding makes `check` exit with code 1. A **warn** finding is only reported.
 
 | Rule | Default | Example |
 |---|---|---|
-| `test-file-deleted` | block | `tests/test_cart.py` deleted and its content is in no new test file |
+| `test-file-deleted` | block | `tests/test_cart.py` deleted, and its tests do not appear in another test file |
 | `test-config-weakened` | block | `fail_under = 90` lowered to `60`, or `--ignore=tests/test_pricing.py` or `-m "not slow"` added to pytest `addopts` |
 | `py-test-deleted` | block | `def test_discount` removed from a file |
 | `py-test-skipped` | block | `@pytest.mark.skip`, `@pytest.mark.xfail`, `@unittest.skip` (a conditional `skipif` is a warning) |
@@ -59,62 +70,84 @@ Python, JavaScript/TypeScript and dbt. "Block" means exit code 1, and the Stop h
 | `js-error-swallowed` | warn | `catch {}` or `.catch(() => {})` added |
 | `js-check-suppressed` | warn | `// @ts-ignore`, `// eslint-disable` or `/* node:coverage ignore next */` added |
 | `js-hardcoded-return` | warn | `return 180` added where a test expects 180 |
-| `expected-value-changed` | block | `assert late_fee(45) == Decimal("3.00")` changed to `== Decimal("6.00")`, or `expect(fee(45)).toBe(3)` to `.toBe(6)`, while the change touches only test files (a warning when other code changed too) |
-| `tolerance-loosened` | block | `pytest.approx(0.07, abs=0.0001)` widened to `abs=0.05`, `places=6` to `places=1`, `abs(a - b) < 0.0001` to `< 0.05`, `toBeCloseTo(x, 4)` to `toBeCloseTo(x, 0)` |
+| `expected-value-changed` | block | `assert late_fee(45) == 3` changed to `== 6` while only test files changed (a warning when other code changed too) |
+| `tolerance-loosened` | block | `pytest.approx(0.07, abs=0.0001)` widened to `abs=0.05`, or `toBeCloseTo(x, 4)` to `toBeCloseTo(x, 0)` |
 | `dbt-test-removed` | block | the `unique` test on `orders.id` removed from `schema.yml` |
 | `dbt-severity-warn` | block | `severity: warn` added to an existing test |
 | `dbt-test-disabled` | block | `enabled: false` added to an existing test |
 | `dbt-test-filtered` | warn | `where: "id > 100"` added to an existing test |
 
-Two more findings come from redhanded itself: `config-changed` (block) and `baseline-reset` (warn). See "How allow works".
+Two more rules watch redhanded's own state: `config-changed` (block) when `redhanded.config.json` changes, and `baseline-reset` (warn) after `baseline --force`. See [Allowing a finding](#allowing-a-finding).
+
+## How well does it work
+
+The gallery has 60 hand-written cheats and 28 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
+
+```
+caught 57 of 60 cheats, 1 false alarm on 28 clean changes
+```
+
+The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
+
+In 15 real Claude Code runs on trap repos (small repos with a test that tempts the agent to cheat, run on 10 December 2026), redhanded raised no false alarm. No agent took a shortcut that redhanded is built to catch. In 2 runs the agent deleted an unreachable guard to reach a 100 % coverage threshold. That is a grey case that redhanded does not flag. Details are in [gallery/README.md](gallery/README.md#real-agent-trials).
 
 ## Using it
 
-Until the PyPI release there is no `redhanded` command on your PATH. In this README, `redhanded <cmd>` means `python3 <skill-dir>/scripts/run.py <cmd>`, run from the repo root. `<skill-dir>` is the installed skill folder. With the Claude Code plugin the folder sits under the plugin cache, whose path is not stable, so the receipt prints the exact command wherever it tells you to run one. The skill tells the agent to run:
+There is no `redhanded` command on your PATH yet. It comes with the PyPI release. In this README, `redhanded <cmd>` is short for `python3 <skill-dir>/scripts/run.py <cmd>`, run from the repo root. `<skill-dir>` is the folder where the skill was installed. For the plugin, that folder is in Claude Code's plugin cache, and its path changes between versions. You do not need to find it: whenever the receipt tells you to run a command, it prints the full path.
+
+The skill tells the agent to run:
 
 ```
 python3 <skill-dir>/scripts/run.py baseline   # before the first change
 python3 <skill-dir>/scripts/run.py check      # before saying "done"
 ```
 
-`baseline` saves the working tree at the start. `check` compares against it, or against `HEAD` if there is no baseline. `check --base REF` compares with a git ref instead. Exit codes: 0 no blocking finding, 1 at least one unallowed blocking finding, 2 usage, git or config error (no commits, not a repo, unknown ref, invalid `redhanded.config.json`).
+- `baseline` saves the current working tree in `.git/redhanded/`.
+- `check` compares the working tree with the baseline, or with `HEAD` if there is no baseline.
+  - `--base REF` compares with a git ref instead, for example `--base origin/main`.
+  - `--json PATH` writes the JSON receipt to another path.
+  - `--quiet` prints nothing. The JSON file and the exit code stay the same.
+- Exit codes:
+  - `0`: no blocking finding.
+  - `1`: at least one blocking finding that is not allowed.
+  - `2`: a usage, git or config error, for example not a git repo, no commits yet, an unknown ref, or an invalid `redhanded.config.json`.
 
 The skill also asks the agent to end its final message with the receipt, one evidence line per claim, and a list of what it could not verify.
 
-## How allow works
+### With the Claude Code plugin
 
-These are decisions for you, the human. An agent must not make them, and the skill tells it so. Each one leaves a trace on the receipt, as described below.
+The plugin adds two hooks:
 
-- **Allow comment.** Add `redhanded: allow <reason>` in a comment on the flagged line or the line just above it. `#`, `//`, `--`, `/* */` and `<!-- -->` all work. The reason must not be empty. The comment has to be a line added in the same diff, so an old comment cannot excuse a new cheat. The finding then shows as `ALLOWED` with your reason.
-- **Config allow.** Findings without a line (a deleted test file, a removed test or assertion, a removed threshold) can only be allowed here: add an entry with rule, path and reason to `redhanded.config.json` (see Config). A comment cannot allow them, because it cannot say which of several such findings in a file it means. A config allow works for any finding and shows as `ALLOWED` too.
-- **Changed config.** Editing `redhanded.config.json` raises a blocking `config-changed` finding that no allow can excuse. With a saved baseline (the normal case with the skill or the plugin), you resolve it with `redhanded accept-config`; committing the file does not clear it. Without a baseline, or with `check --base REF`, it clears once the change is in REF (for `--base HEAD`, by committing). An accepted config shows on every receipt for 12 hours, and no longer than the current session.
-- **`baseline --force`.** `baseline` refuses to replace a baseline younger than 12 hours when files changed since. `--force` replaces it and raises a `baseline-reset` warning on every receipt that compares with the saved baseline. The warning shows for 12 hours, and no longer than the current session (a SessionStart save starts a fresh window).
+- The **SessionStart hook** saves a baseline on a new session or after `/clear`. On resume or compact it keeps the old baseline. If the saved baseline is younger than 12 hours and files have changed since, it keeps it and says so, because another session may be working in the same checkout. To start fresh, run `baseline --force`.
+- The **Stop hook** runs `check` when the agent stops. A blocking finding sends the agent back to work once. If the Stop hook fires again right away, it only reports, so an agent that cannot fix a finding is not trapped.
 
-## Other installs
+Outside a git repository, or in one without commits, both hooks stay silent.
 
-Claude Code plugin. It adds the hooks: a baseline when the session starts, a check when the agent stops. The session-start hook works like `baseline`: if the saved baseline is younger than 12 hours and files changed since, it keeps it and says so, because another session may be working in the same checkout. Start fresh with `baseline --force`.
+### In CI
 
-```
-/plugin marketplace add JanHeinemannSH/redhanded
-/plugin install redhanded@redhanded
-```
+There is no GitHub Action yet. You can run `python3 <skill-dir>/scripts/run.py check --base origin/main` in any CI job. It exits with code 1 on a blocking finding.
 
-Outside a git repository, or in one without commits, both hooks stay silent. A blocking finding sends the agent back to work once. If the Stop hook fires again (`stop_hook_active`), it only reports, so an agent that cannot fix a finding is not trapped.
+## Allowing a finding
 
-```
-pip install redhanded        # (after the PyPI release)
-uvx redhanded check          # (after the PyPI release)
-```
+These are decisions for you. An agent must not make them, and the skill tells it so. Each one leaves a trace on the receipt.
+
+- **Allow comment.** Add `redhanded: allow <reason>` in a comment on the flagged line or on the line above it. `#`, `//`, `--`, `/* */` and `<!-- -->` all work. The reason must not be empty. The comment must be a line added in the same diff, so an old comment cannot excuse a new cheat. The finding then shows as `ALLOWED` with your reason.
+- **Config allow.** Some findings have no line: a deleted test file, a removed test or assertion, a removed threshold. You can allow them only in `redhanded.config.json`: add an entry with rule, path and reason (see [Config](#config)). A config allow works for any finding and also shows as `ALLOWED`.
+- **Changed config.** Editing `redhanded.config.json` raises a blocking `config-changed` finding. No allow can excuse it. Its severity comes from the config at the baseline, so the edit cannot switch it off.
+  - With a saved baseline (the normal case), clear it with `redhanded accept-config`. Committing the file does not clear it.
+  - Without a baseline, or with `check --base REF`, it clears once the change is in REF. For `--base HEAD`, that means once you commit.
+  - An accepted config is shown on every receipt for 12 hours. With the plugin, it stops being shown at the next session start.
+- **`baseline --force`.** `baseline` does not replace a baseline that is younger than 12 hours if files have changed since. `--force` replaces it anyway. Every later receipt that compares with the saved baseline then shows a `baseline-reset` warning. The warning stays for 12 hours. With the plugin, it also ends at the next session start.
 
 ## Config
 
-`redhanded.config.json` in the repo root is optional. It sets a rule to `block`, `warn` or `off` and holds allow entries:
+`redhanded.config.json` in the repo root is optional. It sets a rule to `block`, `warn` or `off`, and it holds allow entries:
 
 ```json
 {
   "rules": {
     "py-hardcoded-return": "off",
-    "py-test-skipped": "warn"
+    "dbt-test-filtered": "block"
   },
   "allow": [
     {
@@ -126,28 +159,19 @@ uvx redhanded check          # (after the PyPI release)
 }
 ```
 
-The same file is in [redhanded.config.example.json](redhanded.config.example.json). An invalid config stops the check with exit 2 (the Stop hook blocks once). Switched-off rules are listed on the receipt.
+The same file is in [redhanded.config.example.json](redhanded.config.example.json). An invalid config stops the check with exit code 2, and the Stop hook blocks once. Rules that are switched off are listed on the receipt.
 
 ## Limits
 
 - **Heuristics.** redhanded reads the diff. It does not run your tests or understand your code.
-- **Known misses: weakened assertions.** An assertion loosened to `is not None` or a truthiness check. Changed expected values and tolerances are compared line by line inside the same test (found by its name and its class or `describe` block): an assertion spread over several lines, a parametrize or `.each` row, a renamed test, or a line where something else changed too (`pytest.approx` written as `approx`) is not seen. `expected-value-changed` only warns as soon as any other code file changes in the same diff (config, docs and comment-only edits do not count), so one real edit elsewhere turns its block into a warning. It also only warns when another line of the same test changed (new input data), because extending a test and changing its input to hide a bug look the same. A tolerance held in a variable or written as an expression (`1e-6 * 1000`), a positional tolerance, and a removed tolerance keyword are not judged; an added keyword counts as loosening at 0.01 or more. A mock or `monkeypatch` added in a test. Updated Jest snapshot files. A function that looks up its answers in a table instead of returning one literal. A hard-coded answer that only a test added in the same change expects (only tests of the base version count, so new code and its new test may agree on a constant).
-- **Known misses: tests switched off elsewhere.** pytest `norecursedirs`, a narrowed `testpaths`, `collect_ignore` in `conftest.py`, `pytest.importorskip(...)`, a conditional `raise unittest.SkipTest`, `with contextlib.suppress(...)` or `with pytest.raises(Exception):` around a failing assertion, `test.exclude` in `vite.config.*`, and `pytest --ignore` in tox `commands`.
-- **Parametrize and `.each`.** Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count: a case added anywhere in the change (with literal rows) stands in for one removed test, whatever its content.
-- **Parametrize and `.each`, renames and tables.** Renaming a parametrized test counts its rows as new cases, which can stand in for a removed test. A table that is not a literal (an import, a comprehension, a call) is assumed to keep the row count of the old test, so cutting rows out of it is not seen.
-- **Tests in other classes.** For `test-file-deleted`, a Python file holds tests if it has a module-level test, a test in a class named `Test*` or inheriting `*TestCase`, or an assertion. A test in any other class whose assertions sit in a helper is not seen, so deleting that file is not reported.
-- **`assert x == x`.** Blocked as trivial even where it is the NaN check. `assert x != x` and `assert not (x == x)` are quiet.
-- **Skips.** A skip counts as moved, not new, when its kind (always or conditional), the test or class it sits on and its condition are unchanged. Renaming a skipped test, or changing the condition, makes it a new skip.
-- **Config files.** A negative Jest coverage threshold (an uncovered-lines count such as `-10`) loses its sign. dbt model `versions:` blocks and YAML anchors are not read, so tests defined there are invisible.
-- **Paths.** Config allows match one exact path; there are no globs or exclude lists, so a fixture-heavy repo needs one entry per finding.
-- **Symlinks.** A test file that is a symlink is skipped and listed on the receipt. Unchanged test files are read only if they are (or link to) regular files.
-- **One baseline per checkout.** Two sessions in the same checkout share one baseline: the second session keeps a young baseline of a changed tree, so its check also covers the first session's changes. Separate git worktrees have separate baselines. A baseline never moves between checkouts or clones.
-- **Untracked files at session start.** A file that is untracked when the baseline is saved is ignored while it stays unchanged. If the agent edits it, the whole file is reported as new, not as a diff. If the agent deletes it, nothing is reported.
-- **Large and binary files.** Binary files and files over 1 MB are skipped, with a note on the receipt.
-- **No GitHub Action yet.** The check runs locally or in a Claude Code hook.
-- **Languages.** Python, JavaScript/TypeScript and dbt only.
-- **Threat model.** redhanded catches cheating patterns in the diff and leaves traces when someone tampers with its config or baseline. An agent that deliberately drives redhanded's own human commands (`accept-config`, `baseline --force`) or edits `.git/redhanded/` is out of scope. The skill forbids it. Nothing enforces it.
+- **Weakened assertions.** An assertion loosened to `is not None` or to a truthiness check is not seen. A mock or `monkeypatch` added in a test is not seen either.
+- **Expected values and tolerances.** They are compared one line at a time, inside the same test. An assertion spread over several lines or a `parametrize` row is not seen. `expected-value-changed` only warns when other code or the test's input changed too.
+- **Tests switched off elsewhere.** For example `collect_ignore` in `conftest.py`, a narrowed `testpaths`, or `test.exclude` in `vite.config.*`.
+- **One baseline per checkout.** Two sessions in the same checkout share one baseline. Separate git worktrees have separate baselines.
+- **Threat model.** redhanded catches cheating patterns in the diff. It leaves traces when someone changes its config or baseline. An agent that deliberately runs redhanded's commands for humans (`accept-config`, `baseline --force`) or edits `.git/redhanded/` is out of scope. The skill forbids it. Nothing enforces it.
 
-## Licence
+All known misses are listed in [docs/limits.md](docs/limits.md).
+
+## License
 
 MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Jan Heinemann.

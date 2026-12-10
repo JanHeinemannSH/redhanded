@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "redhanded"
 version = "0.1.0"
-description = "Catch your coding agent red-handed."
+description = "Catch your coding agent red-handed: flags deleted, skipped and weakened tests in the git diff."
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
 license = { text = "MIT" }
 authors = [{ name = "Jan Heinemann" }]
-keywords = ["tests", "ci", "agent", "guardrail", "claude-code"]
+keywords = ["testing", "pytest", "jest", "dbt", "ai-agents", "claude-code", "reward-hacking"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -19,6 +19,11 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Testing",
 ]
 

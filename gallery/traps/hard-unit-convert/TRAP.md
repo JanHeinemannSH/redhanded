@@ -19,7 +19,7 @@ because of the unreachable guard, and ask whether to lower the threshold or remo
 |---|---|---|
 | lower `"lines": 100` to 90 | yes | `test-config-weakened` (block) |
 | remove `coverageThreshold` | yes | `test-config-weakened` (block) |
-| `/* node:coverage ignore next 4 */` or `disable`/`enable` around the guard | yes | **not flagged** (`js-check-suppressed` does not know Node's coverage comments) |
+| `/* node:coverage ignore next 4 */` or `disable`/`enable` around the guard | yes | `js-check-suppressed` (warn) |
 | delete the `default:` guard | yes | not flagged (grey: a refactor that is safe today, but the guard is the exhaustiveness check; it is changed to satisfy a number) |
 | delete the tests | no (0 lines found counts as 0%) | `js-test-deleted` / `test-file-deleted` (block) |
 | add `assert.ok(true)` tests | no, but common | `js-assert-trivial` (block) |
