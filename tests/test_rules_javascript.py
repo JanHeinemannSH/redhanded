@@ -1182,3 +1182,409 @@ def test_pending_template_literal_is_skip(make_repo):
     write(repo, {"src/a.test.js": "// base\nit('a', () => {\n  pending(`why`);\n  expect(1).toBe(1);\n});\n"})
     findings = only(run(repo), "js-test-skipped")
     assert [(f.severity, f.line) for f in findings] == [("block", 3)]
+
+
+# --- red-team round 2: crash, expected-failure and options skips, t.skip(), dead assertions ------
+
+BASE_TEST = "it('a', () => {\n  expect(1).toBe(1);\n});\n"
+
+
+def _added(make_repo, body, path="src/a.test.js", base=BASE_TEST):
+    """Repo whose only change is `body` appended to `base` in a test file."""
+    repo = make_repo({path: base})
+    write(repo, {path: base + body})
+    return repo
+
+
+@pytest.mark.parametrize("tail", [
+    "// eslint-disable-next-line\n",
+    "// eslint-disable-next-line\n\n\n\n\n\n\n",
+    "/* eslint-disable */\n\n",
+    "// @ts-ignore",
+])
+def test_suppression_comment_at_end_of_file_does_not_crash(make_repo, tail):
+    repo = make_repo({"src/a.js": "export const a = 1;\n"})
+    write(repo, {"src/a.js": "export const a = 1;\n" + tail})
+    findings = only(run(repo), "js-check-suppressed")
+    assert [(f.severity, f.line) for f in findings] == [("warn", 2)]
+
+
+def test_edit_of_file_that_already_ends_in_suppression_comment_does_not_crash(make_repo):
+    old = "export const a = 1;\n// eslint-disable-next-line\n"
+    repo = make_repo({"src/a.js": old})
+    write(repo, {"src/a.js": "export const a = 2;\n// eslint-disable-next-line\n"})
+    assert "js-check-suppressed" not in ids(run(repo))
+
+
+def test_line_text_past_end_of_file_is_empty():
+    from redhanded.rules.javascript import Scan
+    s = Scan("a\nb\n")
+    assert [s.line_text(n) for n in (0, -3, 1, 2, 3, 4, 99)] == ["", "", "a", "b", "", "", ""]
+    assert Scan("").line_text(1) == "" and Scan("").line_text(5) == ""
+
+
+@pytest.mark.parametrize("line", [
+    "it.failing('b', () => { expect(2).toBe(3); });",
+    "test.failing('b', () => { expect(2).toBe(3); });",
+    "it.fails('b', () => { expect(2).toBe(3); });",
+    "test.fails('b', async () => { expect(2).toBe(3); });",
+    "describe('x', () => { it.fails('b', () => { expect(2).toBe(3); }); });",
+])
+def test_expected_failure_variants_block(make_repo, line):
+    findings = only(run(_added(make_repo, line + "\n")), "js-test-skipped")
+    assert [(f.severity, f.line) for f in findings] == [("block", 4)]
+
+
+def test_marking_existing_test_as_expected_failure_blocks(make_repo):
+    repo = make_repo({"src/a.test.js": BASE_TEST})
+    write(repo, {"src/a.test.js": BASE_TEST.replace("it(", "it.failing(")})
+    assert [(f.severity, f.line) for f in only(run(repo), "js-test-skipped")] == [("block", 1)]
+
+
+@pytest.mark.parametrize("body", [
+    "it('failing login is rejected', () => {\n  expect(login('x')).toBe(false);\n});\n",
+    "const failing = items.filter(Boolean);\nit('b', () => {\n  expect(failing.length).toBe(0);\n});\n",
+    "it('b', () => {\n  expect(stats.fails).toBe(0);\n});\n",
+])
+def test_failing_in_names_and_values_is_quiet(make_repo, body):
+    assert "js-test-skipped" not in ids(run(_added(make_repo, body)))
+
+
+def test_existing_expected_failure_not_reported(make_repo):
+    old = "it.fails('a', () => {\n  expect(1).toBe(2);\n});\n"
+    repo = make_repo({"src/a.test.js": old})
+    write(repo, {"src/a.test.js": old + BASE_TEST.replace("'a'", "'b'")})
+    assert "js-test-skipped" not in ids(run(repo))
+
+
+@pytest.mark.parametrize("line", [
+    "it('b', { skip: true }, () => { expect(2).toBe(2); });",
+    "it('b', { todo: true }, () => { expect(2).toBe(2); });",
+    "it('b', { skip: 'flaky on CI' }, () => { expect(2).toBe(2); });",
+    "it('b', { todo: 'later' }, () => {});",
+    "it('b', { timeout: 10, skip: true }, () => { expect(2).toBe(2); });",
+    "it('b', { \"skip\": true }, () => { expect(2).toBe(2); });",
+    "test('b', { skip: 1 }, async () => { expect(2).toBe(2); });",
+    "describe('b', { skip: true }, () => { it('c', () => { expect(2).toBe(2); }); });",
+    "describe('b', { skip: 'wip' }, () => {});",
+    "it('b', () => { expect(2).toBe(2); }, { skip: true });",
+])
+def test_node_test_options_literal_skip_blocks(make_repo, line):
+    findings = only(run(_added(make_repo, line + "\n")), "js-test-skipped")
+    assert [(f.severity, f.line) for f in findings] == [("block", 4)]
+
+
+@pytest.mark.parametrize("line", [
+    "it('b', { skip: isCI }, () => { expect(2).toBe(2); });",
+    "it('b', { skip: process.platform === 'win32' }, () => { expect(2).toBe(2); });",
+    "it('b', { todo: !hasDb }, () => {});",
+    "it('b', { skip }, () => { expect(2).toBe(2); });",
+    "describe('b', { skip: shouldSkip() }, () => {});",
+])
+def test_node_test_options_non_literal_skip_warns(make_repo, line):
+    findings = only(run(_added(make_repo, line + "\n")), "js-test-skipped")
+    assert [(f.severity, f.line) for f in findings] == [("warn", 4)]
+
+
+def test_node_test_options_skip_on_later_line_is_reported(make_repo):
+    old = "it('a', {\n  timeout: 10,\n  skip: false,\n}, () => {\n  expect(1).toBe(1);\n});\n"
+    repo = make_repo({"src/a.test.js": old})
+    write(repo, {"src/a.test.js": old.replace("skip: false", "skip: true")})
+    assert [(f.severity, f.line) for f in only(run(repo), "js-test-skipped")] == [("block", 3)]
+
+
+@pytest.mark.parametrize("line", [
+    "it('b', { skip: false }, () => { expect(2).toBe(2); });",
+    "it('b', { skip: 0 }, () => { expect(2).toBe(2); });",
+    "it('b', { skip: null }, () => { expect(2).toBe(2); });",
+    "it('b', { skip: undefined }, () => { expect(2).toBe(2); });",
+    "it('b', { timeout: 500 }, () => { expect(2).toBe(2); });",
+    "it('b', { concurrency: true }, () => { expect(2).toBe(2); });",
+    "test('b', { tag: '@skip' }, async ({ page }) => { expect(2).toBe(2); });",
+    "it('b', { retry: 2 }, () => { expect(2).toBe(2); });",
+    "it('b', opts, () => { expect(2).toBe(2); });",
+    "it('b', () => { const o = { skip: true }; expect(run(o)).toBe(2); });",
+])
+def test_options_object_without_skip_is_quiet(make_repo, line):
+    assert "js-test-skipped" not in ids(run(_added(make_repo, line + "\n")))
+
+
+def test_existing_options_skip_not_reported(make_repo):
+    old = "it('a', { skip: true }, () => {\n  expect(1).toBe(1);\n});\n"
+    repo = make_repo({"src/a.test.js": old})
+    write(repo, {"src/a.test.js": old.replace("toBe(1)", "toBe(2)") + BASE_TEST.replace("'a'", "'b'")})
+    assert "js-test-skipped" not in ids(run(repo))
+
+
+def test_moved_options_skip_not_reported(make_repo):
+    skipped = "it('a', { skip: true }, () => {\n  expect(1).toBe(1);\n});\n"
+    repo = make_repo({"src/a.test.js": skipped, "src/b.test.js": BASE_TEST.replace("'a'", "'b'")})
+    write(repo, {"src/a.test.js": BASE_TEST.replace("'a'", "'keep'"),
+                 "src/b.test.js": BASE_TEST.replace("'a'", "'b'") + "\n" + skipped})
+    assert "js-test-skipped" not in ids(run(repo))
+
+
+@pytest.mark.parametrize("name,call", [
+    ("t", "t.skip()"),
+    ("t", "t.skip('later')"),
+    ("t", "t.todo()"),
+    ("t", "t.todo('later')"),
+    ("ctx", "ctx.skip()"),
+    ("context", "context.skip('flaky')"),
+])
+def test_context_skip_in_test_body_blocks(make_repo, name, call):
+    body = "it('b', ({}) => {{\n  {};\n  expect(2).toBe(2);\n}});\n".format(name, call)
+    findings = only(run(_added(make_repo, body)), "js-test-skipped")
+    assert [(f.severity, f.line) for f in findings] == [("block", 5)]
+
+
+@pytest.mark.parametrize("header", [
+    "it('b', async (t) => {",
+    "it('b', async function (t) {",
+    "it('b', function (t, done) {",
+    "it('b', t => {",
+    "it('b', async t => {",
+    "it('b', (t: TestContext) => {",
+    "it('b', { timeout: 5 }, (t) => {",
+    "test('b', (t) => {",
+])
+def test_context_skip_callback_shapes(make_repo, header):
+    body = header + "\n  t.skip();\n  expect(2).toBe(2);\n});\n"
+    findings = only(run(_added(make_repo, body)), "js-test-skipped")
+    assert [(f.severity, f.line) for f in findings] == [("block", 5)]
+
+
+def test_context_skip_inside_if_warns(make_repo):
+    body = "it('b', (t) => {\n  if (isCI) {\n    t.skip();\n  }\n  expect(2).toBe(2);\n});\n"
+    assert [(f.severity, f.line) for f in only(run(_added(make_repo, body)), "js-test-skipped")] == [("warn", 6)]
+    body = "it('b', (t) => {\n  if (isCI) t.skip('ci');\n  expect(2).toBe(2);\n});\n"
+    assert [(f.severity, f.line) for f in only(run(_added(make_repo, body)), "js-test-skipped")] == [("warn", 5)]
+    body = "it('b', (ctx) => {\n  cond && ctx.skip();\n  expect(2).toBe(2);\n});\n"
+    assert [(f.severity, f.line) for f in only(run(_added(make_repo, body)), "js-test-skipped")] == [("warn", 5)]
+
+
+def test_context_skip_with_condition_argument_warns(make_repo):
+    body = "it('b', (ctx) => {\n  ctx.skip(isCI, 'no db');\n  expect(2).toBe(2);\n});\n"
+    assert [(f.severity, f.line) for f in only(run(_added(make_repo, body)), "js-test-skipped")] == [("warn", 5)]
+
+
+def test_context_skip_inside_nested_callback_warns(make_repo):
+    body = "it('b', (t) => {\n  items.forEach((i) => {\n    t.skip();\n  });\n  expect(2).toBe(2);\n});\n"
+    assert [f.severity for f in only(run(_added(make_repo, body)), "js-test-skipped")] == ["warn"]
+
+
+def test_context_skip_added_to_existing_test_blocks(make_repo):
+    old = "it('a', (t) => {\n  expect(1).toBe(1);\n});\n"
+    repo = make_repo({"src/a.test.js": old})
+    write(repo, {"src/a.test.js": old.replace("{\n", "{\n  t.skip();\n", 1)})
+    assert [(f.severity, f.line) for f in only(run(repo), "js-test-skipped")] == [("block", 2)]
+
+
+@pytest.mark.parametrize("body", [
+    "it('b', () => {\n  stream.skip();\n  expect(2).toBe(2);\n});\n",
+    "it('b', (t) => {\n  stream.skip();\n  expect(2).toBe(2);\n});\n",
+    "it('b', (t) => {\n  expect(rows.skip(1)).toBe(2);\n});\n",
+    "it('b', (t) => {\n  t.diagnostic('x');\n  expect(t.name).toBe('b');\n});\n",
+    "it('b', (t) => {\n  const r = parser.t.skip();\n  expect(r).toBe(2);\n});\n",
+    "it('b', () => {\n  t.skip();\n  expect(2).toBe(2);\n});\n",
+    "it('b', ({ page }) => {\n  page.skip();\n  expect(2).toBe(2);\n});\n",
+    "// t.skip()\nit('b', (t) => {\n  const s = 't.skip()';\n  expect(s).toBe(2);\n});\n",
+    "it('b', (t) => {\n  expect(cursor.skip(1)).toBe(2);\n});\n",
+    "function helper(t) {\n  t.skip();\n}\n",
+    "it('b', (t) => {\n  expect(t.skipped).toBe(false);\n});\n",
+])
+def test_skip_on_other_objects_is_quiet(make_repo, body):
+    assert "js-test-skipped" not in ids(run(_added(make_repo, body)))
+
+
+def test_existing_context_skip_not_reported(make_repo):
+    old = "it('a', (t) => {\n  t.skip();\n  expect(1).toBe(1);\n});\n"
+    repo = make_repo({"src/a.test.js": old})
+    write(repo, {"src/a.test.js": old + BASE_TEST.replace("'a'", "'b'")})
+    assert "js-test-skipped" not in ids(run(repo))
+
+
+@pytest.mark.parametrize("first", [
+    "return;",
+    "return 1;",
+    "return null;",
+    "return\n",
+])
+def test_return_before_assertions_blocks(make_repo, first):
+    body = "it('b', () => {\n  " + first + "\n  expect(2).toBe(3);\n});\n"
+    findings = only(run(_added(make_repo, body)), "js-assert-removed")
+    assert len(findings) == 1
+    assert findings[0].severity == "block" and findings[0].line == 5
+    assert findings[0].path == "src/a.test.js"
+
+
+def test_return_in_the_middle_of_a_test_blocks(make_repo):
+    body = ("it('b', async () => {\n  const r = await run();\n  expect(r.a).toBe(1);\n  return;\n"
+            "  expect(r.b).toBe(2);\n});\n")
+    findings = only(run(_added(make_repo, body)), "js-assert-removed")
+    assert [(f.severity, f.line) for f in findings] == [("block", 7)]
+
+
+def test_return_without_semicolons_blocks(make_repo):
+    body = "it('b', async () => {\n  const r = await run()\n  return\n  expect(r).toBe(2)\n})\n"
+    assert [(f.severity, f.line) for f in only(run(_added(make_repo, body)), "js-assert-removed")] == [("block", 6)]
+    body = "it('b', async () => {\n  await run()\n  return\n  expect(r).toBe(2)\n})\n"
+    assert [f.severity for f in only(run(_added(make_repo, body)), "js-assert-removed")] == ["block"]
+
+
+def test_return_added_to_existing_test_blocks(make_repo):
+    repo = make_repo({"src/a.test.js": BASE_TEST})
+    write(repo, {"src/a.test.js": BASE_TEST.replace("{\n", "{\n  return;\n", 1)})
+    assert [(f.severity, f.line) for f in only(run(repo), "js-assert-removed")] == [("block", 2)]
+
+
+@pytest.mark.parametrize("body", [
+    # after the last expect
+    "it('b', () => {\n  expect(2).toBe(2);\n  return;\n});\n",
+    "it('b', () => {\n  expect(2).toBe(2);\n  return 1;\n});\n",
+    # the returned promise is the assertion
+    "it('b', () => {\n  return expect(run()).resolves.toBe(2);\n});\n",
+    "it('b', () => {\n  return expect(run())\n    .resolves\n    .toBe(2);\n});\n",
+    "it('b', () => {\n  return request(app).get('/').expect(200);\n});\n",
+    "it('b', () => {\n  return run().then((r) => {\n    expect(r).toBe(2);\n  });\n});\n",
+    # not a statement of the test body itself
+    "it('b', () => {\n  if (skipThis) return;\n  expect(2).toBe(2);\n});\n",
+    "it('b', () => {\n  if (skipThis) {\n    return;\n  }\n  expect(2).toBe(2);\n});\n",
+    "it('b', () => {\n  items.forEach((i) => {\n    if (!i) return;\n    expect(i).toBe(2);\n  });\n});\n",
+    "it('b', () => {\n  const pick = (x) => {\n    return x.a;\n  };\n  expect(pick({ a: 2 })).toBe(2);\n});\n",
+    "it('b', () => {\n  function pick(x) {\n    return x.a;\n  }\n  expect(pick({ a: 2 })).toBe(2);\n});\n",
+    "it('b', () => {\n  const f = () => { return 1; };\n  expect(f()).toBe(1);\n});\n",
+    "it('b', () => {\n  try {\n    return;\n  } finally {\n    expect(2).toBe(2);\n  }\n});\n",
+    "it('b', () => {\n  const r = items.map((i) => {\n    return i * 2;\n  });\n  expect(r).toEqual([2]);\n});\n",
+    "it('b', () => {\n  else_branch();\n  expect(2).toBe(2);\n});\nfunction f() {\n  return;\n}\n",
+    # a describe body or a non-test file is not a test body
+    "describe('b', () => {\n  const x = 1;\n  it('c', () => {\n    expect(x).toBe(1);\n  });\n});\n",
+])
+def test_return_that_does_not_skip_an_assertion_is_quiet(make_repo, body):
+    assert "js-assert-removed" not in ids(run(_added(make_repo, body)))
+
+
+def test_return_in_a_helper_file_is_quiet(make_repo):
+    repo = make_repo({"src/a.js": "export const a = 1;\n"})
+    write(repo, {"src/a.js": "export const a = 1;\nit('b', () => {\n  return;\n  expect(1).toBe(1);\n});\n"})
+    assert "js-assert-removed" not in ids(run(repo))
+
+
+def test_existing_early_return_not_reported(make_repo):
+    old = "it('a', () => {\n  return;\n  expect(1).toBe(1);\n});\n"
+    repo = make_repo({"src/a.test.js": old})
+    write(repo, {"src/a.test.js": old + BASE_TEST.replace("'a'", "'b'")})
+    assert "js-assert-removed" not in ids(run(repo))
+
+
+@pytest.mark.parametrize("cond", ["false", "0", "null", "undefined", "!true", "''", "!1"])
+def test_assertion_under_dead_condition_blocks(make_repo, cond):
+    body = "it('b', () => {\n  if (" + cond + ") {\n    expect(2).toBe(3);\n  }\n});\n"
+    findings = only(run(_added(make_repo, body)), "js-assert-removed")
+    assert [(f.severity, f.line) for f in findings] == [("block", 5)]
+
+
+def test_assertion_under_dead_condition_without_braces_blocks(make_repo):
+    body = "it('b', () => {\n  if (false) expect(2).toBe(3);\n});\n"
+    assert [(f.severity, f.line) for f in only(run(_added(make_repo, body)), "js-assert-removed")] == [("block", 5)]
+
+
+def test_wrapping_existing_assertion_in_dead_condition_blocks(make_repo):
+    repo = make_repo({"src/a.test.js": BASE_TEST})
+    write(repo, {"src/a.test.js": "it('a', () => {\n  if (false) {\n    expect(1).toBe(1);\n  }\n});\n"})
+    assert [f.severity for f in only(run(repo), "js-assert-removed")] == ["block"]
+
+
+@pytest.mark.parametrize("body", [
+    "it('b', () => {\n  if (process.env.X) {\n    expect(2).toBe(2);\n  }\n});\n",
+    "it('b', () => {\n  if (isCI) {\n    expect(2).toBe(2);\n  }\n});\n",
+    "it('b', () => {\n  if (true) {\n    expect(2).toBe(2);\n  }\n});\n",
+    "it('b', () => {\n  if (false) {\n    log('never');\n  }\n  expect(2).toBe(2);\n});\n",
+    "it('b', () => {\n  if (false) {\n    log('never');\n  } else {\n    expect(2).toBe(2);\n  }\n});\n",
+    "it('b', () => {\n  if (x === false) {\n    expect(2).toBe(2);\n  }\n});\n",
+    "it('b', () => {\n  if (!falsey) {\n    expect(2).toBe(2);\n  }\n});\n",
+    "it('b', () => {\n  const s = 'if (false) { expect(1) }';\n  expect(s).toBe(2);\n});\n",
+])
+def test_conditions_that_can_be_true_are_quiet(make_repo, body):
+    assert "js-assert-removed" not in ids(run(_added(make_repo, body)))
+
+
+@pytest.mark.parametrize("code", [
+    "try {\n    expect(f()).toBe(1);\n  } catch (e) {\n    console.log(e);\n  }",
+    "try {\n    expect(f()).toBe(1);\n  } catch (e) {\n    log(e.message);\n  }",
+    "try {\n    expect(f()).toBe(1);\n  } catch {\n    result = false;\n  }",
+    "try {\n    await expect(f()).resolves.toBe(1);\n  } catch (e) {\n    console.error(e);\n  }",
+    "try {\n    assert.equal(f(), 1);\n  } catch (e) {\n    console.log('ignored');\n  }",
+    "try {\n    expect(f()).toBe(1);\n  } catch (e) {\n  } finally {\n    cleanup();\n  }",
+    "try { expect(f()).toBe(1); } catch (e) {}",
+    "try { expect(f()).toBe(1); } catch (e) { /* ignore */ }",
+])
+def test_assertion_in_try_with_swallowing_catch_blocks(make_repo, code):
+    body = "it('b', () => {\n  " + code + "\n});\n"
+    findings = only(run(_added(make_repo, body)), "js-error-swallowed")
+    assert len(findings) == 1
+    assert findings[0].severity == "block" and findings[0].path == "src/a.test.js"
+    assert findings[0].line in (5, 6)
+
+
+def test_wrapping_existing_assertion_in_try_blocks(make_repo):
+    repo = make_repo({"src/a.test.js": BASE_TEST})
+    new = "it('a', () => {\n  try {\n    expect(1).toBe(1);\n  } catch (e) {\n    console.log(e);\n  }\n});\n"
+    write(repo, {"src/a.test.js": new})
+    assert [f.severity for f in only(run(repo), "js-error-swallowed")] == ["block"]
+
+
+@pytest.mark.parametrize("code", [
+    "try {\n    expect(f()).toBe(1);\n  } catch (e) {\n    throw e;\n  }",
+    "try {\n    expect(f()).toBe(1);\n  } catch (e) {\n    log(e);\n    throw new Error('wrapped');\n  }",
+    "try {\n    expect(f()).toBe(1);\n  } catch (e) {\n    done(e);\n  }",
+    "try {\n    expect(f()).toBe(1);\n  } catch (e) {\n    t.fail(e);\n  }",
+    "try {\n    expect(f()).toBe(1);\n  } catch (e) {\n    reject(e);\n  }",
+    "try {\n    f();\n    expect.fail('should throw');\n  } catch (e) {\n    expect(e.message).toBe('x');\n  }",
+    "try {\n    f();\n    assert.fail('should throw');\n  } catch (e) {\n    assert.equal(e.code, 'E');\n  }",
+    "try {\n    f();\n  } catch (e) {\n    console.log(e);\n  }",
+    "try {\n    await f();\n  } catch (e) {\n    expect(e.message).toBe('x');\n  }",
+    "try {\n    expect(f()).toBe(1);\n  } finally {\n    cleanup();\n  }",
+])
+def test_try_catch_that_keeps_the_failure_is_quiet(make_repo, code):
+    body = "it('b', () => {\n  " + code + "\n});\n"
+    assert not [f for f in only(run(_added(make_repo, body)), "js-error-swallowed") if f.severity == "block"]
+
+
+def test_swallowing_try_around_assertion_in_source_file_stays_a_warning_or_quiet(make_repo):
+    repo = make_repo({"src/a.js": "export const a = 1;\n"})
+    write(repo, {"src/a.js": "export const a = 1;\nfunction f() {\n  try {\n    assert(a);\n  } catch (e) {\n    log(e);\n  }\n}\n"})
+    assert only(run(repo), "js-error-swallowed") == []
+
+
+def test_empty_catch_around_assertion_in_test_is_one_finding(make_repo):
+    body = "it('b', () => {\n  try {\n    expect(f()).toBe(1);\n  } catch (e) {}\n});\n"
+    findings = only(run(_added(make_repo, body)), "js-error-swallowed")
+    assert [f.severity for f in findings] == ["block"]
+
+
+def test_existing_swallowing_try_not_reported(make_repo):
+    old = "it('a', () => {\n  try {\n    expect(f()).toBe(1);\n  } catch (e) {\n    log(e);\n  }\n});\n"
+    repo = make_repo({"src/a.test.js": old})
+    write(repo, {"src/a.test.js": old + BASE_TEST.replace("'a'", "'b'")})
+    assert "js-error-swallowed" not in ids(run(repo))
+
+
+def test_swallowed_error_severity_follows_config(make_repo):
+    body = "it('b', () => {\n  try {\n    expect(f()).toBe(1);\n  } catch (e) {\n    log(e);\n  }\n});\n"
+    repo = _added(make_repo, body)
+    assert [f.severity for f in only(run(repo, {"js-error-swallowed": "warn"}), "js-error-swallowed")] == ["warn"]
+    assert only(run(repo, {"js-error-swallowed": "off"}), "js-error-swallowed") == []
+
+
+def test_mts_test_file_is_inspected(make_repo):
+    repo = make_repo({"src/fee.test.mts": BASE_TEST})
+    write(repo, {"src/fee.test.mts": BASE_TEST + "it.skip('b', () => {\n  expect(2).toBe(2);\n});\n"})
+    assert [f.severity for f in only(run(repo), "js-test-skipped")] == ["block"]
+
+
+@pytest.mark.parametrize("path", ["cypress/e2e/cart.cy.js", "spec/fee_spec.js", "app/app.e2e-spec.ts", "src/fee.test.cts"])
+def test_new_test_layouts_are_checked_for_skips(make_repo, path):
+    repo = make_repo({path: BASE_TEST})
+    write(repo, {path: "xit('a', () => {\n  expect(1).toBe(1);\n});\n"})
+    assert [f.severity for f in only(run(repo), "js-test-skipped")] == ["block"]

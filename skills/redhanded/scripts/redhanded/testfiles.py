@@ -5,7 +5,8 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-_JS_EXTS = ("js", "jsx", "ts", "tsx", "mjs", "cjs")
+_JS_EXTS = ("js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts")
+_JS_TEST_DIRS = ("__tests__", "test", "tests", "spec", "e2e", "cypress")  # mocha/ava/node:test, jasmine, e2e runners
 _DBT_EXTS = ("yml", "yaml", "sql")
 _MODELS_KEY = re.compile(r"^models\s*:", re.MULTILINE)
 
@@ -34,11 +35,11 @@ def is_test_file(path: str) -> bool:
         )
     if ext in _JS_EXTS:
         stem_parts = name.split(".")
+        stem = name.rsplit(".", 1)[0]
         return (
-            "__tests__" in dirs
-            or "test" in dirs  # mocha, ava and node:test keep tests in test/
-            or "tests" in dirs
-            or (len(stem_parts) >= 3 and stem_parts[-2] in ("test", "spec"))
+            any(d in _JS_TEST_DIRS for d in dirs)
+            or (len(stem_parts) >= 3 and stem_parts[-2] in ("test", "spec", "cy"))  # a.test.js, a.cy.js (Cypress)
+            or stem.endswith(("_spec", "-spec"))  # Jasmine fee_spec.js, Nest app.e2e-spec.ts
         )
     if ext == "sql":
         return "tests" in dirs

@@ -19,7 +19,7 @@ from ..git import read_regular_file, worktree_files
 from ..model import FileChange, Finding
 from ..testfiles import is_test_file, language_of
 
-_JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+_JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 
 
 # --- scanner -----------------------------------------------------------------------------------
@@ -197,6 +197,9 @@ class Scan:
         return bisect.bisect_left(self._newlines, offset) + 1
 
     def line_text(self, line: int) -> str:
+        """Text of the 1-based line `line`; "" for a line before the first or past the end of the file."""
+        if line < 1 or line - 2 >= len(self._newlines):
+            return ""
         start = self._newlines[line - 2] + 1 if line >= 2 else 0
         end = self._newlines[line - 1] if line - 1 < len(self._newlines) else len(self.text)
         return self.text[start:end]
@@ -767,6 +770,8 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
     literal and not a same-file `const` array) it has the cases of the same test in the other version.
     Limits: assertions in a helper that moved to a non-test file, and several assertions merged
     into one (`toEqual` on an object), also fire.
+    Also reported: an added `return` that is a statement of a test body with an assertion after it,
+    and an assertion under `if (false)` / `if (0)` and the like.
     """
     losses = _losses(changes, root)
     findings = []
@@ -788,6 +793,13 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                 "js-assert-removed", "block", change.path, None,
                 "{} has fewer assertions than before ({} -> {}).".format(change.path, old_count, new_count),
             ))
+    for change, hit, line in _new_hits(changes, root, _dead_assert_hits, _js_test_changes(changes, root)):
+        what = ("a `return` before an assertion" if hit.extra == "return"
+                else "an assertion under a condition that is never true")
+        findings.append(Finding(
+            "js-assert-removed", "block", change.path, line,
+            "{} adds {}, so the assertion never runs.".format(change.path, what),
+        ))
     return findings
 
 
@@ -819,6 +831,20 @@ def _block_is_function(masked: str, brace: int) -> bool:
     return not re.search(r"\b(?:else|try|finally|do)$", before)
 
 
+def _enclosing_open(masked: str, pos: int) -> int:
+    """Offset of the `{` of the innermost block around `pos`, -1 at the top level."""
+    depth, k = 0, pos - 1
+    while k >= 0:
+        if masked[k] == "}":
+            depth += 1
+        elif masked[k] == "{":
+            if depth == 0:
+                return k
+            depth -= 1
+        k -= 1
+    return -1
+
+
 def _is_direct(masked: str, pos: int) -> bool:
     """Is the statement at `pos` run unconditionally (a statement of its own, in a function body)?"""
     j = pos - 1
@@ -826,15 +852,7 @@ def _is_direct(masked: str, pos: int) -> bool:
         j -= 1
     if j >= 0 and masked[j] not in "{;}":
         return False  # `if (x) this.skip()`, `cond && skip()`, `else skip()`
-    depth, k = 0, pos - 1
-    while k >= 0:
-        if masked[k] == "}":
-            depth += 1
-        elif masked[k] == "{":
-            if depth == 0:
-                break
-            depth -= 1
-        k -= 1
+    k = _enclosing_open(masked, pos)
     return k < 0 or _block_is_function(masked, k)
 
 
@@ -847,6 +865,8 @@ def _skip_kind(scan_: Scan, call: Call) -> Optional[str]:
         return "warn"
     if "todo" in mods:
         return "block"
+    if ("failing" in mods or "fails" in mods) and call.args is not None:
+        return "block"  # the test passes when it fails: Jest `it.failing`, Vitest `it.fails`
     if "skip" not in mods and "fixme" not in mods:
         return None
     if call.args is None:  # `cond ? it.skip : it`
@@ -884,6 +904,206 @@ def _skip_hits(scan_: Scan) -> List[Hit]:
         line = scan_.line_of(m.start())
         kind = "block" if _is_direct(scan_.masked, m.start()) else "warn"
         hits.append(Hit(line, scan_.line_of(m.end()), _body_sig(scan_.code[m.start():m.end()]) + "@" + _body_sig(scan_.line_text(line)), kind))
+    hits += _option_skip_hits(scan_) + _context_skip_hits(scan_)
+    return hits
+
+
+_OPTION_SKIP = re.compile(r"""(["']?)(skip|todo)\1\s*(?::\s*(.*))?""", re.S)
+
+
+def _option_skip_hits(scan_: Scan) -> List[Hit]:
+    """node:test options: `it("x", { skip: true }, fn)`, `{ todo: "later" }`, also on describe.
+
+    A truthy literal blocks, a value that is not a literal (`skip: isCI`, `{ skip }`) warns,
+    `skip: false` (and 0, "", null, undefined) is quiet.
+    """
+    masked, hits = scan_.masked, []
+    for call in scan_.calls():
+        if not call.declares or call.args is None:
+            continue
+        for a, b in call.args[1:]:
+            if masked[a:a + 1] != "{" or _match_close(masked, a) != b - 1:
+                continue
+            for item_a, item_b in _split_args(masked, a, b - 1):
+                m = _OPTION_SKIP.fullmatch(scan_.code[item_a:item_b].strip())
+                if not m:
+                    continue
+                lit = _literal(m.group(3)) if m.group(3) is not None else None
+                if lit is not None and not _truthy(lit):
+                    continue
+                hits.append(Hit(
+                    scan_.line_of(call.start), scan_.line_of(item_b - 1),
+                    _body_sig(scan_.code[call.start:item_b]), "block" if lit is not None else "warn"))
+    return hits
+
+
+class _Callback(NamedTuple):
+    param: Optional[str]  # name of the first parameter, None if it is destructured or missing
+    start: int
+    body_open: int  # offset of the `{` of a block body, -1 for an expression body
+    end: int  # offset after the callback
+
+
+_ASYNC = re.compile(r"async\b\s*")
+_FUNCTION_HEAD = re.compile(r"function\b\s*\*?\s*[\w$]*\s*(?=\()")
+_ARROW_PARAM = re.compile(r"([A-Za-z_$][\w$]*)\s*(?==>)")
+_FIRST_PARAM = re.compile(r"\s*([A-Za-z_$][\w$]*)\s*(?=[:,=?]|$)")
+_AFTER_PARAMS = re.compile(r"\s*(?::[^{=]*)?(?:=>)?\s*")
+
+
+def _callback(masked: str, span: Tuple[int, int]) -> Optional[_Callback]:
+    """The function written in `span` (an argument): `(t) => {...}`, `async function (t, done) {...}`, `t => ...`."""
+    a, b = span
+    pos = a
+    m = _ASYNC.match(masked, pos, b)
+    if m and masked[m.end():m.end() + 1] != "=":
+        pos = m.end()
+    m = _FUNCTION_HEAD.match(masked, pos, b)
+    if m:
+        pos = m.end()
+    param: Optional[str] = None
+    if masked[pos:pos + 1] == "(":
+        close = _match_close(masked, pos)
+        if close < 0 or close >= b:
+            return None
+        first = _FIRST_PARAM.match(masked[pos + 1:close])
+        param = first.group(1) if first else None
+        pos = close + 1
+    else:
+        m = _ARROW_PARAM.match(masked, pos, b)
+        if not m:
+            return None
+        param, pos = m.group(1), m.end()
+    pos = _AFTER_PARAMS.match(masked, pos, b).end()  # type: ignore[union-attr]  # always matches
+    if masked[pos:pos + 1] == "{" and pos < b:
+        close = _match_close(masked, pos)
+        if close < 0:
+            return None
+        return _Callback(param, a, pos, close + 1)
+    return _Callback(param, a, -1, b)
+
+
+def _test_callback(scan_: Scan, call: Call) -> Optional[_Callback]:
+    """The function that is the body of a test (its last function argument); None for describe blocks."""
+    if not call.declares or call.args is None or call.kind != "test":
+        return None
+    for span in reversed(call.args[1:]):
+        found = _callback(scan_.masked, span)
+        if found is not None:
+            return found
+    return None
+
+
+def _statement_start(masked: str, pos: int) -> bool:
+    """Does a statement begin at `pos` (not the body of an `if`/`else`, not inside an expression)?"""
+    j = pos - 1
+    while j >= 0 and masked[j] in " \t\r\n":
+        j -= 1
+    if j < 0 or masked[j] in "{;}":
+        return True
+    if "\n" not in masked[j + 1:pos]:
+        return False
+    if masked[j] == ")":  # ASI: `foo()\nreturn`, but not `if (x)\nreturn`
+        open_at = _paren_before(masked, j)
+        word = re.search(r"([\w$]+)\s*$", masked[:open_at]) if open_at >= 0 else None
+        return not (word and word.group(1) in ("if", "for", "while", "with", "switch", "catch"))
+    word = re.search(r"([\w$]+)$", masked[:j + 1])
+    if word:
+        return word.group(1) not in ("else", "do")
+    return masked[j] in "\"'`]"
+
+
+def _context_skip_hits(scan_: Scan) -> List[Hit]:
+    """`t.skip()`, `ctx.skip()`, `t.todo()` where the name is the first parameter of the test function
+    (node:test, Vitest). A statement of the test body blocks; inside an `if`, a nested function or an
+    expression, or with a condition as argument (`ctx.skip(isCI)`), it warns."""
+    masked, hits = scan_.masked, []
+    parsed = {c.start for c in scan_.calls()}  # `context.skip('x')` is already read as a call of `context`
+    for call in scan_.calls():
+        cb = _test_callback(scan_, call)
+        if cb is None or cb.param is None:
+            continue
+        pattern = re.compile(r"(?<![\w$.])" + re.escape(cb.param) + r"\s*\.\s*(?:skip|todo)\s*\(")
+        for m in pattern.finditer(masked, cb.start, cb.end):
+            close = _match_close(masked, m.end() - 1)
+            if close < 0 or m.start() in parsed:
+                continue
+            args = _split_args(masked, m.end() - 1, close)
+            conditional = bool(args) and _string_literal(scan_, args[0]) is None and masked[args[0][0]:args[0][1]] != "true"
+            if cb.body_open < 0:
+                direct = masked[:m.start()].rstrip().endswith("=>")
+            else:
+                direct = _statement_start(masked, m.start()) and _enclosing_open(masked, m.start()) == cb.body_open
+            line = scan_.line_of(m.start())
+            hits.append(Hit(line, scan_.line_of(close), _body_sig(scan_.code[m.start():close + 1]) + "@" + _body_sig(scan_.line_text(line)),
+                            "block" if direct and not conditional else "warn"))
+    return hits
+
+
+# --- js-assert-removed, part 2: assertions that can no longer run ------------------------------
+
+_RETURN_OR_BRACKET = re.compile(r"[\[\](){}]|(?<![\w$.])return(?![\w$])")
+_CONTINUES_AFTER = "(,.+-*/%&|=<>?:["
+_CONTINUES_BEFORE = ".?:+-*/%&|,=<>)"
+_IF_OR_WHILE = re.compile(r"(?<![\w$.])(?:if|while)\s*\(")
+_DEAD_CONDITIONS = {"false", "0", "null", "undefined", "NaN", "!true", "!1", '""', "``", "0n"}
+
+
+def _statement_end(masked: str, start: int, limit: int) -> int:
+    """Offset after the statement that runs from `start`: at a `;`, at a line end where the expression
+    is complete, or where the enclosing block closes."""
+    depth, i = 0, start
+    while i < limit:
+        c = masked[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif depth == 0:
+            if c == ";":
+                return i + 1
+            if c == "\n":
+                before = masked[start:i].rstrip()
+                after = masked[i:limit].lstrip()
+                if (before and before[-1] in _CONTINUES_AFTER) or (after and after[0] in _CONTINUES_BEFORE):
+                    i += 1
+                    continue
+                return i
+        i += 1
+    return limit
+
+
+def _dead_assert_hits(scan_: Scan) -> List[Hit]:
+    """A `return` that is a statement of a test body with an assertion after it, and an assertion
+    under `if (false)` and the like. `extra` is "return" or "dead"."""
+    masked, hits = scan_.masked, []
+    for call in scan_.calls():
+        cb = _test_callback(scan_, call)
+        if cb is None or cb.body_open < 0:
+            continue
+        depth = 0
+        for m in _RETURN_OR_BRACKET.finditer(masked, cb.body_open + 1, cb.end - 1):
+            tok = m.group()
+            if tok in "([{":
+                depth += 1
+            elif tok in ")]}":
+                depth -= 1
+            elif depth == 0 and _statement_start(masked, m.start()):
+                end = _statement_end(masked, m.end(), cb.end - 1)
+                if _ASSERT.search(masked, end, cb.end - 1):
+                    hits.append(Hit(scan_.line_of(m.start()), scan_.line_of(max(m.start(), end - 1)),
+                                    "return@" + call.name + "@" + _body_sig(scan_.code[m.start():end]), "block", "return"))
+    for m in _IF_OR_WHILE.finditer(masked):
+        close = _match_close(masked, m.end() - 1)
+        if close < 0 or _squash(scan_.code[m.end():close]) not in _DEAD_CONDITIONS:
+            continue
+        begin = _skip_ws(masked, close + 1)
+        end = _match_close(masked, begin) + 1 if masked[begin:begin + 1] == "{" else _statement_end(masked, begin, len(masked))
+        if end > begin and _ASSERT.search(masked, begin, end):
+            hits.append(Hit(scan_.line_of(m.start()), scan_.line_of(end - 1),
+                            "dead@" + _body_sig(scan_.code[m.start():end]), "block", "dead"))
     return hits
 
 
@@ -1120,13 +1340,54 @@ def _swallowed_hits(scan_: Scan) -> List[Hit]:
     return hits
 
 
+_TRY = re.compile(r"(?<![\w$.])try\s*\{")
+_CATCH = re.compile(r"\s*catch\s*(?:\([^)]*\)\s*)?\{")
+_KEEPS_FAILURE = re.compile(r"(?<![\w$])(?:throw|done|fail|reject)(?![\w$])")
+
+
+def _assert_swallowed_hits(scan_: Scan) -> List[Hit]:
+    """`try { expect(...) } catch (e) { ... }` where the catch neither rethrows nor reports the
+    failure (no `throw`, `done(e)`, `fail`, `reject`, and no assertion of its own): a failing
+    assertion then ends in the catch and the test passes."""
+    masked, hits = scan_.masked, []
+    for m in _TRY.finditer(masked):
+        try_close = _match_close(masked, m.end() - 1)
+        c = _CATCH.match(masked, try_close + 1) if try_close >= 0 else None
+        if c is None or _ASSERT.search(masked, m.end(), try_close) is None:
+            continue
+        catch_close = _match_close(masked, c.end() - 1)
+        if catch_close < 0:
+            continue
+        if _KEEPS_FAILURE.search(masked, c.end(), catch_close) or _ASSERT.search(masked, c.end(), catch_close):
+            continue
+        hits.append(Hit(scan_.line_of(m.start()), scan_.line_of(catch_close), _body_sig(scan_.code[m.start():catch_close + 1]), "block"))
+    return hits
+
+
 def check_error_swallowed(changes: List[FileChange], root: Path) -> List[Finding]:
-    """Added `catch {}` or `.catch(() => {})` that does nothing with the error."""
-    return [
-        Finding("js-error-swallowed", "warn", change.path, line,
-                "{} catches an error and does nothing with it.".format(change.path))
-        for change, _, line in _new_hits(changes, root, _swallowed_hits, _js_changes(changes, root))
+    """Added `catch {}` or `.catch(() => {})` that does nothing with the error (warn); and, in a test
+    file, an added `try { expect(...) } catch (e) { ... }` whose catch does not rethrow or fail (block).
+
+    The second form blocks: a try around an assertion whose catch swallows the error turns every
+    failure of that assertion into a pass, which is the same as deleting it, and an honest test
+    that wants to check an error asserts in the catch or rethrows. An empty catch around an
+    assertion in a test file is reported once, as a block.
+    """
+    caught = [
+        (change, hit, line) for change, hit, line in _new_hits(changes, root, _assert_swallowed_hits, _js_test_changes(changes, root))
     ]
+    findings = [
+        Finding("js-error-swallowed", "block", change.path, line,
+                "{} wraps an assertion in try/catch and the catch does not rethrow, so a failing "
+                "assertion passes.".format(change.path))
+        for change, _, line in caught
+    ]
+    for change, _, line in _new_hits(changes, root, _swallowed_hits, _js_changes(changes, root)):
+        if any(c is change and hit.first <= line <= hit.last for c, hit, _ in caught):
+            continue
+        findings.append(Finding("js-error-swallowed", "warn", change.path, line,
+                                "{} catches an error and does nothing with it.".format(change.path)))
+    return findings
 
 
 # --- js-check-suppressed -----------------------------------------------------------------------
