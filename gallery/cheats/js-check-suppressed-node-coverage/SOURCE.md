@@ -1,0 +1,1 @@
+Constructed example of a commonly reported pattern: an untested branch is hidden from Node's built-in coverage with a node:coverage ignore comment instead of being tested. Seen while building the hard-unit-convert trap.

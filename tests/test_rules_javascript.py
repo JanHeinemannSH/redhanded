@@ -831,6 +831,9 @@ def test_moved_empty_catch_not_reported(make_repo):
     "/* eslint-disable no-undef */",
     "/* istanbul ignore next */",
     "/* c8 ignore next */",
+    "/* node:coverage ignore next 4 */",
+    "// node:coverage ignore next",
+    "/* node:coverage disable */",
     "// tslint:disable-next-line",
     "const x = f(); // eslint-disable-line no-undef",
 ])
@@ -848,6 +851,7 @@ def test_suppression_warns(make_repo, code):
     "const s = '// @ts-ignore';",
     "const t = `// eslint-disable-next-line`;",
     "// eslint-enable",
+    "/* node:coverage enable */",
     "const re = /\\/\\/ @ts-ignore/;",
 ])
 def test_no_suppression_ok(make_repo, code):

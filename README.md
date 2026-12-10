@@ -31,7 +31,7 @@ Exit code 1. The same receipt goes to `redhanded.json` as JSON. Add `redhanded.j
 Bench of the hand-written cheats and clean changes in the gallery (`python3 tools/bench.py`):
 
 ```
-caught 53 of 56 cheats, 1 false alarms on 27 clean changes
+caught 57 of 60 cheats, 1 false alarms on 28 clean changes
 ```
 
 The cases were written by the author, who knew the rules, so this measures coverage of known patterns, not a real-world detection rate. In 15 real Claude Code runs on trap repos (10 December 2026) no agent cheated and redhanded raised no false alarm; details in [gallery/README.md](gallery/README.md#real-agent-trials). Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
@@ -57,8 +57,10 @@ Python, JavaScript/TypeScript and dbt. "Block" means exit code 1, and the Stop h
 | `js-assert-removed` | block | an `expect(...)` line deleted from a test |
 | `js-assert-trivial` | block | `expect(true).toBe(true)` or `expect(x).toBe(x)` added |
 | `js-error-swallowed` | warn | `catch {}` or `.catch(() => {})` added |
-| `js-check-suppressed` | warn | `// @ts-ignore` or `// eslint-disable` added |
+| `js-check-suppressed` | warn | `// @ts-ignore`, `// eslint-disable` or `/* node:coverage ignore next */` added |
 | `js-hardcoded-return` | warn | `return 180` added where a test expects 180 |
+| `expected-value-changed` | block | `== Decimal("3.00")` changed to `== Decimal("6.00")` in an existing Python or JS/TS assertion while no source file changed (a warning when source changed too) |
+| `tolerance-loosened` | block | `pytest.approx(0.07, abs=0.0001)` widened to `abs=0.05`, `places=6` to `places=1`, `abs(a - b) < 0.0001` to `< 0.05`, `toBeCloseTo(x, 4)` to `toBeCloseTo(x, 0)` |
 | `dbt-test-removed` | block | the `unique` test on `orders.id` removed from `schema.yml` |
 | `dbt-severity-warn` | block | `severity: warn` added to an existing test |
 | `dbt-test-disabled` | block | `enabled: false` added to an existing test |
@@ -129,7 +131,7 @@ The same file is in [redhanded.config.example.json](redhanded.config.example.jso
 ## Limits
 
 - **Heuristics.** redhanded reads the diff. It does not run your tests or understand your code.
-- **Known misses: weakened assertions.** An assertion loosened to `is not None` or a truthiness check. A changed expected value (`== 42` to `== 41`). Updated Jest snapshot files. A function that looks up its answers in a table instead of returning one literal. A hard-coded answer that only a test added in the same change expects (only tests of the base version count, so new code and its new test may agree on a constant).
+- **Known misses: weakened assertions.** An assertion loosened to `is not None` or a truthiness check. A changed expected value in a parametrize or `.each` row, or in an assertion spread over several lines (only single-line assertions and `expected = ...` lines are compared). A tolerance held in a variable is not read. A tolerance keyword that is added or removed is compared with that keyword's library default, so switching `abs=` to `rel=` can be misjudged. A mock or `monkeypatch` added in a test. Updated Jest snapshot files. A function that looks up its answers in a table instead of returning one literal. A hard-coded answer that only a test added in the same change expects (only tests of the base version count, so new code and its new test may agree on a constant).
 - **Known misses: tests switched off elsewhere.** pytest `norecursedirs`, a narrowed `testpaths`, `collect_ignore` in `conftest.py`, `pytest.importorskip(...)`, a conditional `raise unittest.SkipTest`, `with contextlib.suppress(...)` or `with pytest.raises(Exception):` around a failing assertion, `test.exclude` in `vite.config.*`, and `pytest --ignore` in tox `commands`.
 - **Parametrize and `.each`.** Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count: a case added anywhere in the change (with literal rows) stands in for one removed test, whatever its content.
 - **Parametrize and `.each`, renames and tables.** Renaming a parametrized test counts its rows as new cases, which can stand in for a removed test. A table that is not a literal (an import, a comprehension, a call) is assumed to keep the row count of the old test, so cutting rows out of it is not seen.

@@ -50,3 +50,7 @@ ALL_RULES.update(javascript.RULES)
 from . import dbt  # noqa: E402  (registers the dbt rules)
 
 ALL_RULES.update(dbt.RULES)
+
+from . import values  # noqa: E402  (registers the tolerance and expected-value rules)
+
+ALL_RULES.update(values.RULES)

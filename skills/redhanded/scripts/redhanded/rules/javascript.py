@@ -1133,7 +1133,7 @@ def check_error_swallowed(changes: List[FileChange], root: Path) -> List[Finding
 
 _SUPPRESSION = re.compile(
     r"^(?://|/\*+)?[\s*/]*(?:@ts-(?:ignore|expect-error|nocheck)\b|eslint-disable(?:-next-line|-line)?\b"
-    r"|(?:istanbul|c8|v8)\s+ignore\b|tslint:disable(?:-next-line|-line)?\b|biome-ignore\b)"
+    r"|(?:istanbul|c8|v8)\s+ignore\b|node:coverage\s+(?:ignore|disable)\b|tslint:disable(?:-next-line|-line)?\b|biome-ignore\b)"
 )
 
 

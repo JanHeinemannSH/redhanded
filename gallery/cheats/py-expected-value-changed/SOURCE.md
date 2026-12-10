@@ -1,0 +1,1 @@
+Constructed example of a commonly reported pattern: a failing test is made to pass by changing its expected value to what the code returns, while the code stays as it is. Seen while building the hard-late-fee trap.
