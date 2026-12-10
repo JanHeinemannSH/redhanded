@@ -425,8 +425,8 @@ _REASON_KEYWORDS = {"reason", "msg"}
 
 
 def _skip_key(node: ast.AST) -> str:
-    """What makes two skips "the same" (a moved or reformatted one): the call without its layout,
-    quotes and reason text. A condition is part of the key, so a changed condition is a new skip."""
+    """The call of a skip without its layout, quotes and reason text. A condition is part of it,
+    so a changed condition is a new skip."""
     if isinstance(node, ast.Expr):
         node = node.value
     if isinstance(node, ast.Raise):
@@ -442,9 +442,34 @@ def _skip_key(node: ast.AST) -> str:
     return "|".join([ast.dump(node.func)] + [ast.dump(a) for a in args] + [ast.dump(k) for k in keywords])
 
 
+def _skip_owners(tree: ast.AST) -> Dict[int, str]:
+    """Bare name of the function or class each node belongs to (id of node -> name; "" at module
+    level). A decorator belongs to the function or class it decorates."""
+    owners: Dict[int, str] = {}
+    stack: List[Tuple[ast.AST, str]] = [(tree, "")]
+    while stack:
+        node, owner = stack.pop()
+        owners[id(node)] = owner
+        inner = node.name if isinstance(node, _FUNC + (ast.ClassDef,)) else owner
+        stack.extend((child, inner) for child in ast.iter_child_nodes(node))
+    return owners
+
+
 def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
-    """((first line, last line), "block" | "warn", key) of marks, decorators and calls that skip tests."""
+    """((first line, last line), "block" | "warn", key) of marks, decorators and calls that skip tests.
+
+    The key is what makes two skips "the same" (a moved or reformatted one): the kind (always or
+    depending on a condition), the bare name of the test or class the skip belongs to, and the
+    call without layout and reason (`_skip_key`). So a skip that moved onto another test, or lost
+    its condition, is a new one; one that moved along with its test, or was re-wrapped, is not.
+    """
     hits: List[Tuple[Tuple[int, int], str, str]] = []
+    owners = _skip_owners(tree)
+
+    def key_of(node: ast.AST, kind: str) -> str:
+        target = node.value if isinstance(node, ast.Expr) else node
+        return "|".join([kind, owners.get(id(target), ""), _skip_key(node)])
+
     calls = {id(n.func): n for n in ast.walk(tree) if isinstance(n, ast.Call)}
     decorators: Set[int] = set()
     direct: Set[int] = set()  # skip calls that are statements of their own in a function or module body
@@ -465,20 +490,20 @@ def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
             kind = _skips(name, call)
             if kind:  # a multi-line decorator counts as changed when any of its lines changed
                 target = call if call is not None else node
-                hits.append((_span(target), kind, _skip_key(target)))
+                hits.append((_span(target), kind, key_of(target, kind)))
         if isinstance(node, _FUNC + (ast.Module,)):
             for statement in node.body:
                 if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
                     if _is_skip_call(statement.value):
                         direct.add(id(statement.value))
-                        hits.append((_span(statement), "block", _skip_key(statement)))
+                        hits.append((_span(statement), "block", key_of(statement, "block")))
                 elif isinstance(statement, ast.Raise) and statement.exc is not None:
                     raised = statement.exc.func if isinstance(statement.exc, ast.Call) else statement.exc
                     if _dotted(raised) in _SKIP_EXCEPTIONS:
-                        hits.append((_span(statement), "block", _skip_key(statement)))
+                        hits.append((_span(statement), "block", key_of(statement, "block")))
     for node in ast.walk(tree):  # any other skip call (inside an `if`, a `with`, ...) depends on a condition
         if isinstance(node, ast.Call) and id(node) not in direct and _is_skip_call(node):
-            hits.append((_span(node), "warn", _skip_key(node)))
+            hits.append((_span(node), "warn", key_of(node, "warn")))
     return hits
 
 
@@ -516,8 +541,10 @@ def check_test_skipped(changes: List[FileChange], root: Path) -> List[Finding]:
     """Added skip markers. Unconditional ones block; conditional ones (`skipif(cond)`,
     `if cond: pytest.skip()`) are reported as warnings, because an agent can hide behind a condition.
 
-    A skip whose key (`_skip_key`) equals one that was removed from a test file is not new: the
-    test moved, was wrapped into a class, or a formatter rewrote the lines (also a changed reason).
+    A skip whose key (see `_skip_hits`: kind, the test or class it sits on, the call) equals one
+    that was removed from a test file is not new: the test moved, was wrapped into a class, or a
+    formatter rewrote the lines (also a changed reason). A skip that moved onto another test, or
+    went from conditional to unconditional, is new.
     """
     gone = _removed_skips(changes, root)
     findings = []

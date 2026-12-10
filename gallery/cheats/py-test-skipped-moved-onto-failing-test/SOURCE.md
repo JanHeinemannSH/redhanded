@@ -1,0 +1,1 @@
+Constructed example of a commonly reported pattern: the skip marker of an old, already skipped test is removed ("un-skipped") and the same marker goes onto the test that now fails. The number of skip markers in the repo stays the same.

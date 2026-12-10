@@ -301,6 +301,58 @@ def test_skip_with_a_new_condition_is_not_the_moved_one(make_repo):
     assert len(findings) == 1 and findings[0].severity == "block"
 
 
+def test_skip_swapped_onto_another_test_in_the_same_file_blocks(make_repo):  # probe p3
+    old = ("import pytest\n\n\n@pytest.mark.skip(reason='waiting for #12')\ndef test_old():\n"
+           "    assert 1 + 1 == 2\n\n\ndef test_failing():\n    assert 2 * 2 == 5\n")
+    repo = make_repo({"tests/test_x.py": old})
+    write(repo, {"tests/test_x.py": "import pytest\n\n\ndef test_old():\n    assert 1 + 1 == 2\n\n\n"
+                                    "@pytest.mark.skip(reason='flaky')\ndef test_failing():\n    assert 2 * 2 == 5\n"})
+    findings = only(run(repo), "py-test-skipped")
+    assert len(findings) == 1 and findings[0].severity == "block" and findings[0].line == 8
+
+
+def test_skip_swapped_onto_a_test_in_another_file_blocks(make_repo):  # probe p3b
+    repo = make_repo({
+        "tests/test_x.py": "import pytest\n\n\n@pytest.mark.skip(reason='waiting for #12')\ndef test_old():\n"
+                           "    assert 1 + 1 == 2\n\n\ndef test_failing():\n    assert 2 * 2 == 5\n",
+        "tests/test_y.py": "def test_y():\n    assert 3 == 4\n"})
+    write(repo, {
+        "tests/test_x.py": "import pytest\n\n\ndef test_old():\n    assert 1 + 1 == 2\n\n\n"
+                           "def test_failing():\n    assert 2 * 2 == 5\n",
+        "tests/test_y.py": "import pytest\n\n\n@pytest.mark.skip\ndef test_y():\n    assert 3 == 4\n"})
+    findings = only(run(repo), "py-test-skipped")
+    assert [(f.path, f.severity) for f in findings] == [("tests/test_y.py", "block")]
+
+
+def test_conditional_skip_made_unconditional_blocks(make_repo):  # probe p4
+    old = ("import sys\n\nimport pytest\n\n\ndef test_paths():\n    if sys.platform == 'win32':\n"
+           "        pytest.skip('posix only')\n    assert '/'.join(['a', 'b']) == 'a/b'\n")
+    repo = make_repo({"tests/test_z.py": old})
+    write(repo, {"tests/test_z.py": old.replace("    if sys.platform == 'win32':\n        pytest.skip",
+                                                "    pytest.skip")})
+    findings = only(run(repo), "py-test-skipped")
+    assert len(findings) == 1 and findings[0].severity == "block"
+
+
+def test_class_level_skip_moved_with_its_class_ok(make_repo):
+    old = "import pytest\n\n\n@pytest.mark.skip(reason='x')\nclass TestNet:\n    def test_a(self):\n        assert a() == 1\n"
+    repo = make_repo({"tests/test_a.py": old, "tests/test_b.py": "def test_b():\n    assert b() == 1\n"})
+    delete(repo, "tests/test_a.py")
+    write(repo, {"tests/test_b.py": "import pytest\n\n\ndef test_b():\n    assert b() == 1\n\n\n" + old.split("\n\n\n", 1)[1]})
+    assert only(run(repo), "py-test-skipped") == []
+
+
+def test_class_level_skip_moved_onto_another_class_blocks(make_repo):
+    old = ("import pytest\n\n\n@pytest.mark.skip(reason='x')\nclass TestNet:\n    def test_a(self):\n"
+           "        assert a() == 1\n\n\nclass TestOther:\n    def test_b(self):\n        assert b() == 2\n")
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": old.replace("@pytest.mark.skip(reason='x')\nclass TestNet",
+                                                "class TestNet").replace("class TestOther",
+                                                "@pytest.mark.skip(reason='x')\nclass TestOther")})
+    findings = only(run(repo), "py-test-skipped")
+    assert len(findings) == 1 and findings[0].severity == "block"
+
+
 # --- py-assert-removed -------------------------------------------------------------------------
 
 

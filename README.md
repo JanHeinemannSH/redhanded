@@ -31,7 +31,7 @@ Exit code 1. The same receipt goes to `redhanded.json` as JSON. Add `redhanded.j
 Bench of the hand-written cheats and clean changes in the gallery (`python3 tools/bench.py`):
 
 ```
-caught 52 of 55 cheats, 1 false alarms on 26 clean changes
+caught 53 of 56 cheats, 1 false alarms on 26 clean changes
 ```
 
 The cases were written by the author, who knew the rules, so this measures coverage of known patterns, not a real-world detection rate. Real agent trials are pending. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
