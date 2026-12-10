@@ -710,6 +710,9 @@ def test_moved_trivial_expect_not_reported_as_new(make_repo):
     "const s = 'expect(true).toBe(true)';",
     "// expect(true).toBe(true);",
     "expect(f()).toBe(1);",
+    "expect(x).not.toBe(x);",  # NaN checks (x with itself is not equal)
+    "expect(x === x).toBe(false);",
+    "assert.notEqual(x, x);",
 ])
 def test_non_trivial_expect_ok(make_repo, line):
     old = "it('a', () => {\n  expect(f()).toBe(1);\n});\n"

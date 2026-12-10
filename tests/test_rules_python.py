@@ -624,6 +624,7 @@ def test_trivial_assert_replacing_real_one_blocks(make_repo):
     "assert False", "assert 0", "assert f() == 1", "assert x", "assert x == x + 0",
     "assert result is True", "assert 'a' in items", "assert not items",
     "self.assertTrue(done)", "self.assertEqual(f(), 1)",
+    "assert x != x", "assert not (x == x)", "self.assertNotEqual(x, x)",  # NaN checks
 ])
 def test_non_trivial_assert_ok(make_repo, line):
     repo = make_repo({"tests/test_a.py": "def test_a():\n    assert f() == 1\n"})
