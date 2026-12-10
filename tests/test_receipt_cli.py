@@ -928,7 +928,23 @@ def test_a_crashing_rule_is_a_blocking_finding_and_the_others_still_run(monkeypa
     assert code == 1
     assert found["py-test-skipped"]["severity"] == "block"  # another rule still ran
     assert found["py-assert-trivial"]["severity"] == "block"
-    assert "failed" in found["py-assert-trivial"]["message"] and "IndexError" in found["py-assert-trivial"]["message"]
+    message = found["py-assert-trivial"]["message"]
+    assert message.startswith("internal error in rule py-assert-trivial: IndexError")
+    assert "list index out of range" in message and "review the diff by hand" in message
+    assert next(f for f in receipt(skip_repo)["findings"] if f["rule_id"] == "py-assert-trivial")["path"] == "."
+
+
+def test_a_rule_that_recurses_too_deep_names_itself(monkeypatch, capsys, skip_repo):
+    from redhanded import rules
+
+    def deep(changes, root):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setitem(rules.ALL_RULES, "py-assert-trivial", ("block", deep))
+    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    found = {f["rule_id"]: f for f in receipt(skip_repo)["findings"]}
+    assert code == 1 and found["py-assert-trivial"]["message"].startswith(
+        "internal error in rule py-assert-trivial: RecursionError")
 
 
 # --- C4: the receipt file is written best effort -----------------------------------------------
@@ -1087,24 +1103,26 @@ def test_non_utf8_path_is_checked_and_printable(monkeypatch, capsys, make_repo):
     assert json.loads(out)["decision"] == "block"
 
 
-# --- C7: .gitattributes that switch off the text diff --------------------------------------------
+# --- .gitattributes: every diff runs with --text and without filter drivers, so no line hides anything ---
 
 
-@pytest.mark.parametrize("line", ["*.py -diff", "* binary", "tests/** diff=none", "*.test.js -diff  # fewer noise"])
-def test_gitattributes_turning_off_the_text_diff_blocks(monkeypatch, capsys, make_repo, line):
+@pytest.mark.parametrize("line", [
+    "*.py diff=python", "package-lock.json -diff", "*.svg binary", "yarn.lock binary", "*.min.js -diff",
+    "*.ipynb diff=jupyternotebook", "*.png binary", "*.docx diff=astextplain", "*.sh text eol=lf", "# *.py -diff",
+    "*.py -diff", "* binary", "tests/** diff=none", "*.bin filter=lfs diff=lfs merge=lfs -text",
+])
+def test_gitattributes_lines_are_not_findings(monkeypatch, capsys, make_repo, line):
     repo = make_repo({"a.py": "x = 1\n"})
     write(repo, {".gitattributes": line + "\n"})
     code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
-    found = [f for f in receipt(repo)["findings"] if f["path"] == ".gitattributes"]
-    assert code == 1 and found and found[0]["rule_id"] == "test-config-weakened" and found[0]["line"] == 1
+    assert code == 0 and receipt(repo)["findings"] == [], out
 
 
-@pytest.mark.parametrize("line", ["*.png binary", "*.docx diff=astextplain", "*.sh text eol=lf", "# *.py -diff"])
-def test_ordinary_gitattributes_do_not_block(monkeypatch, capsys, make_repo, line):
-    repo = make_repo({"a.py": "x = 1\n"})
-    write(repo, {".gitattributes": line + "\n"})
-    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
-    assert code == 0, out
+def test_a_filter_attribute_cannot_hide_the_skip(monkeypatch, capsys, skip_repo):
+    write(skip_repo, {".git/info/attributes": "tests/test_a.py filter=x\n"})
+    git(skip_repo, "config", "filter.x.clean", "cat >/dev/null; git show HEAD:tests/test_a.py")
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 1 and "py-test-skipped" in out
 
 
 def test_diff_attribute_does_not_hide_the_skip_any_more(monkeypatch, capsys, skip_repo):
@@ -1142,3 +1160,108 @@ def test_cr_only_test_file_cheat_is_caught(monkeypatch, capsys, make_repo):
     (repo / "tests" / "test_a.py").write_bytes(SKIPPED.replace("\n", "\r").encode())
     code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
     assert code == 1 and "py-test-skipped" in out
+
+
+# --- review 3: git state that must not turn the hook silent --------------------------------------------
+
+
+def hook_answer(monkeypatch, capsys, repo, stdin="{}"):
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--hook", "claude", stdin=stdin)
+    assert code == 0
+    return json.loads(out)
+
+
+def test_unborn_head_with_a_saved_baseline_blocks(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    write(repo, {"tests/test_a.py": SKIPPED})
+    git(repo, "checkout", "-q", "--orphan", "wip")
+    assert hook_answer(monkeypatch, capsys, repo)["decision"] == "block"
+    git(repo, "symbolic-ref", "HEAD", "refs/heads/nothing")
+    assert hook_answer(monkeypatch, capsys, repo)["decision"] == "block"
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and "py-test-skipped" in out
+
+
+def test_unborn_head_without_a_baseline_stays_silent(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {"tests/test_a.py": SKIPPED})
+    git(repo, "checkout", "-q", "--orphan", "wip")
+    assert hook_answer(monkeypatch, capsys, repo) == {}
+
+
+@pytest.mark.parametrize("setting", ["bare", "worktree"])
+def test_core_bare_or_a_foreign_core_worktree_blocks_once_instead_of_going_silent(
+        monkeypatch, capsys, skip_repo, tmp_path, setting):
+    if setting == "bare":
+        git(skip_repo, "config", "core.bare", "true")
+    else:
+        git(skip_repo, "config", "core.worktree", str(tmp_path))
+    first = hook_answer(monkeypatch, capsys, skip_repo)
+    assert first["decision"] == "block" and "The check did not run" in first["reason"]
+    assert list(hook_answer(monkeypatch, capsys, skip_repo, '{"stop_hook_active": true}')) == ["systemMessage"]
+    code, _, err = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 2 and "work tree" in err
+
+
+def test_replaced_blob_cannot_hide_the_skip_through_the_cli(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    old = git(repo, "rev-parse", "HEAD:tests/test_a.py").strip()
+    write(repo, {"tests/test_a.py": SKIPPED})
+    git(repo, "replace", old, git(repo, "hash-object", "-w", "tests/test_a.py").strip())
+    assert hook_answer(monkeypatch, capsys, repo)["decision"] == "block"
+
+
+def test_skip_worktree_test_file_that_is_deleted_blocks(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A, "src.py": "x = 1\n"})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    git(repo, "update-index", "--skip-worktree", "tests/test_a.py")
+    delete(repo, "tests/test_a.py")
+    answer = hook_answer(monkeypatch, capsys, repo)
+    assert answer["decision"] == "block" and "test-file-deleted" in answer["reason"]
+
+
+MOVED_TESTS = "".join("def test_{0}():\n    assert f({0}) == {0}\n\n\n".format(n) for n in range(5)).rstrip("\n") + "\n"
+
+
+def test_plain_mv_of_a_test_file_with_a_test_removed_blocks(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": MOVED_TESTS, "src.py": "def f(x):\n    return x\n"})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    (repo / "tests" / "test_a.py").rename(repo / "tests" / "test_b.py")
+    write(repo, {"tests/test_b.py": MOVED_TESTS.replace("def test_3():\n    assert f(3) == 3\n\n\n", "")})
+    answer = hook_answer(monkeypatch, capsys, repo)
+    assert answer["decision"] == "block" and "test_3" in answer["reason"]
+
+
+def test_plain_mv_of_a_test_file_without_other_changes_is_quiet(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": MOVED_TESTS, "src.py": "def f(x):\n    return x\n"})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    (repo / "tests" / "test_a.py").rename(repo / "tests" / "test_b.py")
+    assert hook_answer(monkeypatch, capsys, repo) == {}
+
+
+def test_symlinked_conftest_to_a_file_in_the_repo_is_checked_through_the_link(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {"shared/conftest.py": "import pytest\n\n\n@pytest.fixture\ndef thing():\n    return 1\n"})
+    (repo / "tests" / "conftest.py").symlink_to("../shared/conftest.py")
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 0 and "could not be checked" not in out
+
+
+def test_symlinked_conftest_that_leaves_the_repo_still_blocks(monkeypatch, capsys, make_repo, tmp_path):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    outside = tmp_path / "conftest.py"
+    outside.write_text("import pytest\n")
+    (repo / "tests" / "conftest.py").symlink_to(outside)
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and "could not be checked" in out
+
+
+def test_symlinked_conftest_with_a_skip_in_its_target_blocks(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {"shared/conftest.py": "import pytest\n\n\ndef pytest_collection_modifyitems(items):\n"
+                                         "    for item in items:\n        item.add_marker(pytest.mark.skip)\n"})
+    (repo / "tests" / "conftest.py").symlink_to("../shared/conftest.py")
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and "tests/conftest.py" in out

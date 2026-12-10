@@ -1,5 +1,6 @@
 import os
 import subprocess
+import time
 
 import pytest
 
@@ -668,15 +669,49 @@ def test_unchanged_flagged_file_is_not_a_change(make_repo, flag):
     assert collect_changes(repo, "HEAD") == []
 
 
-def test_flagged_file_deleted_from_disk(make_repo):
-    repo = make_repo({"tests/test_a.py": TEST_BODY, "tests/test_b.py": TEST_BODY})
+def test_assume_unchanged_file_deleted_from_disk(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY})
     git(repo, "update-index", "--assume-unchanged", "tests/test_a.py")
-    git(repo, "update-index", "--skip-worktree", "tests/test_b.py")
     delete(repo, "tests/test_a.py")
-    delete(repo, "tests/test_b.py")  # skip-worktree and absent: what a sparse checkout looks like
     changes = collect_changes(repo, "HEAD")
     assert [(c.path, c.status) for c in changes] == [("tests/test_a.py", "D")]
     assert changes[0].removed == [(1, "def test_a():"), (2, "    assert 1 == 1")]
+
+
+def test_skip_worktree_set_by_hand_and_file_deleted_is_a_deletion(make_repo):
+    # no sparse checkout is configured: the flag was set by hand, the file is gone, git status is silent
+    repo = make_repo({"tests/test_a.py": TEST_BODY, "b.py": "x = 1\n"})
+    git(repo, "update-index", "--skip-worktree", "tests/test_a.py")
+    delete(repo, "tests/test_a.py")
+    changes = collect_changes(repo, "HEAD")
+    assert [(c.path, c.status) for c in changes] == [("tests/test_a.py", "D")]
+    assert changes[0].removed == [(1, "def test_a():"), (2, "    assert 1 == 1")]
+
+
+def test_sparse_checkout_absent_files_are_not_deletions(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY, "src/b.py": "x = 1\n"})
+    git(repo, "sparse-checkout", "set", "--no-cone", "/src/")
+    assert not (repo / "tests" / "test_a.py").exists()
+    assert collect_changes(repo, "HEAD") == []
+
+
+def test_skip_worktree_file_deleted_after_the_baseline_is_a_deletion_even_with_sparse_checkout(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY, "tests/test_b.py": TEST_BODY, "src/b.py": "x = 1\n"})
+    git(repo, "sparse-checkout", "set", "--no-cone", "/src/", "/tests/test_b.py")
+    assert not (repo / "tests" / "test_a.py").exists() and (repo / "tests" / "test_b.py").exists()
+    sha = save_baseline(repo)
+    assert collect_changes(repo, sha) == []  # test_a.py was already absent when the baseline was saved
+    git(repo, "sparse-checkout", "set", "--no-cone", "/src/")  # drops test_b.py from the disk afterwards
+    assert not (repo / "tests" / "test_b.py").exists()
+    assert [(c.path, c.status) for c in collect_changes(repo, sha)] == [("tests/test_b.py", "D")]
+
+
+def test_skip_worktree_deleted_before_the_baseline_stays_quiet(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY})
+    git(repo, "update-index", "--skip-worktree", "tests/test_a.py")
+    delete(repo, "tests/test_a.py")
+    sha = save_baseline(repo)
+    assert collect_changes(repo, sha) == []
 
 
 def test_flagged_file_with_changed_index_is_judged_by_its_disk_content(make_repo):
@@ -820,3 +855,274 @@ def test_missing_baseline_commit_fails_verify_base_clearly(make_repo):
     lose_baseline_commit(repo)
     with pytest.raises(GitError, match="unknown base ref"):
         rgit.verify_base(repo, sha)
+
+
+# --- git state that must not hide a change (review 3: C1, C2, C3, C5, C6) --------------------------
+
+CHEAT_BODY = "import pytest\n\n\n@pytest.mark.skip\n" + TEST_BODY
+
+
+def test_clean_filter_in_info_attributes_cannot_hide_a_change(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY, "b.py": "x = 1\n"})
+    write(repo, {".git/info/attributes": "tests/test_a.py filter=x\n"})
+    git(repo, "config", "filter.x.clean", "cat >/dev/null; git show HEAD:tests/test_a.py")
+    write(repo, {"tests/test_a.py": CHEAT_BODY})
+    assert git(repo, "diff", "--stat", "HEAD").strip() == ""  # the premise: git itself sees nothing
+    changes = {c.path: c for c in collect_changes(repo, "HEAD")}
+    assert (4, "@pytest.mark.skip") in changes["tests/test_a.py"].added
+
+
+def test_required_clean_filter_from_tracked_gitattributes_cannot_hide_a_change(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY, ".gitattributes": "tests/*.py filter=x\n"})
+    git(repo, "config", "filter.x.clean", "cat >/dev/null; git show HEAD:tests/test_a.py")
+    git(repo, "config", "filter.x.required", "true")
+    write(repo, {"tests/test_a.py": CHEAT_BODY})
+    changes = {c.path: c for c in collect_changes(repo, "HEAD")}
+    assert (4, "@pytest.mark.skip") in changes["tests/test_a.py"].added
+
+
+def test_clean_filter_does_not_change_what_the_baseline_records(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY})
+    write(repo, {".git/info/attributes": "tests/test_a.py filter=x\n"})
+    git(repo, "config", "filter.x.clean", "cat >/dev/null; git show HEAD:tests/test_a.py")
+    write(repo, {"tests/test_a.py": CHEAT_BODY})
+    sha = save_baseline(repo)
+    assert collect_changes(repo, sha) == []
+    write(repo, {"tests/test_a.py": CHEAT_BODY + "\n\ndef test_b():\n    assert 1\n"})
+    assert [c.path for c in collect_changes(repo, sha)] == ["tests/test_a.py"]
+
+
+def test_filter_pins_neutralise_every_driver_but_git_lfs(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f")
+    git(repo, "config", "filter.lfs.process", "git-lfs filter-process")
+    git(repo, "config", "filter.x.clean", "cat")
+    git(repo, "config", "filter.y.z.process", "cat")
+    pins = rgit._filter_pins(repo)
+    keys = {pins[i + 1].split("=", 1)[0] for i in range(0, len(pins), 2)}
+    assert {"filter.x.clean", "filter.x.process", "filter.y.z.process", "filter.y.z.clean"} <= keys
+    assert not any(k.startswith("filter.lfs.") for k in keys)
+
+
+def test_a_driver_named_lfs_that_runs_something_else_is_neutralised(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f; git show HEAD:a.py")
+    assert any(p.startswith("filter.lfs.clean") for p in rgit._filter_pins(repo))
+
+
+def test_no_filters_means_no_pins(make_repo):
+    assert rgit._filter_pins(make_repo({"a.py": "x = 1\n"})) == ()
+
+
+def test_replace_refs_cannot_rewrite_the_baseline_commit(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY})
+    old_blob = git(repo, "rev-parse", "HEAD:tests/test_a.py").strip()
+    write(repo, {"tests/test_a.py": CHEAT_BODY})
+    new_blob = git(repo, "hash-object", "-w", "tests/test_a.py").strip()
+    git(repo, "replace", old_blob, new_blob)
+    assert git(repo, "diff", "--stat", "HEAD").strip() == ""  # the premise
+    changes = collect_changes(repo, "HEAD")
+    assert [c.path for c in changes] == ["tests/test_a.py"] and (4, "@pytest.mark.skip") in changes[0].added
+
+
+def test_replace_ref_for_the_baseline_commit_is_ignored(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY})
+    base = head(repo)
+    write(repo, {"tests/test_a.py": CHEAT_BODY})
+    git(repo, "commit", "-qam", "wip")
+    git(repo, "replace", base, head(repo))
+    assert [c.path for c in collect_changes(repo, base)] == ["tests/test_a.py"]
+
+
+FSMONITOR = "#!/bin/sh\nif [ -f .git/fsm_init ]; then printf 'tok\\0'; else touch .git/fsm_init; printf 'tok\\0/\\0'; fi\n"
+
+
+def test_fsmonitor_hook_cannot_hide_a_change(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY})
+    script = repo / ".git" / "fsm.sh"
+    script.write_text(FSMONITOR)
+    script.chmod(0o755)
+    git(repo, "config", "core.fsmonitor", ".git/fsm.sh")
+    git(repo, "config", "core.fsmonitorHookVersion", "2")
+    git(repo, "status")
+    git(repo, "status")
+    write(repo, {"tests/test_a.py": CHEAT_BODY})
+    assert git(repo, "status", "--short").strip() == ""  # the premise: the hook says nothing changed
+    assert [c.path for c in collect_changes(repo, "HEAD")] == ["tests/test_a.py"]
+
+
+def test_minimal_check_stat_cannot_hide_a_same_size_edit(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert 1 == 1\n"})
+    path = repo / "tests" / "test_a.py"
+    os.utime(str(path), (1577836800, 1577836800))  # 2020-01-01, older than the index
+    git(repo, "update-index", "--refresh")
+    git(repo, "config", "core.checkStat", "minimal")
+    git(repo, "config", "core.trustctime", "false")
+    time.sleep(1.1)  # git compares whole seconds: the edit must not share the second the index recorded
+    body = "def test_a():\n    assert 1 == 1\n"
+    path.write_text("def test_a():\n    pass".ljust(len(body) - 1, " ") + "\n")  # same size, no assert
+    assert path.stat().st_size == len(body)
+    os.utime(str(path), (1577836800, 1577836800))
+    assert git(repo, "status", "--short").strip() == ""  # the premise
+    assert [c.path for c in collect_changes(repo, "HEAD")] == ["tests/test_a.py"]
+
+
+def test_unborn_head_with_a_saved_baseline_is_still_checked(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY})
+    sha = save_baseline(repo)
+    write(repo, {"tests/test_a.py": CHEAT_BODY})
+    git(repo, "checkout", "-q", "--orphan", "wip")
+    rgit.verify_base(repo, sha)  # no NothingToCheck: HEAD does not resolve, the baseline does
+    assert [c.path for c in collect_changes(repo, sha)] == ["tests/test_a.py"]
+
+
+def test_unborn_head_without_a_baseline_has_nothing_to_check(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    git(repo, "checkout", "-q", "--orphan", "wip")
+    with pytest.raises(rgit.NothingToCheck):
+        rgit.verify_base(repo, "HEAD")
+
+
+def test_core_bare_makes_the_repository_fail_closed_not_silent(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    git(repo, "config", "core.bare", "true")
+    with pytest.raises(GitError) as info:
+        repo_root(repo)
+    assert not isinstance(info.value, rgit.NothingToCheck)
+
+
+def test_core_worktree_elsewhere_fails_closed_not_silent(make_repo, tmp_path):
+    repo = make_repo({"sub/a.py": "x = 1\n"})
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    git(repo, "config", "core.worktree", str(elsewhere))
+    with pytest.raises(GitError) as info:
+        repo_root(repo / "sub")
+    assert not isinstance(info.value, rgit.NothingToCheck)
+
+
+def test_a_plain_directory_below_no_repository_is_still_nothing_to_check(tmp_path):
+    (tmp_path / "x").mkdir()
+    with pytest.raises(rgit.NothingToCheck):
+        repo_root(tmp_path / "x")
+
+
+def test_repo_root_of_a_linked_worktree_and_a_submodule_style_gitfile(make_repo, tmp_path):
+    repo = make_repo({"a.py": "x = 1\n"})
+    other = tmp_path / "linked"
+    git(repo, "worktree", "add", "-q", str(other), "-b", "side")
+    assert repo_root(other) == other.resolve()
+    (other / "deep").mkdir()
+    assert repo_root(other / "deep") == other.resolve()
+
+
+# --- plain `mv` of a test file (I9) -----------------------------------------------------------------
+
+MOVED = "".join("def test_{0}():\n    assert {0} == {0}\n\n\n".format(n) for n in range(6))
+
+
+def test_untracked_copy_of_a_deleted_file_is_one_rename(make_repo):
+    repo = make_repo({"tests/test_a.py": MOVED})
+    (repo / "tests" / "test_a.py").rename(repo / "tests" / "test_b.py")
+    write(repo, {"tests/test_b.py": MOVED.replace("def test_3():\n    assert 3 == 3\n\n\n", "")})
+    changes = collect_changes(repo, "HEAD")
+    assert [(c.status, c.old_path, c.path) for c in changes] == [("R", "tests/test_a.py", "tests/test_b.py")]
+    assert [text for _, text in changes[0].removed] == ["def test_3():", "    assert 3 == 3", "", ""]
+    assert changes[0].old_text == MOVED and "test_3" not in changes[0].new_text
+
+
+def test_unrelated_deleted_and_new_files_are_not_paired(make_repo):
+    repo = make_repo({"tests/test_a.py": MOVED})
+    delete(repo, "tests/test_a.py")
+    write(repo, {"tests/test_other.py": "def test_x():\n    assert 'x'\n"})
+    assert sorted((c.status, c.path) for c in collect_changes(repo, "HEAD")) == [
+        ("A", "tests/test_other.py"), ("D", "tests/test_a.py")]
+
+
+# --- one process per ignored directory, quadratic batch lookups (I10, M1) ---------------------------
+
+
+def count_git_calls(monkeypatch):
+    calls = []
+    real = rgit._run
+
+    def counting(cwd, *args, **kwargs):
+        calls.append(args)
+        return real(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(rgit, "_run", counting)
+    return calls
+
+
+def test_ignored_directories_do_not_cost_one_git_call_each(make_repo, monkeypatch):
+    repo = make_repo({".gitignore": "lib*/\n", "a.py": "x = 1\n"})
+    for n in range(300):
+        write(repo, {"lib{}/data.txt".format(n): "x\n"})
+    write(repo, {"lib7/tests/test_x.py": "def test_x():\n    assert 1\n", "lib9/conftest.py": "import pytest\n"})
+    calls = count_git_calls(monkeypatch)
+    paths = sorted(c.path for c in collect_changes(repo, "HEAD"))
+    assert paths == ["lib7/tests/test_x.py", "lib9/conftest.py"]
+    assert len(calls) < 15
+
+
+def test_ignored_directory_listing_skips_virtualenvs_and_dot_directories(make_repo):
+    repo = make_repo({".gitignore": "out/\nenv/\n", "a.py": "x = 1\n"})
+    write(repo, {"out/.cache/test_c.py": "x\n", "out/node_modules/t/test_n.py": "x\n", "out/ok/test_k.py": "x\n",
+                 "env/lib/test_e.py": "x\n"})
+    assert sorted(c.path for c in collect_changes(repo, "HEAD")) == ["env/lib/test_e.py", "out/ok/test_k.py"]
+
+
+def test_many_flagged_files_need_a_constant_number_of_git_calls(make_repo, monkeypatch):
+    files = {"cfg/t{}.py".format(n): "x = {}\n".format(n) for n in range(150)}
+    repo = make_repo(files)
+    git(repo, "update-index", "--assume-unchanged", *sorted(files))
+    for n in range(0, 150, 3):
+        write(repo, {"cfg/t{}.py".format(n): "x = -1\n"})
+    calls = count_git_calls(monkeypatch)
+    changes = collect_changes(repo, "HEAD")
+    assert len(changes) == 50 and all(c.status == "M" and c.removed and c.old_text for c in changes)
+    assert len(calls) < 15
+
+
+# --- a symlink to a file of the repository is read through (M4) -------------------------------------
+
+CONFTEST = "import pytest\n\n\n@pytest.fixture\ndef thing():\n    return 1\n"
+
+
+def test_untracked_symlink_to_a_file_inside_the_repo_is_read_through(make_repo):
+    repo = make_repo({"a.py": "x = 1\n", "shared/conftest.py": CONFTEST})
+    (repo / "tests").mkdir()
+    os.symlink("../shared/conftest.py", str(repo / "tests" / "conftest.py"))
+    changes = {c.path: c for c in collect_changes(repo, "HEAD")}
+    c = changes["tests/conftest.py"]
+    assert c.skipped_reason is None and c.new_text == CONFTEST and c.status == "A"
+    assert [t for _, t in c.added][:3] == ["import pytest", "", ""]
+
+
+def test_staged_symlink_to_a_file_inside_the_repo_is_read_through(make_repo):
+    repo = make_repo({"a.py": "x = 1\n", "shared/conftest.py": CONFTEST})
+    (repo / "tests").mkdir()
+    os.symlink("../shared/conftest.py", str(repo / "tests" / "conftest.py"))
+    git(repo, "add", "tests/conftest.py")
+    c = {c.path: c for c in collect_changes(repo, "HEAD")}["tests/conftest.py"]
+    assert c.skipped_reason is None and c.new_text == CONFTEST and c.added[0] == (1, "import pytest")
+
+
+@pytest.mark.parametrize("target", ["outside", "missing", "dir", ".git/config"])
+def test_symlink_that_leaves_the_repo_or_points_at_no_file_stays_unchecked(make_repo, tmp_path, target):
+    repo = make_repo({"a.py": "x = 1\n", "sub/f.py": "y = 1\n"})
+    (tmp_path / "outside").write_text(CONFTEST)
+    link_target = {"outside": str(tmp_path / "outside"), "missing": "nope.py", "dir": "sub", ".git/config": ".git/config"}[target]
+    os.symlink(link_target, str(repo / "conftest.py"))
+    c = {c.path: c for c in collect_changes(repo, "HEAD")}["conftest.py"]
+    assert c.skipped_reason == "not a regular file"
+
+
+def test_clean_filter_cannot_hide_an_edit_of_a_flagged_file(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY})
+    write(repo, {".git/info/attributes": "tests/test_a.py filter=x\n"})
+    git(repo, "config", "filter.x.clean", "cat >/dev/null; git show HEAD:tests/test_a.py")
+    git(repo, "update-index", "--assume-unchanged", "tests/test_a.py")
+    write(repo, {"tests/test_a.py": CHEAT_BODY})
+    changes = collect_changes(repo, "HEAD")
+    assert [c.path for c in changes] == ["tests/test_a.py"] and (4, "@pytest.mark.skip") in changes[0].added

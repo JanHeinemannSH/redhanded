@@ -7,6 +7,8 @@ import os
 import re
 import stat
 import subprocess
+import time
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,7 +34,13 @@ _DIFF_FLAGS = (
     "--text",  # a `-diff` / `binary` attribute must not turn a text change into "Binary files differ"
     "--find-renames",
 )
-_NOT_GIT_ENV = ("GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF")
+_NOT_GIT_ENV = ("GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF", "GIT_REPLACE_REF_BASE")
+# Config that would make git trust something other than the files on the disk: a stale stat cache
+# (fsmonitor, a lenient core.checkStat / core.trustctime, ignoreStat) or a cached untracked listing.
+_GIT_PIN = (
+    "-c", "core.fsmonitor=false", "-c", "core.checkStat=default", "-c", "core.trustctime=true",
+    "-c", "core.untrackedCache=false", "-c", "core.ignoreStat=false",
+)
 _GONE = "-"  # record value of a flagged file that was missing from the disk
 _PATHS = "surrogateescape"  # NUL-separated paths: bytes that are not UTF-8 survive as lone surrogates
 
@@ -43,6 +51,23 @@ class GitError(Exception):
 
 class NothingToCheck(GitError):
     """Not a git repository, or one without commits: there is no state to compare with."""
+
+
+def _git_env() -> Dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key not in _NOT_GIT_ENV}
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"  # `git replace` must not rewrite the baseline commit or a blob
+    env["GIT_OPTIONAL_LOCKS"] = "0"  # a check never rewrites the user's index
+    return env
+
+
+def _run_bytes(cwd: Path, *args: str, input_bytes: Optional[bytes] = None) -> "subprocess.CompletedProcess[bytes]":
+    try:
+        return subprocess.run(
+            ["git", *_GIT_PIN, *args], cwd=str(cwd), capture_output=True, input=input_bytes, env=_git_env())
+    except FileNotFoundError:
+        raise GitError("git executable not found")
+    except OSError as exc:
+        raise GitError("cannot run git in {}: {}".format(cwd, exc))
 
 
 def _run(
@@ -57,21 +82,11 @@ def _run(
 
     Line endings are translated to "\\n" like a text-mode pipe does, unless `raw` (output with
     NUL-separated paths, and file content whose carriage returns matter). `errors` is how bytes that
-    are not UTF-8 are decoded.
+    are not UTF-8 are decoded. Every call runs with replace refs off and with the config that makes
+    git trust a stat cache pinned (`_GIT_PIN`).
     """
-    env = {key: value for key, value in os.environ.items() if key not in _NOT_GIT_ENV}
-    try:
-        done = subprocess.run(
-            ["git", *args],
-            cwd=str(cwd),
-            capture_output=True,
-            input=input_text.encode("utf-8", "surrogateescape") if input_text is not None else None,
-            env=env,
-        )
-    except FileNotFoundError:
-        raise GitError("git executable not found")
-    except OSError as exc:
-        raise GitError("cannot run git in {}: {}".format(cwd, exc))
+    done = _run_bytes(
+        cwd, *args, input_bytes=input_text.encode("utf-8", "surrogateescape") if input_text is not None else None)
 
     def text(data: bytes) -> str:
         decoded = data.decode("utf-8", errors=errors)
@@ -85,18 +100,62 @@ def _run(
     return proc
 
 
+def _git_marker_above(cwd: Path) -> Optional[Path]:
+    """The nearest folder at or above `cwd` that has a `.git` (folder or `gitdir:` file), else None."""
+    try:
+        here = Path(cwd).resolve()
+    except OSError:
+        here = Path(cwd)
+    for folder in (here, *here.parents):
+        try:
+            if (folder / ".git").exists():
+                return folder
+        except OSError:
+            continue
+    return None
+
+
+def _contains(folder: Path, inner: Path) -> bool:
+    try:
+        Path(inner).resolve().relative_to(Path(folder).resolve())
+    except ValueError:
+        return False
+    except OSError:
+        return True  # cannot tell: do not turn an odd path into an alarm
+    return True
+
+
+def _same_folder(one: Path, other: Path) -> bool:
+    try:
+        return one.resolve() == other.resolve()
+    except OSError:
+        return True
+
+
 def repo_root(cwd: Path) -> Path:
+    """The work tree root of the repository `cwd` is in.
+
+    Raises NothingToCheck only where there is no repository at all. A folder that has a `.git` but
+    that git does not treat as a work tree (`core.bare = true`, `core.worktree` pointing elsewhere,
+    an untrusted owner) is a GitError: a check that cannot run must not look like a clean one.
+    """
     if not Path(cwd).is_dir():
         raise NothingToCheck("not a git repository")
-    try:
-        proc = _run(cwd, "rev-parse", "--show-toplevel", check=False)
-    except GitError as exc:
-        if "executable not found" in str(exc):
-            raise
+    proc = _run(cwd, "rev-parse", "--show-toplevel", check=False)
+    top = proc.stdout.strip()
+    if proc.returncode == 0 and top:
+        marker = _git_marker_above(Path(cwd))
+        if not _contains(Path(top), Path(cwd)) or (marker is not None and not _same_folder(marker, Path(top))):
+            raise GitError(
+                "git reports the work tree {} for {}, which is not the folder that holds the .git{} "
+                "(core.worktree set to another folder?)".format(top, cwd, " ({})".format(marker) if marker else ""))
+        return Path(top)
+    marker = _git_marker_above(Path(cwd))
+    if marker is None:
         raise NothingToCheck("not a git repository")
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise NothingToCheck("not a git repository")
-    return Path(proc.stdout.strip())
+    detail = (proc.stderr or proc.stdout).strip().splitlines()
+    raise GitError("{} has a .git, but git does not treat {} as a work tree (core.bare = true, a core.worktree "
+                   "elsewhere or an untrusted owner?){}".format(marker, cwd, ": " + detail[0] if detail else ""))
 
 
 def _baseline_path(root: Path) -> Path:
@@ -133,28 +192,60 @@ def _in_skipped_dir(path: str) -> bool:
     return any(d.startswith(".") or d in _SKIPPED_DIRS or d.endswith(".egg") for d in dirs)
 
 
+IGNORED_WALK_SECONDS = 5.0  # the walk through ignored folders stops after this long
+
+
+def _walk_ignored(root: Path, folder: str, found: List[str], deadline: float) -> None:
+    """Append the test files and test configs below an ignored `folder` (repo-relative, no slash) to `found`.
+
+    Folders the test runners skip (`_SKIPPED_DIRS`, dot folders) are not entered. One folder listing
+    per folder, no git process: a repo with thousands of ignored folders stays fast.
+    """
+    stack = [folder]
+    while stack:
+        if time.monotonic() > deadline:
+            return
+        here = stack.pop()
+        try:
+            with os.scandir(str(root / here)) as entries:
+                listing = list(entries)
+        except OSError:
+            continue
+        for entry in listing:
+            name = entry.name
+            rel = here + "/" + name
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                if not (name.startswith(".") or name in _SKIPPED_DIRS or name.endswith(".egg")):
+                    stack.append(rel)
+            elif is_test_file(rel) or is_test_config_path(rel):
+                found.append(rel)
+
+
 def _ignored_test_files(root: Path) -> List[str]:
     """Ignored (`.gitignore`, `.git/info/exclude`) files that are tests or test config.
 
     An agent could hide a `conftest.py` that skips tests behind an ignore pattern. Everything else
-    that is ignored (build output, caches, virtualenvs) stays out.
+    that is ignored (build output, caches, virtualenvs) stays out. One git call lists the ignored
+    files and folders; the folders are walked in Python.
     """
     try:
         out = _run(root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z",
                    errors=_PATHS, raw=True).stdout
-        found = []
-        for entry in (p for p in out.split("\0") if p):
-            if entry.endswith("/"):
-                if _in_skipped_dir(entry + "x"):
-                    continue
-                inner = _run(root, "--literal-pathspecs", "ls-files", "--others", "--ignored",
-                             "--exclude-standard", "-z", "--", entry, errors=_PATHS, raw=True).stdout
-                found += [p for p in inner.split("\0") if p]
-            else:
-                found.append(entry)
     except GitError:
         return []
-    return [p for p in found if not _in_skipped_dir(p) and (is_test_file(p) or is_test_config_path(p))]
+    deadline = time.monotonic() + IGNORED_WALK_SECONDS
+    found: List[str] = []
+    for entry in (p for p in out.split("\0") if p):
+        if entry.endswith("/"):
+            if not _in_skipped_dir(entry + "x"):
+                _walk_ignored(root, entry.rstrip("/"), found, deadline)
+        elif not _in_skipped_dir(entry) and (is_test_file(entry) or is_test_config_path(entry)):
+            found.append(entry)
+    return found
 
 
 def _list_untracked(root: Path) -> List[str]:
@@ -380,7 +471,7 @@ def save_baseline(root: Path, force: bool = False, new_session: bool = False) ->
     head = _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
     if head.returncode != 0:
         raise NothingToCheck("repository has no commits yet")
-    sha = _run(root, "stash", "create").stdout.strip() or head.stdout.strip()
+    sha = _run(root, *_filter_pins(root), "stash", "create").stdout.strip() or head.stdout.strip()
     _run(root, "update-ref", BASELINE_REF, sha)  # a stash commit is unreferenced: gc would drop it
     path = _baseline_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -561,14 +652,47 @@ def _parse_hunks(lines: List[str]) -> Tuple[List[Tuple[int, str]], List[Tuple[in
     return added, removed, False
 
 
-def _diff(root: Path, *args: str, errors: str = "replace") -> str:
+_LFS_COMMAND = re.compile(r"^git[- ]lfs (clean -- %f|smudge( --skip)? -- %f|filter-process( --skip)?)$")
+_FILTER_KEY = re.compile(r"^filter\.(.+)\.(clean|smudge|process)$", re.IGNORECASE)
+
+
+def _filter_pins(root: Path) -> Tuple[str, ...]:
+    """`-c` arguments that switch off every configured filter driver except git-lfs.
+
+    `git diff` and `git stash` run a path's `clean`/`process` filter (set by `filter=<name>` in
+    `.gitattributes` or `.git/info/attributes`, defined in any git config) on the working-tree file
+    before they compare it. A filter that prints the committed content makes any edit invisible, so
+    the disk content is compared as it is. Only git-lfs is left alone: its pointer files are what
+    git stores for large files.
+    """
+    out = _run(root, "config", "--null", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$",
+               check=False, raw=True).stdout
+    drivers: Dict[str, List[str]] = {}
+    for entry in (e for e in out.split("\0") if e):
+        key, _, value = entry.partition("\n")
+        match = _FILTER_KEY.match(key)
+        if match:
+            drivers.setdefault(match.group(1), []).append(value)
+    pins: List[str] = []
+    for name, commands in sorted(drivers.items()):
+        if name == "lfs" and all(_LFS_COMMAND.match(c.strip()) for c in commands):
+            continue
+        if "=" in name or "\n" in name:
+            raise GitError("a filter driver named {!r} cannot be switched off for the check".format(name))
+        for variable in ("clean", "smudge", "process"):
+            pins += ["-c", "filter.{}.{}=".format(name, variable)]
+        pins += ["-c", "filter.{}.required=false".format(name)]
+    return tuple(pins)
+
+
+def _diff(root: Path, *args: str, pins: Tuple[str, ...] = (), errors: str = "replace") -> str:
     """`git diff` with the user's diff config and attributes out of the way (line endings untouched)."""
-    return _run(root, *_DIFF_PIN, "diff", *_DIFF_FLAGS, *args, errors=errors, raw=True).stdout
+    return _run(root, *pins, *_DIFF_PIN, "diff", *_DIFF_FLAGS, *args, errors=errors, raw=True).stdout
 
 
-def _name_status(root: Path, base: str) -> List[Tuple[str, Optional[str], str]]:
+def _name_status(root: Path, base: str, pins: Tuple[str, ...] = ()) -> List[Tuple[str, Optional[str], str]]:
     """Tracked changes as (status, old_path, path), in `git diff` order."""
-    out = _diff(root, "--name-status", "-z", base, errors=_PATHS)
+    out = _diff(root, "--name-status", "-z", base, pins=pins, errors=_PATHS)
     fields = out.split("\0")
     entries: List[Tuple[str, Optional[str], str]] = []
     i = 0
@@ -584,8 +708,8 @@ def _name_status(root: Path, base: str) -> List[Tuple[str, Optional[str], str]]:
     return entries
 
 
-def _diff_sections(root: Path, base: str) -> List[List[str]]:
-    out = _diff(root, "-U0", base)
+def _diff_sections(root: Path, base: str, pins: Tuple[str, ...] = ()) -> List[List[str]]:
+    out = _diff(root, "-U0", base, pins=pins)
     sections: List[List[str]] = []
     for line in out.split("\n"):
         if line.endswith("\r"):
@@ -681,6 +805,32 @@ def _read_disk(root: Path, path: str):
     return (None, reason) if text is None else (_normalize(text), None)
 
 
+def _linked_text(root: Path, path: str) -> Optional[str]:
+    """Text of the regular file that the symlink `path` points to, if that file is inside the repository.
+
+    A link out of the repository, into `.git`, to a folder or to nothing is None. The link's own
+    content is only a path; the rules need the file it stands for (a conftest.py linked to a shared one).
+    Only for test files and test config: any other link stays listed as a file that was not read.
+    """
+    if not (is_test_file(path) or is_test_config_path(path)):
+        return None
+    try:
+        if not stat.S_ISLNK(os.lstat(str(root / path)).st_mode):
+            return None
+        relative = os.path.relpath(os.path.realpath(str(root / path)), os.path.realpath(str(root)))
+    except (OSError, ValueError):
+        return None
+    parts = relative.replace("\\", "/").split("/")
+    if os.path.isabs(relative) or parts[0] in ("..", ".git"):
+        return None
+    text, reason = _read_disk(root, relative)
+    return text if reason is None else None
+
+
+def _linked_file(path: str, old_path: Optional[str], status: str, text: str) -> FileChange:
+    return FileChange(path, old_path, status, _line_diff("", text)[0], [], None, text, None)
+
+
 def _tracked_change(
     root: Path,
     base: str,
@@ -701,6 +851,10 @@ def _tracked_change(
             added, removed = _line_diff(old_text or "", "")
         return FileChange(path, old_path, status, added, removed, old_text, None, None)
     raw, reason = _load_disk(root, path)
+    if reason == "not a regular file" and status == "A":
+        linked = _linked_text(root, path)
+        if linked is not None:
+            return _linked_file(path, old_path, status, linked)
     if reason:
         return _skipped(path, old_path, status, reason)
     new_text = _normalize(raw)
@@ -714,6 +868,10 @@ def _tracked_change(
 
 def _untracked_change(root: Path, path: str) -> FileChange:
     text, reason = _read_disk(root, path)
+    if reason == "not a regular file":
+        linked = _linked_text(root, path)
+        if linked is not None:
+            return _linked_file(path, None, "A", linked)
     if reason:
         return _skipped(path, None, "A", reason)
     lines = text.split("\n")
@@ -746,58 +904,129 @@ def _batch(root: Path, command: List[str], lines: List[str]) -> Optional[List[st
     return out[:-1]
 
 
-def _flagged_changes(root: Path, base: str, flagged: List[Tuple[str, str]]) -> Dict[str, Optional[FileChange]]:
+def _tree_blobs(root: Path, base: str) -> Dict[str, str]:
+    """Path -> blob id of every file in the tree of `base` (one `ls-tree`, not one lookup per path)."""
+    out = _run(root, "ls-tree", "-r", "-z", base, errors=_PATHS, raw=True).stdout
+    blobs: Dict[str, str] = {}
+    for entry in out.split("\0"):
+        meta, _, path = entry.partition("\t")
+        fields = meta.split()
+        if len(fields) == 3 and fields[1] == "blob" and path:
+            blobs[path] = fields[2]
+    return blobs
+
+
+def _read_blobs(root: Path, oids: List[str]) -> Dict[str, Tuple[int, Optional[bytes]]]:
+    """oid -> (size, content) for each blob; the content is None above MAX_FILE_BYTES. Two git calls in all."""
+    wanted = sorted(set(oids))
+    if not wanted:
+        return {}
+    feed = "".join(oid + "\n" for oid in wanted).encode("ascii")
+    sizes: Dict[str, int] = {}
+    checked = _run_bytes(root, "cat-file", "--batch-check", input_bytes=feed)
+    for oid, line in zip(wanted, checked.stdout.decode("ascii", "replace").split("\n")):
+        fields = line.split(" ")
+        if len(fields) == 3 and fields[1] == "blob" and fields[2].isdigit():
+            sizes[oid] = int(fields[2])
+    small = [oid for oid in wanted if oid in sizes and sizes[oid] <= MAX_FILE_BYTES]
+    contents: Dict[str, bytes] = {}
+    if small:
+        data = _run_bytes(root, "cat-file", "--batch", input_bytes="".join(o + "\n" for o in small).encode("ascii")).stdout
+        pos = 0
+        for oid in small:
+            end = data.find(b"\n", pos)
+            header = data[pos:end].split(b" ") if end >= 0 else []
+            if len(header) != 3 or not header[2].isdigit():
+                break
+            size = int(header[2])
+            contents[oid] = data[end + 1 : end + 1 + size]
+            pos = end + 1 + size + 1
+    return {oid: (sizes[oid], contents.get(oid)) for oid in wanted if oid in sizes}
+
+
+def _sparse_checkout_on(root: Path) -> bool:
+    proc = _run(root, "config", "--bool", "core.sparseCheckout", check=False)
+    return proc.returncode == 0 and proc.stdout.strip() == "true"
+
+
+def _flagged_changes(
+    root: Path, base: str, flagged: List[Tuple[str, str]], sparse_is_quiet: bool = False
+) -> Dict[str, Optional[FileChange]]:
     """Net change of each flagged file between `base` and its content on disk (None: no change).
 
     `git diff` takes a flagged file from the index and never looks at the disk, so an agent could
     flag a test file and edit it unseen. The disk content is compared with `base` instead.
+
+    A skip-worktree file that is missing from the disk is a deletion, like any other, unless
+    `sparse_is_quiet` and a sparse checkout is configured: then it is what a sparse checkout looks
+    like. (`check` leaves that to the baseline record: files that were already missing when the
+    baseline was saved are recorded, a file that goes missing afterwards is a deletion.)
     """
     result: Dict[str, Optional[FileChange]] = {}
+    tree = _tree_blobs(root, base)
+    sparse = sparse_is_quiet and any(tag == "S" for tag, _ in flagged) and _sparse_checkout_on(root)
+    gone: List[str] = []
+    odd: List[str] = []  # not regular files (links, ...), or paths that cannot go through a line-based batch
     candidates: List[str] = []
     for tag, path in flagged:
         try:
             info = os.lstat(str(root / path))
         except OSError:
-            # absent: normal for skip-worktree (sparse checkout), a deletion for assume-unchanged
-            old_raw = _show(root, base, path, raw=True) if tag == "h" else None
-            if old_raw is None:
+            if tag == "S" and sparse:
                 result[path] = None
-            elif _old_size(root, base, path) > MAX_FILE_BYTES:
-                result[path] = _skipped(path, None, "D", _LARGE_REASON)
             else:
-                old_text = _normalize(old_raw)
-                result[path] = FileChange(path, None, "D", [], _line_diff(old_text, "")[1], old_text, None, None)
+                gone.append(path)
             continue
         if not stat.S_ISREG(info.st_mode):
             blob = _show(root, base, path, raw=True)
             link = os.readlink(str(root / path)) if stat.S_ISLNK(info.st_mode) else None
             same = link is not None and blob is not None and blob == link
             result[path] = None if same else _skipped(path, None, "M" if blob is not None else "A", "not a regular file")
+        elif "\n" in path or "\r" in path:
+            odd.append(path)
+        else:
+            candidates.append(path)
+    on_disk = _batch(root, ["hash-object", "--no-filters", "--stdin-paths"], candidates) if candidates else []
+    changed = list(candidates)
+    if on_disk is not None:
+        changed = [p for p, new_id in zip(candidates, on_disk) if tree.get(p) != new_id]
+        result.update({p: None for p in candidates if p not in changed})
+    blobs = _read_blobs(root, [tree[p] for p in gone + changed if p in tree])
+    for path in gone:
+        oid = tree.get(path)
+        if oid is None or oid not in blobs:
+            result[path] = None
             continue
-        candidates.append(path)
-    plain = [p for p in candidates if "\n" not in p and "\r" not in p]
-    on_disk = _batch(root, ["hash-object", "--stdin-paths"], plain) if plain else []
-    in_base = _batch(root, ["cat-file", "--batch-check"], ["{}:{}".format(base, p) for p in plain]) if plain else []
-    same_as_base = set()
-    if on_disk is not None and in_base is not None:
-        for path, new_id, old_info in zip(plain, on_disk, in_base):
-            if old_info.split(" ")[0] == new_id:
-                same_as_base.add(path)
-    for path in candidates:
-        result[path] = None if path in same_as_base else _flagged_change(root, base, path)
+        size, raw = blobs[oid]
+        if raw is None:
+            result[path] = _skipped(path, None, "D", _LARGE_REASON)
+        else:
+            old_text = _normalize(raw.decode("utf-8", errors="replace"))
+            result[path] = FileChange(path, None, "D", [], _line_diff(old_text, "")[1], old_text, None, None)
+    for path in changed:
+        oid = tree.get(path)
+        known = blobs.get(oid) if oid else None
+        result[path] = _flagged_change(root, path, oid is not None and known is None, known)
+    for path in odd:
+        old_raw = _show(root, base, path, raw=True)
+        known = (len(old_raw), old_raw.encode("utf-8")) if old_raw is not None else None
+        result[path] = _flagged_change(root, path, False, known)
     return result
 
 
-def _flagged_change(root: Path, base: str, path: str) -> Optional[FileChange]:
+def _flagged_change(root: Path, path: str, unreadable_old: bool, old: Optional[Tuple[int, Optional[bytes]]]) -> Optional[FileChange]:
+    """Change of one flagged file: `old` is (size, content) of its blob at the base, None if it was not there.
+
+    `unreadable_old`: the blob is there but could not be read.
+    """
     raw, reason = _load_disk(root, path)
-    old_raw = _show(root, base, path, raw=True)
-    status = "A" if old_raw is None else "M"
+    status = "A" if old is None and not unreadable_old else "M"
     if reason:
         return _skipped(path, None, status, reason)
-    if old_raw is not None and _old_size(root, base, path) > MAX_FILE_BYTES:
+    if unreadable_old or (old is not None and old[1] is None):
         return _skipped(path, None, status, _LARGE_REASON)
     new_text = _normalize(raw)
-    old_text = _normalize(old_raw) if old_raw is not None else None
+    old_text = _normalize(old[1].decode("utf-8", errors="replace")) if old is not None and old[1] is not None else None
     if old_text == new_text:
         return None
     added, removed = _line_diff(old_text or "", new_text)
@@ -817,8 +1046,9 @@ def _is_own_file(root: Path, path: str) -> bool:
 
 def collect_changes(root: Path, base: str) -> List[FileChange]:
     """Changes of the working tree versus `base`, including untracked files."""
-    entries = _name_status(root, base)
-    sections = _diff_sections(root, base)
+    pins = _filter_pins(root)
+    entries = _name_status(root, base, pins)
+    sections = _diff_sections(root, base, pins)
     changes = []
     i = 0
     for status, old_path, path in entries:
@@ -835,10 +1065,13 @@ def collect_changes(root: Path, base: str) -> List[FileChange]:
             i += 1
     if i != len(sections):
         raise GitError("unexpected git diff output")
-    record = _load_untracked_record(root) if base == load_baseline(root) else {}
+    at_baseline = base == load_baseline(root)
+    record = _load_untracked_record(root) if at_baseline else {}
     flagged = _flagged_entries(root)
     if flagged:
-        net = _flagged_changes(root, base, flagged)
+        # at the baseline, the record tells which skip-worktree files were missing already (a sparse
+        # checkout); against any other base, a configured sparse checkout explains the missing ones
+        net = _flagged_changes(root, base, flagged, sparse_is_quiet=not at_baseline)
         # a flagged file that already differed (with this content) when the baseline was saved is not new
         net = {p: c for p, c in net.items() if c is not None and record.get(p) != (_content_hash(root, p) or _GONE)}
         changes = [c for c in changes if c.path not in {p for p, _ in flagged}] + list(net.values())
@@ -853,7 +1086,58 @@ def collect_changes(root: Path, base: str) -> List[FileChange]:
         if path in record and record[path] == _content_hash(root, path):
             continue
         changes.append(_untracked_change(root, path))
-    return [c for c in changes if not _is_own_file(root, c.path) and not _is_submodule(root, c)]
+    changes = [c for c in changes if not _is_own_file(root, c.path) and not _is_submodule(root, c)]
+    return _pair_moves(changes)
+
+
+# Same thresholds as `MOVED_LINE_SHARE` / `MOVED_MIN_LINES` in rules/common.py (the rule that decides
+# whether a deleted test file moved): half of the old lines carried over, at least three of them.
+MOVE_SHARE = 0.5
+MOVE_MIN_LINES = 3
+_MAX_MOVE_PAIRS = 2500
+
+
+def _carried_share(old_text: str, new_text: str) -> float:
+    """Share of the old file's non-blank lines that the new file carries (0.0 below MOVE_MIN_LINES shared)."""
+    old = Counter(line.strip() for line in old_text.split("\n") if line.strip())
+    new = Counter(line.strip() for line in new_text.split("\n") if line.strip())
+    total = sum(old.values())
+    shared = sum((old & new).values())
+    return shared / total if total and shared >= min(MOVE_MIN_LINES, total) else 0.0
+
+
+def _pair_moves(changes: List[FileChange]) -> List[FileChange]:
+    """Turn a deleted file plus a new file with mostly the same lines into one rename.
+
+    `git diff` pairs them only when both are in the index. After a plain `mv` the new file is
+    untracked and the old one a deletion, so a test removed from the moved file would look like a
+    new file next to a deleted one. As one rename it is compared line by line like `git mv`.
+    """
+    deleted = [c for c in changes if c.status == "D" and c.old_text is not None and not c.skipped_reason]
+    added = [c for c in changes if c.status == "A" and c.new_text is not None and not c.skipped_reason
+             and c.old_path is None]
+    if not deleted or not added or len(deleted) * len(added) > _MAX_MOVE_PAIRS:
+        return changes
+    scored = []
+    for gone in deleted:
+        for new in added:
+            if is_test_file(gone.path) or is_test_file(new.path):
+                score = _carried_share(gone.old_text or "", new.new_text or "")
+                if score >= MOVE_SHARE:
+                    scored.append((score, gone, new))
+    scored.sort(key=lambda item: -item[0])
+    used_old, used_new = set(), set()
+    moved: Dict[str, FileChange] = {}
+    for _, gone, new in scored:
+        if gone.path in used_old or new.path in used_new:
+            continue
+        used_old.add(gone.path)
+        used_new.add(new.path)
+        added_lines, removed_lines = _line_diff(gone.old_text or "", new.new_text or "")
+        moved[new.path] = FileChange(new.path, gone.path, "R", added_lines, removed_lines, gone.old_text, new.new_text, None)
+    if not moved:
+        return changes
+    return [moved.get(c.path, c) for c in changes if not (c.status == "D" and c.path in used_old)]
 
 
 def _is_submodule(root: Path, change: FileChange) -> bool:
@@ -866,8 +1150,13 @@ def _is_submodule(root: Path, change: FileChange) -> bool:
 
 
 def verify_base(root: Path, base: str) -> None:
-    """Raise a clear GitError if the repository has no commits or `base` is not a commit."""
-    if _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False).returncode != 0:
+    """Raise a clear GitError if `base` is not a commit; NothingToCheck if there is nothing to compare with.
+
+    Nothing to compare with means HEAD is the base and the repository has no commits. A saved
+    baseline or an explicit ref still works on an unborn branch (`git checkout --orphan`, a HEAD that
+    points at a missing branch): the working tree is compared with it.
+    """
+    if base == "HEAD" and _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False).returncode != 0:
         raise NothingToCheck("repository has no commits yet")
     if _run(root, "rev-parse", "--verify", "--quiet", base + "^{commit}", check=False).returncode != 0:
         raise GitError("unknown base ref '{}'".format(base))

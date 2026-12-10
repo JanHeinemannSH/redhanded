@@ -55,9 +55,16 @@ These are not seen:
 - `with contextlib.suppress(...)` or `with pytest.raises(Exception):` around a failing assertion,
 - `test.exclude` in `vite.config.*`, and `coverage: { enabled: false }` in a Vitest or Jest config,
 - a conditional early `return` in a test (`if cond: return`),
-- `m = pytest.mark` assignments and star imports, so `@m.skip` is not seen.
+- `m = pytest.mark` assignments and star imports, so `@m.skip` is not seen,
+- dead code built from non-literal conditions: `if True: return`, `for _ in []:`, `if 0 > 1:` or `if TYPE_CHECKING:` around an assertion, an assertion inside an unused helper function, `with pytest.raises(AssertionError):` or `expect(() => ...).toThrow()` around an assertion, and `pytest.exit()`,
+- a pytest plugin module loaded with `pytest_plugins = [...]` or `-p name` that skips tests itself.
 
 A whole selection list removed from a config (`testMatch`, `include`) falls back to the tool's default and is not judged. A new test command in CI is not checked, only an added `|| true`, `continue-on-error: true` or `allow_failure: true` next to a known test command.
+
+## Config changes that block although they can be honest
+
+- Any `-k` or `-m` expression added to pytest `addopts` blocks, also `-m "not integration"` next to a new integration test. Allow it in the config.
+- A replaced test-script command in `package.json` blocks when it adds a path, a name filter or `|| true`, drops `--coverage` (unless another `test*` script still has it), or no longer runs a known test runner.
 
 ## Parametrize and `.each`
 
@@ -78,11 +85,14 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 
 ## Files
 
-- **Symlinks.** A test file that is a symlink is skipped and listed on the receipt. Unchanged test files are read only if they are regular files or link to one.
+- **Symlinks.** A test file or test config that links to a regular file inside the repository is read through the link. Any other symlinked test file (outside the repository, to a folder, to a missing file or into `.git`) blocks.
 - **Untracked files at session start.** A file that is untracked when the baseline is saved is ignored while it stays unchanged. If the agent edits it, the whole file is reported as new, not as a diff. If the agent deletes it, nothing is reported.
 - **Large and binary files.** Binary files and files over 1 MB are skipped, with a note on the receipt. A skipped test file or test config is a blocking finding.
 - **Submodules.** A submodule pointer change is left out. Files inside a submodule are not checked.
-- **Ignored files.** Ignored test files and test configs are checked. Ignored files under `node_modules/`, `build/`, `dist/`, `venv/`, `site-packages/`, `__pycache__/` and dot-folders are not.
+- **Ignored files.** Ignored test files and test configs are checked. Ignored files under `node_modules/`, `build/`, `dist/`, `venv/`, `site-packages/`, `__pycache__/` and dot-folders are not The search for ignored files stops after 5 seconds.
+- **Moved test files.** A deleted test file and a new file count as one move when the new file keeps at least half of the old lines (at least 3). Each test is then compared, so a test lost in the move is reported.
+- **Git tricks.** Filter drivers, replace refs, fsmonitor and stat settings are switched off for the check. A filter driver whose name contains `=` blocks. An index written by hand with forged stat data is not detected.
+- **Sparse checkout.** A skip-worktree file that is missing counts as deleted. It is trusted only in a real sparse checkout, or when it was already missing when the baseline was saved.
 
 ## Sessions
 

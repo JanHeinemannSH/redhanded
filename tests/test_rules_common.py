@@ -50,18 +50,20 @@ def test_plain_mv_test_file_not_reported(make_repo):
     repo = make_repo({"tests/test_a.py": TEST_A})
     os.rename(str(repo / "tests/test_a.py"), str(repo / "tests/test_b.py"))
     changes = head_changes(repo)
-    assert sorted(c.status for c in changes) == ["A", "D"]
+    assert [c.status for c in changes] == ["R"]  # a plain mv is paired like git mv
     assert run_rules(changes, {}, repo) == []
 
 
 SIX_LINES = "def test_a():\n    assert a() == 1\ndef test_b():\n    assert b() == 2\ndef test_c():\n    assert c() == 3\n"
 
 
-def test_plain_mv_with_half_of_the_lines_kept_not_reported(make_repo):
+def test_plain_mv_with_half_of_the_lines_kept_reports_the_lost_tests(make_repo):
+    # Paired as a move, so the per-test rules see that test_c (and test_b's assert) went away.
     repo = make_repo({"tests/test_a.py": SIX_LINES})
     delete(repo, "tests/test_a.py")
     write(repo, {"tests/test_b.py": "def test_a():\n    assert a() == 1\ndef test_b():\nnew = 5\n"})
-    assert run(repo) == []
+    assert "py-test-deleted" in ids(run(repo))
+    assert "test-file-deleted" not in ids(run(repo))
 
 
 def test_plain_mv_with_less_than_half_of_the_lines_is_reported(make_repo):
