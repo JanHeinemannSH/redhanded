@@ -231,6 +231,41 @@ def test_each_over_a_variable_table_blocks(make_repo):
     assert "js-test-deleted" in ids(run(repo))
 
 
+ROWS = "[[1000, 'SAVE10', 900], [1000, 'SAVE25', 750], [0, 'SAVE10', 0]]"
+
+
+def test_each_table_extracted_to_a_const_ok(make_repo):  # probe p8
+    repo = make_repo({"src/coupons.test.js": each(ROWS)})
+    write(repo, {"src/coupons.test.js": "const cases = {};\n\n".format(ROWS) + each("cases")})
+    assert run(repo) == []
+
+
+def test_each_table_imported_from_another_file_ok(make_repo):
+    repo = make_repo({"src/coupons.test.js": each(ROWS)})
+    write(repo, {"src/cases.js": "module.exports = {};\n".format(ROWS),
+                 "src/coupons.test.js": "const cases = require('./cases');\n\n" + each("cases")})
+    assert run(repo) == []
+
+
+def test_each_over_a_const_table_that_drops_a_row_blocks(make_repo):
+    repo = make_repo({"src/coupons.test.js": each(ROWS)})
+    write(repo, {"src/coupons.test.js": "const cases = [[1000, 'SAVE10', 900], [0, 'SAVE10', 0]];\n\n" + each("cases")})
+    assert ids(run(repo)) == ["js-assert-removed"]
+
+
+def test_tests_consolidated_into_each_over_a_const_table_ok(make_repo):
+    repo = make_repo({"src/coupons.test.js": COUPONS})
+    write(repo, {"src/coupons.test.js": "const cases = {};\n\n".format(ROWS) + each("cases")})
+    assert run(repo) == []
+
+
+def test_each_over_a_table_that_is_not_a_literal_counts_the_old_rows_for_every_assertion(make_repo):
+    two = EACH_BODY.replace(";\n  });", ";\n    expect(log).toHaveLength(1);\n  });")
+    repo = make_repo({"src/coupons.test.js": "describe('coupons', () => {\n  it.each(" + ROWS + ")" + two})
+    write(repo, {"src/coupons.test.js": each("load()")})
+    assert ids(run(repo)) == ["js-assert-removed"]  # 6 -> 3
+
+
 def test_each_that_drops_assertions_blocks(make_repo):
     old = COUPONS.replace(";\n  });", ";\n    expect(log).toHaveLength(1);\n  });")
     repo = make_repo({"src/coupons.test.js": old})

@@ -43,8 +43,9 @@ _PARAMETRIZE = ("pytest.mark.parametrize", "mark.parametrize")
 
 def _annotate_rows(tree: ast.AST) -> None:
     """Set `rh_rows` on every function: how many cases its `pytest.mark.parametrize` decorators
-    make (the product of their row counts), 1 without them. Rows count only when they are a literal
-    list or tuple, or a module-level name bound to one; otherwise the function counts as 1."""
+    make (the product of their row counts), 1 without them. Rows are known when they are a literal
+    list or tuple, or a module-level name bound to one. Otherwise `rh_known` is False and the
+    function counts as 1 until `_inherit_rows` finds the same test in the other version."""
     tables: Dict[str, int] = {}
     for statement in getattr(tree, "body", []):
         targets = statement.targets if isinstance(statement, ast.Assign) else (
@@ -70,6 +71,24 @@ def _annotate_rows(tree: ast.AST) -> None:
                 count = None
             rows = rows * count if rows is not None and count is not None else None
         setattr(node, "rh_rows", rows if rows is not None else 1)
+        setattr(node, "rh_known", rows is not None)
+
+
+def _inherit_rows(tree: Optional[ast.AST], other: Optional[ast.AST]) -> None:
+    """A function whose number of cases is not knowable in `tree` (a table that is a name from
+    another module, a comprehension, a call) takes the count of the same function (qualified name,
+    same position among those of that name) in `other`, so moving a table out of the literal does
+    not look like lost assertions. Without a known twin it stays at 1."""
+    if tree is None or other is None:
+        return
+    twins = _def_map("", other, False)
+    for key, nodes in _def_map("", tree, False).items():
+        for index, node in enumerate(nodes):
+            if node is None or getattr(node, "rh_known", True):
+                continue
+            twin = twins.get(key, [])[index] if index < len(twins.get(key, [])) else None
+            if twin is not None and getattr(twin, "rh_known", True):
+                setattr(node, "rh_rows", getattr(twin, "rh_rows", 1))
 
 
 def _rows(node: Optional[ast.AST]) -> int:
@@ -249,10 +268,14 @@ def _row_pool(changes: List[FileChange], root: Path) -> _RowPool:
         if not is_test_file(change.path) or language_of(change.path, root=root) != "python":
             continue
         local: Counter = Counter()
-        for text, sign in ((change.old_text, -1), (change.new_text, 1)):
+        old_tree = _parse(change.old_text)
+        new_tree = _parse(change.new_text)
+        _inherit_rows(new_tree, old_tree)
+        _inherit_rows(old_tree, new_tree)
+        for text, tree, sign in ((change.old_text, old_tree, -1), (change.new_text, new_tree, 1)):
             if text is None:
                 continue
-            for key, nodes in _def_map(text, _parse(text), True).items():
+            for key, nodes in _def_map(text, tree, True).items():
                 local[_bare(key)] += sign * sum(_rows(n) for n in nodes)
                 if sign > 0:
                     for node in nodes:
@@ -623,7 +646,8 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
     name; a test also by bare name, since it may have changed class. `setUp` and helpers match by
     bare name only if the arrived copy has the same statements.
     A parametrized test counts its assertions once per case, and tests absorbed by gained cases
-    (see `_deleted_tests`) are not subtracted where the cases were gained.
+    (see `_deleted_tests`) are not subtracted where the cases were gained. A test whose table is
+    not a literal in one version has as many cases as the same test in the other version (else 1).
     """
     test_changes = _python_test_changes(changes, root)
     cache: List[List[Tuple[FileChange, str, bool]]] = []
@@ -638,6 +662,8 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
         if change.status not in ("M", "R") or change.old_text is None:
             continue
         old_tree, new_tree = _parse(change.old_text), _parse(change.new_text)
+        _inherit_rows(new_tree, old_tree)
+        _inherit_rows(old_tree, new_tree)
         if old_tree is not None and new_tree is not None:
             old_count, new_count = _count_asserts(old_tree), _count_asserts(new_tree)
             if old_count > new_count:

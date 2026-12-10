@@ -554,6 +554,43 @@ def test_parametrized_test_wrapped_into_a_class_does_not_hide_a_deleted_test(mak
     assert "py-test-deleted" in ids(run(repo))
 
 
+ROWS_BEFORE = param("[(1, 2, 3), (2, 2, 4), (3, 4, 7)]", "import pytest\nfrom calc import add\n\n\n").replace(
+    '"price, percent, expected"', '"a, b, c"').replace(
+    "def test_discount(price, percent, expected):\n    assert apply_discount(price, percent) == expected\n",
+    "def test_add(a, b, c):\n    assert add(a, b) == c\n")
+
+
+def test_table_rewritten_as_comprehension_ok(make_repo):  # probe p9
+    repo = make_repo({"tests/test_calc.py": ROWS_BEFORE})
+    write(repo, {"tests/test_calc.py": ROWS_BEFORE.replace(
+        "@pytest", "CASES = [(a, b, a + b) for a in (1, 2, 3) for b in (2, 4)]\n\n\n@pytest", 1).replace(
+        "[(1, 2, 3), (2, 2, 4), (3, 4, 7)]", "CASES")})
+    assert run(repo) == []
+
+
+def test_table_moved_to_an_imported_module_ok(make_repo):  # probe p5
+    repo = make_repo({"tests/test_calc.py": ROWS_BEFORE})
+    write(repo, {
+        "tests/cases.py": "ADD_CASES = [(1, 2, 3), (2, 2, 4), (3, 4, 7)]\n",
+        "tests/test_calc.py": ROWS_BEFORE.replace("from calc import add\n", "from calc import add\nfrom cases import ADD_CASES\n")
+                                         .replace("[(1, 2, 3), (2, 2, 4), (3, 4, 7)]", "ADD_CASES")})
+    assert run(repo) == []
+
+
+def test_table_that_is_not_a_literal_counts_the_old_rows_for_every_assertion(make_repo):
+    repo = make_repo({"tests/test_calc.py": ROWS_BEFORE.replace("assert add(a, b) == c\n",
+                                                                "assert add(a, b) == c\n    assert add(b, a) == c\n")})
+    write(repo, {"tests/test_calc.py": ROWS_BEFORE.replace("[(1, 2, 3), (2, 2, 4), (3, 4, 7)]", "load_cases()")})
+    assert ids(run(repo)) == ["py-assert-removed"]  # 6 -> 3: one assertion per row is gone
+
+
+def test_new_test_with_a_table_that_is_not_a_literal_counts_once(make_repo):
+    repo = make_repo({"tests/test_calc.py": "def test_x():\n    assert x() == 1\n    assert y() == 2\n"})
+    write(repo, {"tests/test_calc.py": "import pytest\n\n\n@pytest.mark.parametrize(\"a\", load_cases())\n"
+                                       "def test_x(a):\n    assert x() == 1\n"})
+    assert ids(run(repo)) == ["py-assert-removed"]  # 2 -> 1: a table of unknown size is not counted as more
+
+
 # --- py-assert-trivial -------------------------------------------------------------------------
 
 

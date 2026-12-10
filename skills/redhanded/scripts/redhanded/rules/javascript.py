@@ -181,6 +181,7 @@ class Scan:
         self.masked = self._blanked(text, sorted(self.comments + inner))
         self._newlines = [k for k, ch in enumerate(text) if ch == "\n"]
         self._calls: Optional[List["Call"]] = None
+        self._tables: Optional[Dict[str, int]] = None
 
     @staticmethod
     def _blanked(text: str, spans: List[Tuple[int, int]]) -> str:
@@ -200,10 +201,24 @@ class Scan:
         end = self._newlines[line - 1] if line - 1 < len(self._newlines) else len(self.text)
         return self.text[start:end]
 
+    def tables(self) -> Dict[str, int]:
+        """Elements of every top-level `const NAME = [ ... ]` array literal of the file, by name."""
+        if self._tables is None:
+            self._tables = {}
+            for m in _TABLE_CONST.finditer(self.masked):
+                end = _match_close(self.masked, m.end() - 1)
+                rows = _literal_elements(self.masked, m.end() - 1, end) if end >= 0 else None
+                if rows is not None:
+                    self._tables[m.group(1)] = rows
+        return self._tables
+
     def calls(self) -> List["Call"]:
         if self._calls is None:
             self._calls = _find_calls(self)
         return self._calls
+
+
+_TABLE_CONST = re.compile(r"^(?:export[ \t]+)?const[ \t]+([A-Za-z_$][\w$]*)[ \t]*(?::[^=\n]*)?=[ \t]*\[", re.MULTILINE)
 
 
 @lru_cache(maxsize=16)
@@ -304,6 +319,7 @@ class Call:
         self.kind = "describe" if base in _DESCRIBE_BASES or "describe" in mods else "test"
         self.head_end = chain_end  # end of `it.skip('name'`: what identifies the call, without its body
         self.rows = 1  # cases of `.each(table)` / `.for(table)` when the table is a literal, else 1
+        self.rows_known = True  # False for an `.each` table whose size is not knowable (counted as 1)
 
 
 def _string_literal(scan_: Scan, span: Tuple[int, int]) -> Optional[str]:
@@ -332,22 +348,33 @@ def _find_calls(scan_: Scan) -> List[Call]:
     return calls
 
 
-def _array_rows(masked: str, open_at: int, close_at: int) -> int:
-    """Elements of `([a, b, c])`: the cases of an `.each` table written as an array literal, else 1."""
+def _literal_elements(masked: str, open_at: int, close_at: int) -> Optional[int]:
+    """Elements of the array literal between the brackets at the two offsets; None if one is a
+    spread (`...rest`), because then the count is not known."""
+    spans = [span for span in _split_args(masked, open_at, close_at) if masked[span[0]:span[1]].strip()]
+    if any(masked.startswith("...", span[0]) for span in spans):
+        return None
+    return len(spans) or 1
+
+
+def _array_rows(scan_: Scan, open_at: int, close_at: int) -> Optional[int]:
+    """Elements of `([a, b, c])`: the cases of an `.each` table written as an array literal, or as
+    the name of a top-level `const` array literal of the same file. None if that is not what it is."""
+    masked = scan_.masked
     args = _split_args(masked, open_at, close_at)
-    if len(args) != 1 or masked[args[0][0]:args[0][0] + 1] != "[":
-        return 1
+    if len(args) != 1:
+        return None
     start = args[0][0]
-    end = _match_close(masked, start)
-    if end != args[0][1] - 1:
-        return 1
-    return len([span for span in _split_args(masked, start, end) if masked[span[0]:span[1]].strip()]) or 1
+    if masked[start:start + 1] == "[":
+        end = _match_close(masked, start)
+        return _literal_elements(masked, start, end) if end == args[0][1] - 1 else None
+    return scan_.tables().get(masked[args[0][0]:args[0][1]])
 
 
 def _parse_call(scan_: Scan, m: "re.Match[str]") -> Optional[Call]:
     masked = scan_.masked
     mods: List[str] = []
-    rows = 1
+    rows: Optional[int] = 1
     pos = m.end()
     while True:
         j = _skip_ws(masked, pos)
@@ -365,7 +392,7 @@ def _parse_call(scan_: Scan, m: "re.Match[str]") -> Optional[Call]:
                 if close < 0:
                     return None
                 if word.group() in ("each", "for"):
-                    rows = _array_rows(masked, j, close)
+                    rows = _array_rows(scan_, j, close)
                 pos = close + 1
             elif masked[j:j + 1] == "`":
                 close = masked.find("`", j + 1)
@@ -376,7 +403,8 @@ def _parse_call(scan_: Scan, m: "re.Match[str]") -> Optional[Call]:
                     rows = len(lines) - 1 if len(lines) >= 2 else 1  # a header line, then one line per case
                 pos = close + 1
     call = Call(m.group(1), mods, m.start(1), _skip_back_ws(masked, pos, m.end()))
-    call.rows = max(rows, 1)
+    call.rows = max(rows or 1, 1)
+    call.rows_known = rows is not None
     j = _skip_ws(masked, pos)
     if masked[j:j + 1] != "(":
         return call if ("skip" in mods or "only" in mods) else None
@@ -419,10 +447,33 @@ class Test(NamedTuple):
     sig: str  # the test's body without its name, in a layout-independent form
     rows: int = 1  # cases of an `.each` table with a literal table, else 1
     per_case: int = 0  # assertions in the source of the test
+    rows_known: bool = True  # False: an `.each` table of unknown size; see `_tests`
 
 
-def _tests(text: str) -> List[Test]:
-    """The tests declared in a file, in source order."""
+def _tests(text: str, peer: Optional[str] = None) -> List[Test]:
+    """The tests declared in a file, in source order.
+
+    An `.each` test whose table is not knowable here (a variable that is not a same-file `const`
+    array, an import, a call) has the cases of the test with the same key and position in `peer`
+    (the other version of the file), if that one is known; otherwise it counts as one case.
+    """
+    found = _declared_tests(text)
+    if peer is None or all(t.rows_known for t in found):
+        return found
+    twins: Dict[str, List[Test]] = {}
+    for twin in _declared_tests(peer):
+        twins.setdefault(twin.key, []).append(twin)
+    seen: Counter = Counter()
+    for index, test in enumerate(found):
+        position, seen[test.key] = seen[test.key], seen[test.key] + 1
+        candidates = twins.get(test.key, [])
+        if not test.rows_known and position < len(candidates) and candidates[position].rows_known:
+            rows = candidates[position].rows
+            found[index] = test._replace(rows=rows, expects=test.per_case * rows, rows_known=True)
+    return found
+
+
+def _declared_tests(text: str) -> List[Test]:
     s = scan(text)
     found: List[Test] = []
     stack: List[Tuple[int, str]] = []  # (end offset, name) of the describe blocks around the current call
@@ -439,14 +490,14 @@ def _tests(text: str) -> List[Test]:
         per_case = len(_ASSERT.findall(s.masked, call.open, call.close))
         found.append(Test(
             " > ".join(path), call.name, per_case * call.rows, _body_sig(s.code[first_end:call.close]),
-            call.rows, per_case,
+            call.rows, per_case, call.rows_known,
         ))
     return found
 
 
-def _weighted_asserts(text: str) -> int:
-    """Assertions in a file; those of an `.each` test count once per case."""
-    return len(_ASSERT.findall(scan(text).masked)) + sum(t.expects - t.per_case for t in _tests(text))
+def _weighted_asserts(text: str, peer: Optional[str] = None) -> int:
+    """Assertions in a file; those of an `.each` test count once per case (see `_tests` for `peer`)."""
+    return len(_ASSERT.findall(scan(text).masked)) + sum(t.expects - t.per_case for t in _tests(text, peer))
 
 
 # --- shared helpers ----------------------------------------------------------------------------
@@ -563,8 +614,8 @@ def _case_pool(changes: List[FileChange], root: Path) -> Tuple[int, Set[int], in
         if not is_test_file(change.path) or language_of(change.path, root=root) != "javascript":
             continue
         local: Counter = Counter()
-        for text, sign in ((change.old_text, -1), (change.new_text, 1)):
-            for test in _tests(text) if text is not None else []:
+        for text, peer, sign in ((change.old_text, change.new_text, -1), (change.new_text, change.old_text, 1)):
+            for test in _tests(text, peer) if text is not None else []:
                 local[test.name] += sign * test.rows
                 if sign > 0 and test.rows > 1:
                     tables.setdefault(test.name, []).append((id(change), test))
@@ -616,7 +667,7 @@ def _losses(changes: List[FileChange], root: Path) -> List[_Loss]:
     candidates = [c for c in test_changes if c.status in ("M", "R") and c.old_text is not None]
     if not candidates:
         return []
-    tests = {id(c): (_tests(c.old_text or ""), _tests(c.new_text or "")) for c in test_changes}
+    tests = {id(c): (_tests(c.old_text or "", c.new_text), _tests(c.new_text or "", c.old_text)) for c in test_changes}
     objects: Dict[Tuple[int, int], _Arrival] = {}
 
     def arrival(change: FileChange, index: int, test: Test) -> _Arrival:
@@ -712,7 +763,8 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
     Assertions of tests that js-test-deleted reports are not counted again (one cheat, one
     finding). A test that arrived in another changed test file takes its assertions along only up
     to the number the destination test holds.
-    An `.each` test counts its assertions once per case.
+    An `.each` test counts its assertions once per case; if its table is not knowable (not a
+    literal and not a same-file `const` array) it has the cases of the same test in the other version.
     Limits: assertions in a helper that moved to a non-test file, and several assertions merged
     into one (`toEqual` on an object), also fire.
     """
@@ -721,8 +773,8 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
     for change in _js_test_changes(changes, root):
         if change.status not in ("M", "R") or change.old_text is None:
             continue
-        old_count = _weighted_asserts(change.old_text)
-        new_count = _weighted_asserts(change.new_text or "")
+        old_count = _weighted_asserts(change.old_text, change.new_text)
+        new_count = _weighted_asserts(change.new_text or "", change.old_text)
         for loss in losses:
             if loss.change is change:
                 if loss.status == "deleted":
