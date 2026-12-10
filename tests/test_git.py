@@ -566,3 +566,257 @@ def test_worktree_files_lists_tracked_and_untracked_but_not_ignored(make_repo):
     repo = make_repo({".gitignore": "env/\n", "a.py": "x = 1\n"})
     write(repo, {"b.py": "y = 2\n", "env/lib/c.py": "z = 3\n"})
     assert worktree_files(repo) == [".gitignore", "a.py", "b.py"]
+
+
+# --- pinned diff behaviour (C2), --text (C7), surrogateescape paths (C8) -----------------------
+
+
+def test_submodule_pointer_change_works_with_diff_submodule_log(make_repo, tmp_path):
+    sub = make_repo({"s.py": "x = 1\n"})
+    repo = make_repo({"a.py": "x = 1\n"})
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", str(sub), "vendor/sub")
+    git(repo, "commit", "-q", "-m", "add submodule")
+    write(sub, {"s.py": "x = 2\n"})
+    git(sub, "commit", "-qam", "second")
+    git(repo / "vendor" / "sub", "-c", "protocol.file.allow=always", "pull", "-q")
+    git(repo, "config", "diff.submodule", "log")
+    write(repo, {"a.py": "x = 2\n"})
+    changes = {c.path: c for c in collect_changes(repo, "HEAD")}
+    assert set(changes) == {"a.py"}  # a submodule pointer holds no test of this repo
+    assert changes["a.py"].added == [(1, "x = 2")]
+
+
+def test_user_diff_config_cannot_change_the_parsed_output(make_repo):
+    old = "".join("line{}\n".format(n) for n in range(1, 9))
+    repo = make_repo({"a.py": old})
+    for key, value in (("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("diff.interHunkContext", "5"),
+                       ("diff.relative", "true"), ("diff.context", "7"), ("color.ui", "always"),
+                       ("diff.ignoreSubmodules", "all"), ("core.quotePath", "false")):
+        git(repo, "config", key, value)
+    write(repo, {"a.py": old.replace("line2", "X2").replace("line6", "X6")})
+    c = collect_changes(repo, "HEAD")[0]
+    assert c.added == [(2, "X2"), (6, "X6")]
+    assert c.removed == [(2, "line2"), (6, "line6")]
+
+
+def test_env_diff_options_are_ignored(make_repo, monkeypatch):
+    repo = make_repo({"a.py": "1\n2\n3\n4\n5\n6\n7\n8\n"})
+    write(repo, {"a.py": "1\nX\n3\n4\n5\nY\n7\n8\n"})
+    monkeypatch.setenv("GIT_DIFF_OPTS", "--unified=5")
+    monkeypatch.setenv("GIT_EXTERNAL_DIFF", "false")
+    c = collect_changes(repo, "HEAD")[0]
+    assert c.added == [(2, "X"), (6, "Y")]
+
+
+@pytest.mark.parametrize("where", [".gitattributes", ".git/info/attributes"])
+def test_diff_attribute_cannot_hide_text_changes(make_repo, where):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert 1 == 1\n", "tests/test_b.py": "def test_b():\n    assert 2 == 2\n"})
+    write(repo, {where: "*.py -diff\n"})
+    write(repo, {"tests/test_a.py": "def test_a():\n    assert 1 == 1  # edited\n"})
+    delete(repo, "tests/test_b.py")
+    changes = {c.path: c for c in collect_changes(repo, "HEAD") if c.path.startswith("tests/")}
+    assert changes["tests/test_a.py"].skipped_reason is None
+    assert changes["tests/test_a.py"].added == [(2, "    assert 1 == 1  # edited")]
+    assert changes["tests/test_b.py"].status == "D" and changes["tests/test_b.py"].skipped_reason is None
+    assert changes["tests/test_b.py"].removed == [(1, "def test_b():"), (2, "    assert 2 == 2")]
+
+
+def test_binary_attribute_still_detects_nul_bytes(make_repo):
+    repo = make_repo({"tests/test_a.py": "x = 1\n"})
+    write(repo, {".gitattributes": "*.py binary\n"})
+    (repo / "tests" / "test_a.py").write_bytes(b"\0x = 2\n")
+    changes = {c.path: c for c in collect_changes(repo, "HEAD")}
+    assert changes["tests/test_a.py"].skipped_reason == "binary file"
+
+
+def test_non_utf8_paths_survive_a_round_trip(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    raw = b"tests/test_pric\xe4ng.py"
+    os.makedirs(str(repo / "tests"))
+    with open(os.path.join(os.fsencode(str(repo)), raw), "wb") as handle:
+        handle.write(b"def test_p():\n    assert 1 == 1\n")
+    git(repo, "add", "-A")
+    changes = collect_changes(repo, "HEAD")
+    c = next(c for c in changes if c.path.startswith("tests/"))
+    assert os.fsencode(c.path) == raw
+    assert c.skipped_reason is None and c.added == [(1, "def test_p():"), (2, "    assert 1 == 1")]
+    write(repo, {"b.py": "y = 1\n"})  # an untracked file next to it still works
+    assert os.fsencode(next(c for c in collect_changes(repo, "HEAD") if c.path.startswith("tests/")).path) == raw
+
+
+# --- skip-worktree and assume-unchanged files (C6) ---------------------------------------------
+
+TEST_BODY = "def test_a():\n    assert 1 == 1\n"
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_flagged_file_changes_are_not_hidden(make_repo, flag):
+    repo = make_repo({"tests/test_a.py": TEST_BODY, "b.py": "x = 1\n"})
+    git(repo, "update-index", flag, "tests/test_a.py")
+    write(repo, {"tests/test_a.py": "import pytest\n\n\n@pytest.mark.skip\n" + TEST_BODY, "b.py": "x = 2\n"})
+    changes = {c.path: c for c in collect_changes(repo, "HEAD")}
+    assert set(changes) == {"tests/test_a.py", "b.py"}
+    c = changes["tests/test_a.py"]
+    assert c.status == "M" and c.old_text == TEST_BODY
+    assert (4, "@pytest.mark.skip") in c.added and c.removed == []
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_unchanged_flagged_file_is_not_a_change(make_repo, flag):
+    repo = make_repo({"tests/test_a.py": TEST_BODY})
+    git(repo, "update-index", flag, "tests/test_a.py")
+    assert collect_changes(repo, "HEAD") == []
+
+
+def test_flagged_file_deleted_from_disk(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY, "tests/test_b.py": TEST_BODY})
+    git(repo, "update-index", "--assume-unchanged", "tests/test_a.py")
+    git(repo, "update-index", "--skip-worktree", "tests/test_b.py")
+    delete(repo, "tests/test_a.py")
+    delete(repo, "tests/test_b.py")  # skip-worktree and absent: what a sparse checkout looks like
+    changes = collect_changes(repo, "HEAD")
+    assert [(c.path, c.status) for c in changes] == [("tests/test_a.py", "D")]
+    assert changes[0].removed == [(1, "def test_a():"), (2, "    assert 1 == 1")]
+
+
+def test_flagged_file_with_changed_index_is_judged_by_its_disk_content(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY})
+    git(repo, "update-index", "--skip-worktree", "tests/test_a.py")
+    write(repo, {"tests/test_a.py": TEST_BODY.replace("1 == 1", "2 == 2")})
+    sha = save_baseline(repo)
+    assert collect_changes(repo, sha) == []
+    write(repo, {"tests/test_a.py": TEST_BODY.replace("1 == 1", "True")})
+    assert [c.added for c in collect_changes(repo, sha)] == [[(2, "    assert True")]]
+
+
+def test_flagged_binary_test_file_is_reported_as_skipped(make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_BODY})
+    git(repo, "update-index", "--assume-unchanged", "tests/test_a.py")
+    (repo / "tests" / "test_a.py").write_bytes(b"\0" + TEST_BODY.encode())
+    c = collect_changes(repo, "HEAD")[0]
+    assert c.path == "tests/test_a.py" and c.skipped_reason == "binary file"
+
+
+# --- CR-only line endings (M1) -------------------------------------------------------------------
+
+
+def test_cr_only_files_get_line_numbers_from_normalized_text(make_repo):
+    repo = make_repo({"tests/test_a.py": "x = 1\ry = 2\rz = 3\r"})
+    (repo / "tests" / "test_a.py").write_bytes(b"x = 1\ry = 9\rz = 3\rw = 4\r")
+    c = collect_changes(repo, "HEAD")[0]
+    assert c.added == [(2, "y = 9"), (4, "w = 4")]
+    assert c.removed == [(2, "y = 2")]
+    assert c.new_text == "x = 1\ny = 9\nz = 3\nw = 4\n"
+    assert c.old_text == "x = 1\ny = 2\nz = 3\n"
+
+
+def test_cr_only_deleted_file_lists_every_line(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\r    assert 1 == 1\r"})
+    delete(repo, "tests/test_a.py")
+    c = collect_changes(repo, "HEAD")[0]
+    assert c.status == "D" and c.removed == [(1, "def test_a():"), (2, "    assert 1 == 1")]
+
+
+def test_crlf_files_keep_using_git_hunks(make_repo):
+    repo = make_repo({"a.py": "x = 1\r\ny = 2\r\n"})
+    (repo / "a.py").write_bytes(b"x = 1\r\ny = 3\r\n")
+    c = collect_changes(repo, "HEAD")[0]
+    assert [n for n, _ in c.added] == [2] and [n for n, _ in c.removed] == [2]
+
+
+# --- ignored test files (I12) -------------------------------------------------------------------
+
+
+def test_ignored_test_files_and_configs_are_collected(make_repo):
+    repo = make_repo({".gitignore": "tests/conftest.py\nignored_tests/\n*.log\nnode_modules/\nbuild/\n.venv/\n", "a.py": "x = 1\n"})
+    write(repo, {
+        "tests/conftest.py": "import pytest\n",
+        "ignored_tests/test_x.py": "def test_x():\n    assert 1\n",
+        "pytest.ini": "[pytest]\n",
+        "tests/noise.log": "junk\n",
+        "node_modules/dep/test/t.js": "it('x', () => {})\n",
+        "build/lib/tests/test_y.py": "def test_y():\n    pass\n",
+        ".venv/lib/tests/test_z.py": "def test_z():\n    pass\n",
+    })
+    git(repo, "add", "-f", "pytest.ini")  # tracked: reported through the diff, not as an ignored file
+    paths = sorted(c.path for c in collect_changes(repo, "HEAD"))
+    assert "tests/conftest.py" in paths and "pytest.ini" in paths
+    assert "ignored_tests/test_x.py" in paths  # an ignored directory is searched for test files
+    assert not any(p.startswith(("node_modules", "build", ".venv")) or p.endswith(".log") for p in paths)
+
+
+def test_ignored_files_inside_an_ignored_test_directory_are_collected(make_repo):
+    repo = make_repo({".gitignore": "tests/\n", "a.py": "x = 1\n"})
+    write(repo, {"tests/test_x.py": "def test_x():\n    assert 1\n", "tests/data.json": "{}\n"})
+    paths = [c.path for c in collect_changes(repo, "HEAD")]
+    assert "tests/test_x.py" in paths and "tests/data.json" not in paths
+
+
+def test_ignored_test_files_present_at_baseline_are_not_changes(make_repo):
+    repo = make_repo({".gitignore": "tests/conftest.py\n", "a.py": "x = 1\n"})
+    write(repo, {"tests/conftest.py": "import pytest\n"})
+    sha = save_baseline(repo)
+    assert collect_changes(repo, sha) == []
+    write(repo, {"tests/conftest.py": "import pytest\nx = 1\n"})
+    assert [c.path for c in collect_changes(repo, sha)] == ["tests/conftest.py"]
+
+
+# --- the baseline is pinned (C5) -----------------------------------------------------------------
+
+
+def collect_garbage(repo):
+    git(repo, "reflog", "expire", "--expire=now", "--all")
+    git(repo, "gc", "-q", "--prune=now")
+
+
+def test_baseline_commit_is_pinned_and_survives_gc(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"a.py": "x = 2\n"})
+    sha = save_baseline(repo)
+    assert git(repo, "rev-parse", "refs/redhanded/baseline").strip() == sha
+    write(repo, {"a.py": "x = 3\n"})
+    collect_garbage(repo)
+    assert [c.added for c in collect_changes(repo, sha)] == [[(1, "x = 3")]]
+
+
+def test_clean_tree_baseline_is_pinned_too(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    sha = save_baseline(repo)
+    assert git(repo, "rev-parse", "refs/redhanded/baseline").strip() == sha
+
+
+def test_new_baseline_replaces_the_pin(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    save_baseline(repo)
+    write(repo, {"a.py": "x = 2\n"})
+    second = save_baseline(repo, force=True)
+    assert git(repo, "rev-parse", "refs/redhanded/baseline").strip() == second
+
+
+def lose_baseline_commit(repo):
+    """Make the saved baseline commit disappear, as a gc would have done without the pin."""
+    git(repo, "update-ref", "-d", "refs/redhanded/baseline")
+    collect_garbage(repo)
+
+
+def test_missing_baseline_commit_is_recorded_as_a_reset(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"a.py": "x = 2\n"})
+    first = save_baseline(repo)
+    lose_baseline_commit(repo)
+    assert subprocess.run(["git", "cat-file", "-e", first + "^{commit}"], cwd=repo, env=clean_env()).returncode != 0
+    assert rgit.baseline_refusal(repo) is None
+    write(repo, {"a.py": "x = 3\n"})
+    second = save_baseline(repo)  # no --force
+    assert second != first
+    resets = rgit.load_recent_resets(repo)
+    assert [(r.old, r.new) for r in resets] == [(first, second)]
+
+
+def test_missing_baseline_commit_fails_verify_base_clearly(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"a.py": "x = 2\n"})
+    sha = save_baseline(repo)
+    lose_baseline_commit(repo)
+    with pytest.raises(GitError, match="unknown base ref"):
+        rgit.verify_base(repo, sha)

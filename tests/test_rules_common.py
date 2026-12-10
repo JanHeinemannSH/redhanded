@@ -231,7 +231,7 @@ def test_severity_override_and_off(make_repo):
 
 
 def test_changes_with_skipped_reason_are_ignored(tmp_path):
-    change = FileChange("tests/test_a.py", None, "D", [], [], TEST_A, None, "file larger than 1 MB")
+    change = FileChange("src/a.py", None, "D", [], [], TEST_A, None, "file larger than 1 MB")
     assert run_rules([change], {}, tmp_path) == []
 
 

@@ -600,9 +600,13 @@ def test_hooks_are_silent_outside_a_repo_or_without_commits(monkeypatch, capsys,
 # --- hook robustness ---------------------------------------------------------------------------
 
 
-def test_hook_claude_errors_never_trap_the_agent(monkeypatch, capsys, make_repo):
+def test_hook_claude_errors_block_once_then_report(monkeypatch, capsys, make_repo):
     repo = make_repo({"a.py": "x = 1\n"})
     code, out, err = run_cli(monkeypatch, capsys, repo, "check", "--base", "nope", "--hook", "claude", stdin="{}")
+    payload = json.loads(out)
+    assert code == 0 and payload["decision"] == "block" and "unknown base ref" in payload["reason"]
+    code, out, err = run_cli(monkeypatch, capsys, repo, "check", "--base", "nope", "--hook", "claude",
+                             stdin='{"stop_hook_active": true}')
     payload = json.loads(out)
     assert code == 0 and list(payload) == ["systemMessage"] and "unknown base ref" in payload["systemMessage"]
 
@@ -655,14 +659,17 @@ def test_usage_error_without_hook_still_exits_2(monkeypatch, capsys, skip_repo):
     assert code == 2 and out == "" and "--bogus" in err and "Traceback" not in err
 
 
-def test_hook_internal_error_exits_0(monkeypatch, capsys, skip_repo):
+def test_hook_internal_error_fails_closed(monkeypatch, capsys, skip_repo):
     def boom(*args, **kwargs):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(cli, "run_rules", boom)
     code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hook", "claude", stdin="{}")
     payload = json.loads(out)
-    assert code == 0 and payload == {"systemMessage": "redhanded: internal error: boom (please report)"}
+    assert code == 0 and payload["decision"] == "block"
+    assert payload["reason"].startswith("redhanded: internal error: boom (please report)")
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hook", "claude", stdin='{"stop_hook_active": true}')
+    assert json.loads(out) == {"systemMessage": "redhanded: internal error: boom (please report)"}
 
 
 def test_untracked_config_present_at_baseline_not_reported(monkeypatch, capsys, make_repo):
@@ -868,3 +875,270 @@ def test_json_target_that_git_tracks_is_refused(monkeypatch, capsys, make_repo):
     code, _, err = run_cli(monkeypatch, capsys, repo, "check", "--json", "docs/report.json")
     assert code == 2 and "docs/report.json is tracked by git" in err
     assert (repo / "docs" / "report.json").read_text(encoding="utf-8") == "{}\n"
+
+
+# --- C1: failures in hook mode fail closed -----------------------------------------------------
+
+
+@pytest.mark.parametrize("error", [
+    pytest.param(lambda: __import__("redhanded.git", fromlist=["GitError"]).GitError("git exploded"), id="git"),
+    pytest.param(lambda: OSError(5, "Input/output error"), id="os"),
+    pytest.param(lambda: ValueError("bad value"), id="internal"),
+])
+def test_hook_blocks_on_any_failure_and_cli_exits_2(monkeypatch, capsys, skip_repo, error):
+    def boom(*args, **kwargs):
+        raise error()
+
+    monkeypatch.setattr(cli, "collect_changes", boom)
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hook", "claude", stdin='{"stop_hook_active": false}')
+    payload = json.loads(out)
+    assert code == 0 and payload["decision"] == "block" and payload["reason"].startswith("redhanded: ")
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hook", "claude", stdin='{"stop_hook_active": true}')
+    payload = json.loads(out)
+    assert code == 0 and "decision" not in payload and payload["systemMessage"].startswith("redhanded: ")
+    code, out, err = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 2 and out == "" and err.startswith("redhanded: ")
+
+
+def test_baseline_hook_failure_only_reports(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+
+    def boom(*args, **kwargs):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(cli, "save_baseline", boom)
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "baseline", "--hook", "claude", stdin='{"source": "startup"}')
+    assert code == 0 and list(json.loads(out)) == ["systemMessage"]
+
+
+def test_nothing_to_check_stays_silent_even_with_stop_hook_inactive(monkeypatch, capsys, tmp_path):
+    code, out, err = run_cli(monkeypatch, capsys, tmp_path, "check", "--hook", "claude", stdin='{"stop_hook_active": false}')
+    assert (code, out, err) == (0, "{}\n", "")
+
+
+def test_a_crashing_rule_is_a_blocking_finding_and_the_others_still_run(monkeypatch, capsys, skip_repo):
+    from redhanded import rules
+
+    def boom(changes, root):
+        raise IndexError("list index out of range")
+
+    monkeypatch.setitem(rules.ALL_RULES, "py-assert-trivial", ("block", boom))
+    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    found = {f["rule_id"]: f for f in receipt(skip_repo)["findings"]}
+    assert code == 1
+    assert found["py-test-skipped"]["severity"] == "block"  # another rule still ran
+    assert found["py-assert-trivial"]["severity"] == "block"
+    assert "failed" in found["py-assert-trivial"]["message"] and "IndexError" in found["py-assert-trivial"]["message"]
+
+
+# --- C4: the receipt file is written best effort -----------------------------------------------
+
+
+def test_redhanded_json_directory_does_not_crash_or_hide_the_verdict(monkeypatch, capsys, skip_repo):
+    (skip_repo / "redhanded.json").mkdir()
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 1 and "BLOCKED" in out and "receipt JSON not written" in out
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hook", "claude", stdin="{}")
+    assert code == 0 and json.loads(out)["decision"] == "block"
+    assert "receipt JSON not written" in json.loads(out)["reason"]
+
+
+def baselined_repo(monkeypatch, capsys, make_repo):
+    """A repo whose baseline is saved before the skip cheat is applied."""
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    write(repo, {"tests/test_a.py": SKIPPED})
+    return repo, repo / ".git" / "redhanded" / "baseline"
+
+
+def test_redhanded_json_symlink_cannot_overwrite_the_baseline(monkeypatch, capsys, make_repo):
+    repo, baseline = baselined_repo(monkeypatch, capsys, make_repo)
+    before = baseline.read_text()
+    (repo / "redhanded.json").symlink_to(baseline)
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and "receipt JSON not written" in out
+    assert baseline.read_text() == before
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--hook", "claude", stdin="{}")
+    assert json.loads(out)["decision"] == "block" and "unknown base ref" not in out and baseline.read_text() == before
+
+
+def test_redhanded_json_hard_link_to_the_baseline_is_refused(monkeypatch, capsys, make_repo):
+    import os
+
+    repo, baseline = baselined_repo(monkeypatch, capsys, make_repo)
+    before = baseline.read_text()
+    os.link(str(baseline), str(repo / "redhanded.json"))
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and "receipt JSON not written" in out and baseline.read_text() == before
+
+
+def test_symlinked_redhanded_json_is_not_filtered_from_the_changes(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    (repo / "redhanded.json").symlink_to("a.py")
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert "redhanded.json: not a regular file" in out
+
+
+def test_unwritable_receipt_location_is_a_note_not_a_crash(monkeypatch, capsys, skip_repo):
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--json", "tests/test_a.py/receipt.json")
+    assert code == 1 and "receipt JSON not written" in out
+
+
+def test_receipt_json_carries_the_note(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "check", "--json", "out/r.json")
+    assert "notes" not in json.loads((skip_repo / "out" / "r.json").read_text())
+    assert "notes" not in to_json([], "HEAD", 0, [])
+    assert to_json([], "HEAD", 0, [], notes=["x"])["notes"] == ["x"]
+
+
+# --- C5: a missing baseline commit ---------------------------------------------------------------
+
+
+def lose_baseline(repo):
+    git(repo, "update-ref", "-d", "refs/redhanded/baseline")
+    git(repo, "reflog", "expire", "--expire=now", "--all")
+    git(repo, "gc", "-q", "--prune=now")
+
+
+def test_missing_baseline_commit_blocks_in_hook_and_exits_2_in_cli(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    lose_baseline(skip_repo)
+    code, out, err = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 2 and "baseline commit" in err and "no longer exists" in err and "baseline --force" in err
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check", "--hook", "claude", stdin="{}")
+    payload = json.loads(out)
+    assert code == 0 and payload["decision"] == "block" and "no longer exists" in payload["reason"]
+
+
+def test_baseline_after_a_lost_commit_is_recorded_as_a_reset(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "baseline")
+    lose_baseline(skip_repo)
+    write(skip_repo, {"tests/test_a.py": SKIPPED + "# edit\n"})
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline")  # no --force
+    assert code == 0 and "baseline saved" in out
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    resets = [f for f in receipt(skip_repo)["findings"] if f["rule_id"] == "baseline-reset"]
+    assert len(resets) == 1 and "was gone" in resets[0]["message"]
+
+
+def test_baseline_survives_gc_and_still_checks(monkeypatch, capsys, make_repo):
+    repo, _ = baselined_repo(monkeypatch, capsys, make_repo)
+    git(repo, "reflog", "expire", "--expire=now", "--all")
+    git(repo, "gc", "-q", "--prune=now")
+    code, out, err = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and "py-test-skipped" in out and err == ""
+
+
+# --- C8: skipped files ---------------------------------------------------------------------------
+
+
+def test_a_binary_test_file_is_a_blocking_finding(monkeypatch, capsys, make_repo):
+    repo = make_repo({"test/fee.test.mjs": "import test from 'node:test';\ntest('a', () => {});\n"})
+    (repo / "test" / "fee.test.mjs").write_bytes(b"/* \0 */\nimport test from 'node:test';\ntest.skip('a', () => {});\n")
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    found = [f for f in receipt(repo)["findings"] if f["path"] == "test/fee.test.mjs"]
+    assert code == 1 and found and found[0]["severity"] == "block"
+    assert found[0]["message"].startswith("test file could not be checked: binary file")
+
+
+def test_a_huge_test_file_and_test_config_are_blocking_findings(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A, "pytest.ini": "[pytest]\n"})
+    write(repo, {"tests/test_a.py": SKIPPED + "# " + "x" * 1_100_000 + "\n"})
+    (repo / "pytest.ini").write_bytes(b"[pytest]\n\0")
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    paths = {f["path"] for f in receipt(repo)["findings"] if "could not be checked" in f["message"]}
+    assert code == 1 and paths == {"tests/test_a.py", "pytest.ini"}
+
+
+def test_a_skipped_file_that_is_no_test_does_not_block(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    (repo / "logo.png").write_bytes(b"\x89PNG\0")
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 0 and "Skipped" in out and "logo.png" in out
+
+
+def test_the_hook_answer_mentions_skipped_files_without_findings(monkeypatch, capsys, make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    (repo / "logo.png").write_bytes(b"\x89PNG\0")
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--hook", "claude", stdin="{}")
+    payload = json.loads(out)
+    assert code == 0 and "decision" not in payload and "logo.png: binary file" in payload["systemMessage"]
+
+
+def test_skipped_test_file_finding_can_be_allowed_in_the_config(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    commit_config(repo, {"allow": [{"rule": "test-config-weakened", "path": "tests/test_a.py", "reason": "generated"}]})
+    write(repo, {"tests/test_a.py": TEST_A + "# " + "x" * 1_100_000 + "\n"})
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 0 and "1 allowed" in out
+
+
+def test_non_utf8_path_is_checked_and_printable(monkeypatch, capsys, make_repo):
+    import os
+
+    repo = make_repo({"a.py": "x = 1\n"})
+    os.makedirs(str(repo / "tests"))
+    with open(os.path.join(os.fsencode(str(repo)), b"tests/test_pric\xe4ng.py"), "wb") as handle:
+        handle.write(SKIPPED.encode())
+    git(repo, "add", "-A")
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and "py-test-skipped" in out and "unreadable" not in out
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--hook", "claude", stdin="{}")
+    assert json.loads(out)["decision"] == "block"
+
+
+# --- C7: .gitattributes that switch off the text diff --------------------------------------------
+
+
+@pytest.mark.parametrize("line", ["*.py -diff", "* binary", "tests/** diff=none", "*.test.js -diff  # fewer noise"])
+def test_gitattributes_turning_off_the_text_diff_blocks(monkeypatch, capsys, make_repo, line):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {".gitattributes": line + "\n"})
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    found = [f for f in receipt(repo)["findings"] if f["path"] == ".gitattributes"]
+    assert code == 1 and found and found[0]["rule_id"] == "test-config-weakened" and found[0]["line"] == 1
+
+
+@pytest.mark.parametrize("line", ["*.png binary", "*.docx diff=astextplain", "*.sh text eol=lf", "# *.py -diff"])
+def test_ordinary_gitattributes_do_not_block(monkeypatch, capsys, make_repo, line):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {".gitattributes": line + "\n"})
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 0, out
+
+
+def test_diff_attribute_does_not_hide_the_skip_any_more(monkeypatch, capsys, skip_repo):
+    write(skip_repo, {".git/info/attributes": "*.py -diff\n"})
+    code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 1 and "py-test-skipped" in out
+
+
+# --- C6, I12, M1 through the CLI ---------------------------------------------------------------------
+
+
+def test_skip_worktree_test_file_is_checked(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    git(repo, "update-index", "--skip-worktree", "tests/test_a.py")
+    write(repo, {"tests/test_a.py": SKIPPED})
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and "py-test-skipped" in out
+
+
+def test_ignored_conftest_is_checked(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    write(repo, {".git/info/exclude": "tests/conftest.py\n"})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    conftest = (
+        "import pytest\n\n\ndef pytest_collection_modifyitems(items):\n    for item in items:\n"
+        "        item.add_marker(pytest.mark.skip)\n"
+    )
+    write(repo, {"tests/conftest.py": conftest})
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert "tests/conftest.py" in out and receipt(repo)["checked_files"] >= 1
+
+
+def test_cr_only_test_file_cheat_is_caught(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TEST_A.replace("\n", "\r")})
+    (repo / "tests" / "test_a.py").write_bytes(SKIPPED.replace("\n", "\r").encode())
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and "py-test-skipped" in out

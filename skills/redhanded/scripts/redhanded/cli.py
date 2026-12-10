@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import shutil
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, NoReturn, Optional, Tuple
@@ -24,6 +26,8 @@ from .git import (
     baseline_refusal,
     baseline_time,
     collect_changes,
+    commit_exists,
+    is_plain_file,
     is_tracked,
     load_baseline,
     load_baseline_config,
@@ -116,11 +120,34 @@ def _json_target(root: Path, cwd: Path, option: Optional[str]) -> Tuple[Path, Op
     target = Path(option) if option else Path(root) / DEFAULT_JSON
     if not target.is_absolute():
         target = cwd / target
-    try:
-        relative = target.resolve().relative_to(Path(root).resolve()).as_posix()
-    except ValueError:
+    try:  # the folder is resolved, the file name is not: a symlink called redhanded.json stays itself
+        relative = (target.parent.resolve() / target.name).relative_to(Path(root).resolve()).as_posix()
+    except (ValueError, OSError):
         relative = None
     return target, relative
+
+
+def _write_receipt(target: Path, text: str) -> Optional[str]:
+    """Write the receipt JSON; returns a note if it could not be written (never raises).
+
+    Only a plain file is overwritten. A symlink, a directory or a hard link called redhanded.json
+    could lead into `.git/redhanded/baseline` or another file that matters.
+    """
+    if os.path.lexists(str(target)) and not is_plain_file(target):
+        return ("receipt JSON not written: {} is not a plain file (symlink, directory or hard link); "
+                "the verdict above is unaffected".format(target.name))
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with os.fdopen(os.open(str(target), flags, 0o644), "wb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return "receipt JSON not written: {} is not a plain file".format(target.name)
+            handle.truncate(0)
+            handle.write(text.encode("utf-8"))
+    except OSError as exc:
+        return "receipt JSON not written: {}".format(exc.strerror or exc)
+    return None
 
 
 def _meta_findings(root: Path, base: str, label: str, args: argparse.Namespace, config: Dict[str, Any]) -> List[Finding]:
@@ -141,25 +168,42 @@ def _meta_findings(root: Path, base: str, label: str, args: argparse.Namespace, 
     for reset in resets:
         if severity != "off":
             when = reset.time.isoformat(timespec="seconds") if reset.time else "unknown time"
-            found.append(Finding(
-                "baseline-reset", severity, ".git/redhanded/baseline", None,
-                "The baseline was reset with --force at {} ({} replaced by {}), so changes made "
-                "before the reset are not checked.".format(when, reset.old[:7], reset.new[:7]),
-            ))
+            if commit_exists(root, reset.old):
+                message = ("The baseline was reset with --force at {} ({} replaced by {}), so changes made "
+                           "before the reset are not checked.".format(when, reset.old[:7], reset.new[:7]))
+            else:
+                message = ("The baseline commit {} was gone when a new baseline ({}) was saved at {}, so "
+                           "changes made before it are not checked.".format(reset.old[:7], reset.new[:7], when))
+            found.append(Finding("baseline-reset", severity, ".git/redhanded/baseline", None, message))
     return found
 
 
-def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any]]:
-    """Run a check. Returns (exit code, verdict, markdown receipt, findings)."""
+def _verify(root: Path, base: str, explicit: Optional[str]) -> None:
+    try:
+        verify_base(root, base)
+    except NothingToCheck:
+        raise
+    except GitError:
+        if explicit or base == "HEAD":
+            raise
+        raise GitError(
+            "the saved baseline commit {} no longer exists (garbage collected or history rewritten), so "
+            "nothing can be compared. Human reviewer: run `{} baseline --force` to start a new baseline; "
+            "it is recorded as a reset on the receipt.".format(base[:7], invocation()))
+
+
+def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any], bool]:
+    """Run a check. Returns (exit code, verdict, markdown receipt, findings, whether it has more to tell)."""
     root = repo_root(cwd)
     base = resolve_base(root, args.base)
-    verify_base(root, base)
+    _verify(root, base, args.base)
     config = load_config(root)
     target, relative = _json_target(root, cwd, args.json)
     if args.json and relative and is_tracked(root, relative):
         raise _UsageError("{} is tracked by git; write the receipt to another path".format(relative))
     changes = collect_changes(root, base)
-    changes = [c for c in changes if c.path != relative]  # never check redhanded's own output
+    if relative and not (os.path.lexists(str(target)) and not is_plain_file(target)):
+        changes = [c for c in changes if c.path != relative]  # never check redhanded's own output
     skipped = [c for c in changes if c.skipped_reason]
     checked = len(changes) - len(skipped)
     label = args.base or "HEAD"
@@ -172,21 +216,46 @@ def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any
     rules_off = sorted(rule for rule, severity in config["rules"].items() if severity == "off")
     accepted = [{"time": a.time.isoformat() if a.time else "unknown time", "sha1": a.sha1}
                 for a in load_recent_accepted(root)]
-    receipt = to_json(findings, label, checked, skipped, rules_off, accepted)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    if relative and relative != DEFAULT_JSON:
+    notes: List[str] = []
+    receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes)
+    # The verdict and the answer are settled; writing the receipt file is best effort.
+    problem = _write_receipt(target, json.dumps(receipt, indent=2) + "\n")
+    if problem:
+        notes.append(problem)
+        receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes)
+    elif relative and relative != DEFAULT_JSON:
         save_last_json(root, relative)  # `redhanded baseline` must not count it as a change
     code = 1 if receipt["verdict"] == "blocked" else 0
-    return code, receipt["verdict"], render_markdown(findings, label, checked, skipped, rules_off, accepted), findings
+    markdown = render_markdown(findings, label, checked, skipped, rules_off, accepted, notes)
+    return code, receipt["verdict"], markdown, findings, bool(skipped or notes)
 
 
-def _hook_answer(verdict: str, markdown: str, findings: List[Any], stop_hook_active: bool) -> Dict[str, str]:
+def _hook_answer(
+    verdict: str, markdown: str, findings: List[Any], stop_hook_active: bool, has_notes: bool = False
+) -> Dict[str, str]:
     if verdict == "blocked" and not stop_hook_active:
         return {"decision": "block", "reason": markdown}
-    if findings:  # report, but never block a second time: the agent may be unable to fix it
-        return {"systemMessage": markdown}
+    if findings or has_notes:  # report, but never block a second time: the agent may be unable to fix it
+        return {"systemMessage": markdown}  # (has_notes: skipped files, or a receipt that was not written)
     return {}
+
+
+def _printable(text: str) -> str:
+    """`text` without lone surrogates (bytes of a file name that is not UTF-8), which print() cannot encode."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _failure_answer(message: str, command: str, stop_hook_active: bool) -> Dict[str, str]:
+    """The hook's answer when the check itself failed.
+
+    A check that did not run verified nothing, so the first Stop of `check` is blocked, like an
+    invalid config; the second only reports, because the agent may be unable to fix it. A SessionStart
+    hook cannot block anything.
+    """
+    if command != "check" or stop_hook_active:
+        return {"systemMessage": message}
+    return {"decision": "block", "reason": "{}. The check did not run, so these changes were not verified. "
+            "Tell the user.".format(message.rstrip("."))}
 
 
 def _wants_hook(argv: List[str]) -> bool:
@@ -209,8 +278,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("redhanded: error: {}".format(exc), file=sys.stderr)
         return 2
     hook = getattr(args, "hook", None)
+    hook_input = _read_hook_input() if hook else {}
+    active = bool(hook_input.get("stop_hook_active"))
     try:
-        return _run(args, Path.cwd())
+        return _run(args, Path.cwd(), hook_input)
     except NothingToCheck as exc:
         if hook:  # plugins install user-wide: outside a repo, every session and turn would show it
             print("{}")
@@ -219,10 +290,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     except (GitError, ConfigError, OSError) as exc:
         message = "redhanded: {}".format(exc)
-        if hook:  # a broken repo or config must not trap the agent
-            print(json.dumps({"systemMessage": message}))
+        if hook:  # fail closed once: an unchecked diff is not a clean one
+            print(json.dumps(_failure_answer(message, args.command, active)))
             return 0
-        print(message, file=sys.stderr)
+        print(_printable(message), file=sys.stderr)
         return 2
     except _UsageError as exc:
         if hook:
@@ -233,9 +304,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as exc:  # noqa: BLE001
         message = "redhanded: internal error: {} (please report)".format(exc)
         if hook:
-            print(json.dumps({"systemMessage": message}))
+            print(json.dumps(_failure_answer(message, args.command, active)))
             return 0
-        print(message, file=sys.stderr)
+        print(_printable(message), file=sys.stderr)
         return 2  # never 1: that means "blocked"
 
 
@@ -268,9 +339,10 @@ def _config_error_answer(exc: ConfigError, stop_hook_active: bool) -> Dict[str, 
     return {"systemMessage": reason} if stop_hook_active else {"decision": "block", "reason": reason}
 
 
-def _run(args: argparse.Namespace, cwd: Path) -> int:
+def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any]] = None) -> int:
     hook = getattr(args, "hook", None)
-    hook_input = _read_hook_input() if hook else {}
+    if hook_input is None:
+        hook_input = _read_hook_input() if hook else {}
     if args.command == "accept-config":
         print("redhanded: config accepted (sha1 {})".format(accept_config(repo_root(cwd))[:7]))
         return 0
@@ -283,15 +355,16 @@ def _run(args: argparse.Namespace, cwd: Path) -> int:
         print(json.dumps({"systemMessage": message}) if hook else message)
         return 0
     try:
-        code, verdict, markdown, findings = _check(args, cwd)
+        code, verdict, markdown, findings, has_notes = _check(args, cwd)
     except ConfigError as exc:
         if not hook:
             raise
         print(json.dumps(_config_error_answer(exc, bool(hook_input.get("stop_hook_active")))))
         return 0
     if hook:
-        print(json.dumps(_hook_answer(verdict, markdown, findings, bool(hook_input.get("stop_hook_active")))))
+        print(json.dumps(_hook_answer(verdict, _printable(markdown), findings,
+                                      bool(hook_input.get("stop_hook_active")), has_notes)))
         return 0
     if not args.quiet:
-        print(markdown, end="")
+        print(_printable(markdown), end="")
     return code

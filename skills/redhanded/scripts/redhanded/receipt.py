@@ -33,6 +33,7 @@ def render_markdown(
     skipped: List[FileChange],
     rules_off: Optional[List[str]] = None,
     config_accepted: Optional[List[Dict[str, str]]] = None,
+    notes: Optional[List[str]] = None,
 ) -> str:
     open_findings = [f for f in findings if not f.allowed]
     blocks = sum(1 for f in open_findings if f.severity == "block")
@@ -72,6 +73,8 @@ def render_markdown(
         lines.append("Skipped (not checked):")
         lines += ["- {}: {}".format(c.path, c.skipped_reason) for c in skipped]
         lines.append("")
+    for note in notes or []:
+        lines += ["Note: {}".format(note), ""]
     lines.append(FOOTER)
     return "\n".join(lines) + "\n"
 
@@ -83,8 +86,9 @@ def to_json(
     skipped: List[FileChange],
     rules_off: Optional[List[str]] = None,
     config_accepted: Optional[List[Dict[str, str]]] = None,
+    notes: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    return {
+    receipt: Dict[str, Any] = {
         "version": __version__,
         "base": base,
         "checked_files": checked_files,
@@ -94,3 +98,6 @@ def to_json(
         "rules_off": list(rules_off or []),
         "config_accepted": list(config_accepted or []),
     }
+    if notes:  # only when there is something to say, so the shape stays the same otherwise
+        receipt["notes"] = list(notes)
+    return receipt
