@@ -26,6 +26,7 @@ def is_test_file(path: str) -> bool:
     if ext == "py":
         return (
             name == "conftest.py"
+            or name == "tests.py"  # Django
             or name.startswith("test_")
             or name.endswith("_test.py")
             or "tests" in dirs

@@ -161,6 +161,13 @@ def test_marker_deselection_added_blocks(make_repo):
     assert ids(findings) == ["test-config-weakened"] and "-m not integration" in findings[0].message
 
 
+def test_marker_deselection_with_escaped_quotes_in_toml_blocks(make_repo):
+    repo = make_repo({"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "-q"\n'})
+    write(repo, {"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "-q -m \\"not slow\\""\n'})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"] and "-m not slow" in findings[0].message
+
+
 def test_marker_selection_without_not_ok(make_repo):
     repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
     write(repo, {"pytest.ini": "[pytest]\naddopts = -q -m unit\nmarkers =\n    unit: fast tests\n"})

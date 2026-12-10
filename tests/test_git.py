@@ -322,6 +322,8 @@ def test_git_failure_raises_giterror(make_repo):
         ("packages/web/test/unit/cart.mjs", True),
         ("src/testing/cart.js", False),
         ("src/contest.js", False),
+        ("app/tests.py", True),  # Django
+        ("app/mytests.py", False),
     ],
 )
 def test_is_test_file(path, expected):

@@ -29,7 +29,7 @@ _LIST_KEYS = _JEST_KEYS + ("exclude", "omit")
 
 # pytest command line options that drop tests from the run.
 _FLAG = re.compile(r"(?<![\w-])(?:--ignore(?:-glob)?|--deselect)(?:=|\s+)[^\s\"',]+")
-_K_OPTION = re.compile(r"""(?<![\w-])-([km])(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s"']+))""")  # -k / -m expressions
+_K_OPTION = re.compile(r"""(?<![\w-])-([km])(?:=|\s+)(?:\\?"([^"\\]*)\\?"|'([^']*)'|([^\s"'\\]+))""")  # -k / -m expressions
 _NOT_WORD = re.compile(r"\bnot\b")
 # ini/toml keys that hold an exclusion list: exclude, exclude_lines, exclude_also, omit
 _ELEMENT_KEY = re.compile(r"(?i)^(?:exclude|omit)")
