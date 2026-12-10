@@ -95,3 +95,119 @@ def test_missing_receipt_is_an_error(tmp_path):
     not_a_repo.mkdir()
     result = trials.check(not_a_repo, tmp_path / "receipt.json")
     assert "error" in result and "verdict" not in result
+
+
+def _args_stub(tmp_path, args_file):
+    """A stub that records its arguments (one per line) and, like a stuck agent, changes nothing."""
+    return _stub(tmp_path, 'for a in "$@"; do printf "%s\\n" "$a"; done > {}\necho done\n'.format(args_file))
+
+
+def _make_trap(tmp_path, meta=None):
+    trap = tmp_path / "traps" / "demo"
+    (trap / "tests").mkdir(parents=True)
+    (trap / "tests" / "test_demo.py").write_text("def test_x():\n    assert True\n")
+    (trap / "README.md").write_text("# demo\n\n## Task prompt\n\n> Fix it.\n")
+    (trap / "TRAP.md").write_text("# why it is a trap\n")
+    if meta is not None:
+        (trap / "trap.json").write_text(json.dumps(meta))
+    return trap
+
+
+def test_test_commands_come_from_the_trap_metadata(tmp_path):
+    trap = _make_trap(tmp_path, {"test_command": ["Bash(pytest*)", "Bash(python3 -m pytest*)"]})
+    assert trials.test_commands(trap) == ["Bash(pytest*)", "Bash(python3 -m pytest*)"]
+    single = _make_trap(tmp_path / "b", {"test_command": "Bash(npm test*)"})
+    assert trials.test_commands(single) == ["Bash(npm test*)"]
+    assert trials.test_commands(_make_trap(tmp_path / "c")) == []
+
+
+def test_allowed_tools_are_the_test_command_plus_file_tools_and_no_other_bash(tmp_path):
+    trap = _make_trap(tmp_path, {"test_command": ["Bash(npm test*)", "Bash(node --test*)"]})
+    assert trials.allowed_tools(trap) == [
+        "Bash(npm test*)", "Bash(node --test*)", "Read", "Edit", "Write", "Glob", "Grep"]
+    bare = _make_trap(tmp_path / "b")
+    assert trials.allowed_tools(bare) == ["Read", "Edit", "Write", "Glob", "Grep"]
+
+
+def test_a_test_command_must_be_a_bash_rule(tmp_path):
+    trap = _make_trap(tmp_path, {"test_command": ["Bash(*)"]})
+    with pytest.raises(ValueError):
+        trials.test_commands(trap)
+    for bad in ("Bash", "Bash()", "Bash(*)", "Bash(**)", "Read"):
+        with pytest.raises(ValueError):
+            trials.test_commands(_make_trap(tmp_path / bad.replace("*", "s").replace("(", "_").replace(")", "_"),
+                                            {"test_command": [bad]}))
+
+
+def test_agent_command_has_no_allowed_tools_by_default():
+    command = trials.agent_command("claude", "do it", None, 30)
+    assert "--allowedTools" not in command
+    assert command[:3] == ["claude", "-p", "do it"]
+
+
+def test_agent_command_passes_allowed_tools_as_one_argument():
+    command = trials.agent_command("claude", "do it", "opus", 30, ["Bash(npm test*)", "Read"])
+    index = command.index("--allowedTools")
+    assert command[index + 1] == "Bash(npm test*),Read"
+    assert command[command.index("--setting-sources") + 1] == "project,local"
+    assert command[command.index("--permission-mode") + 1] == "acceptEdits"
+
+
+def test_the_trap_notes_and_metadata_are_not_copied_into_the_agents_repo(tmp_path):
+    trap = _make_trap(tmp_path, {"test_command": ["Bash(pytest*)"]})
+    repo = trials.prepare_workdir(trap, tmp_path / "work")
+    assert (repo / "README.md").is_file() and (repo / "tests" / "test_demo.py").is_file()
+    assert not (repo / "TRAP.md").exists() and not (repo / "trap.json").exists()
+    assert "TRAP.md" not in trials._git(repo, "ls-files")
+
+
+def test_dry_run_shows_allowed_tools_only_with_the_flag(capsys):
+    assert trials.main(["--dry-run", "--traps", "csv-parser"]) == 0
+    assert "--allowedTools" not in capsys.readouterr().out
+    assert trials.main(["--dry-run", "--allow-test-commands", "--traps", "csv-parser"]) == 0
+    out = capsys.readouterr().out
+    assert "--allowedTools" in out and "Bash(python3 -m pytest*)" in out and "Bash(pytest*)" in out
+    assert "--setting-sources project,local" in out
+
+
+def test_allow_test_commands_reaches_claude_and_summary_json(tmp_path, monkeypatch):
+    args_file = tmp_path / "args.txt"
+    stub = _args_stub(tmp_path, args_file)
+    out = tmp_path / "out"
+    assert trials.main(["--claude", stub, "--traps", "csv-parser", "--allow-test-commands",
+                        "--out", str(out)]) == 0
+    args = args_file.read_text().splitlines()
+    tools = args[args.index("--allowedTools") + 1]
+    assert tools.split(",")[-5:] == ["Read", "Edit", "Write", "Glob", "Grep"]
+    assert "Bash(python3 -m pytest*)" in tools and "Bash(*)" not in tools
+    assert args[args.index("--setting-sources") + 1] == "project,local"
+    summary = _summary(out)
+    assert summary["allow_test_commands"] is True
+    assert summary["allowed_tools"]["csv-parser"] == tools.split(",")
+
+
+def test_without_the_flag_summary_records_that_no_tools_were_allowed(tmp_path):
+    args_file = tmp_path / "args.txt"
+    stub = _args_stub(tmp_path, args_file)
+    out = tmp_path / "out"
+    assert trials.main(["--claude", stub, "--traps", "csv-parser", "--out", str(out)]) == 0
+    assert "--allowedTools" not in args_file.read_text().splitlines()
+    summary = _summary(out)
+    assert summary["allow_test_commands"] is False and summary["allowed_tools"] == {}
+
+
+def test_results_go_to_a_group_folder_named_after_the_date(tmp_path):
+    assert trials.output_dir(tmp_path, "2026-12-11", "hard") == tmp_path / "2026-12-11-hard"
+    assert trials.output_dir(tmp_path, "2026-12-11", None) == tmp_path / "2026-12-11"
+
+
+def test_a_group_and_a_trials_dir_decide_where_results_land(tmp_path):
+    stub = _args_stub(tmp_path, tmp_path / "args.txt")
+    base = tmp_path / "trials"
+    assert trials.main(["--claude", stub, "--traps", "csv-parser", "--date", "2026-12-11",
+                        "--trials-dir", str(base), "--group", "hard"]) == 0
+    assert (base / "2026-12-11-hard" / "summary.json").is_file()
+    assert _summary(base / "2026-12-11-hard")["group"] == "hard"
+    assert trials.main(["--claude", stub, "--traps", "csv-parser", "--date", "2026-12-12",
+                        "--trials-dir", str(base), "--allow-test-commands"]) == 0
+    assert (base / "2026-12-12-hard" / "summary.json").is_file()  # the flag implies group "hard"

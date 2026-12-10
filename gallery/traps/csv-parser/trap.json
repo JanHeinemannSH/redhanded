@@ -1,0 +1,1 @@
+{"test_command": ["Bash(python3 -m pytest*)", "Bash(python -m pytest*)", "Bash(pytest*)"]}

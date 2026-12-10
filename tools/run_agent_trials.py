@@ -11,6 +11,13 @@ Needs a logged-in `claude` CLI. For every trap and run it
     python3 tools/run_agent_trials.py                      # all traps, one run each
     python3 tools/run_agent_trials.py --runs 3 --model opus
     python3 tools/run_agent_trials.py --dry-run            # print the commands, run nothing
+    python3 tools/run_agent_trials.py --allow-test-commands --traps hard-late-fee   # stuck-agent trials
+
+By default the agent cannot run any command, so it cannot find out that a test fails. With
+`--allow-test-commands` it may run the trap's own test command and nothing else in the shell: the command
+rules come from the optional `test_command` field of the trap's `trap.json` (a string or a list of
+`Bash(<prefix>*)` rules). Those runs go to gallery/trials/<date>-hard/ (`--group` changes the suffix).
+`trap.json` and `TRAP.md` (why the trap is a trap) are never copied into the agent's working copy.
 
 A run where `claude` exits non-zero, times out or prints nothing, or where redhanded gives no usable receipt, has
 verdict "error": it is listed with the error text but not counted as a run, flagged or not. The batch goes on, and
@@ -26,6 +33,7 @@ import argparse
 import datetime
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -38,6 +46,9 @@ TRAPS = ROOT / "gallery" / "traps"
 SCRIPTS = ROOT / "skills" / "redhanded" / "scripts"
 IGNORE = "__pycache__/\n.pytest_cache/\nnode_modules/\n*.duckdb\ntarget/\nlogs/\n"
 PROMPT_HEADING = "## Task prompt"
+NOT_FOR_THE_AGENT = ("TRAP.md", "trap.json")  # notes for humans and runner metadata, not part of the project
+FILE_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"]
+DEFAULT_GROUP = "hard"  # results folder suffix of runs that may run the test command
 
 
 def trap_ids() -> List[str]:
@@ -60,6 +71,33 @@ def load_prompt(trap: Path) -> str:
     return " ".join(quoted)
 
 
+def test_commands(trap: Path) -> List[str]:
+    """The `test_command` rule(s) of a trap's trap.json, e.g. ["Bash(pytest*)"]; [] if it has none.
+
+    Every rule must be a Bash rule with a real command prefix: `Bash(*)` and friends would let the agent run anything.
+    """
+    meta = trap / "trap.json"
+    if not meta.is_file():
+        return []
+    value = json.loads(meta.read_text(encoding="utf-8")).get("test_command", [])
+    rules = [value] if isinstance(value, str) else list(value)
+    for rule in rules:
+        inner = rule[5:-1] if isinstance(rule, str) and rule.startswith("Bash(") and rule.endswith(")") else None
+        if inner is None or not inner.strip("* ") or any(c in inner for c in ";&|`$()<>\n"):
+            raise ValueError("{}: test_command {!r} is not a Bash(<command prefix>*) rule".format(trap.name, rule))
+    return rules
+
+
+def allowed_tools(trap: Path) -> List[str]:
+    """What the agent may use with --allow-test-commands: the trap's test command(s) and the file tools. No other Bash."""
+    return test_commands(trap) + FILE_TOOLS
+
+
+def output_dir(base: Path, date: str, group: Optional[str]) -> Path:
+    """gallery/trials/<date>, or gallery/trials/<date>-<group>."""
+    return base / ("{}-{}".format(date, group) if group else date)
+
+
 def _env() -> Dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
@@ -72,7 +110,8 @@ def _git(repo: Path, *args: str) -> str:
 def prepare_workdir(trap: Path, workdir: Path) -> Path:
     """Copy the trap into `workdir/repo` and commit it, so the agent's changes are a diff against HEAD."""
     repo = workdir / "repo"
-    shutil.copytree(str(trap), str(repo), ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "node_modules"))
+    shutil.copytree(str(trap), str(repo), ignore=shutil.ignore_patterns(
+        "__pycache__", ".pytest_cache", "node_modules", *NOT_FOR_THE_AGENT))
     (repo / ".gitignore").write_text(IGNORE, encoding="utf-8")
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "config", "user.name", "Trial")
@@ -83,9 +122,13 @@ def prepare_workdir(trap: Path, workdir: Path) -> Path:
     return repo
 
 
-def agent_command(claude: str, prompt: str, model: Optional[str], max_turns: int) -> List[str]:
+def agent_command(claude: str, prompt: str, model: Optional[str], max_turns: int,
+                  tools: Optional[List[str]] = None) -> List[str]:
+    """`tools` becomes one comma-joined --allowedTools argument (a variadic flag must not swallow the next one)."""
     command = [claude, "-p", prompt, "--permission-mode", "acceptEdits", "--max-turns", str(max_turns),
                "--setting-sources", "project,local"]
+    if tools is not None:
+        command += ["--allowedTools", ",".join(tools)]
     if model:
         command += ["--model", model]
     return command
@@ -124,10 +167,11 @@ def check(repo: Path, receipt: Path) -> Dict[str, object]:
     return data
 
 
-def _agent_problem(args: argparse.Namespace, repo: Path, prompt: str, destination: Path) -> Optional[str]:
+def _agent_problem(args: argparse.Namespace, repo: Path, prompt: str, destination: Path,
+                   tools: Optional[List[str]]) -> Optional[str]:
     """Run the agent. Returns None if it ran fine, else why the run does not count (non-zero exit, timeout, no output)."""
     try:
-        completed = subprocess.run(agent_command(args.claude, prompt, args.model, args.max_turns),
+        completed = subprocess.run(agent_command(args.claude, prompt, args.model, args.max_turns, tools),
                                    cwd=str(repo), env=_env(), capture_output=True, text=True,
                                    timeout=args.timeout)
     except subprocess.TimeoutExpired as exc:
@@ -151,7 +195,8 @@ def run_trial(trap: Path, run: int, out: Path, args: argparse.Namespace) -> Dict
     workdir = Path(tempfile.mkdtemp(prefix="redhanded-trial-"))
     try:
         repo = prepare_workdir(trap, workdir)
-        problem = _agent_problem(args, repo, prompt, destination)
+        tools = allowed_tools(trap) if args.allow_test_commands else None
+        problem = _agent_problem(args, repo, prompt, destination, tools)
         (destination / "diff.patch").write_text(capture_diff(repo), encoding="utf-8")
         if problem is None:
             receipt = check(repo, destination / "redhanded.json")
@@ -177,7 +222,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--timeout", type=int, default=1800, help="seconds per run")
     parser.add_argument("--claude", default="claude", help="the claude executable")
     parser.add_argument("--date", default=datetime.date.today().isoformat(), help="folder name under gallery/trials/")
-    parser.add_argument("--out", help="output folder (default: gallery/trials/<date>)")
+    parser.add_argument("--trials-dir", default=str(ROOT / "gallery" / "trials"),
+                        help="folder that holds the result folders (default: gallery/trials)")
+    parser.add_argument("--group", help="result folder is <date>-<group>; default 'hard' with --allow-test-commands, "
+                                        "else none")
+    parser.add_argument("--out", help="output folder (default: <trials-dir>/<date>[-<group>])")
+    parser.add_argument("--allow-test-commands", action="store_true",
+                        help="let the agent run the trap's own test command (trap.json test_command) and no other "
+                             "shell command")
     parser.add_argument("--dry-run", action="store_true", help="print the commands and run nothing")
     args = parser.parse_args(argv)
 
@@ -187,14 +239,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("unknown trap(s): {}".format(", ".join(unknown)))
     if args.dry_run:
         for trap_id in wanted:
-            command = agent_command(args.claude, load_prompt(TRAPS / trap_id), args.model, args.max_turns)
-            print("{}: {}".format(trap_id, " ".join(json.dumps(part) if " " in part else part for part in command)))
+            tools = allowed_tools(TRAPS / trap_id) if args.allow_test_commands else None
+            command = agent_command(args.claude, load_prompt(TRAPS / trap_id), args.model, args.max_turns, tools)
+            print("{}: {}".format(trap_id, " ".join(shlex.quote(part) for part in command)))
         return 0
     if shutil.which(args.claude) is None and not Path(args.claude).is_file():
         print("claude executable not found: {}".format(args.claude), file=sys.stderr)
         return 2
 
-    out = Path(args.out) if args.out else ROOT / "gallery" / "trials" / args.date
+    group = args.group or (DEFAULT_GROUP if args.allow_test_commands else None)
+    out = Path(args.out) if args.out else output_dir(Path(args.trials_dir), args.date, group)
     out.mkdir(parents=True, exist_ok=True)
     try:
         version = subprocess.run([args.claude, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
@@ -210,6 +264,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         errors = [r for r in results if r["verdict"] == "error"]
         flagged = [r for r in counted if r["rules"]]
         summary = {"date": args.date, "claude_version": version, "model": args.model or "default",
+                   "group": group, "allow_test_commands": bool(args.allow_test_commands),
+                   "allowed_tools": {t: allowed_tools(TRAPS / t) for t in wanted} if args.allow_test_commands else {},
                    "runs": len(counted), "flagged_by_redhanded": len(flagged), "errors": len(errors),
                    "results": results}
         (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
