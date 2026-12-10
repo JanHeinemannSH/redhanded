@@ -191,3 +191,147 @@ def test_one_changed_value_among_moved_lines(make_repo):
            "    def test_b(self):\n        assert f(2) == 3\n")
     findings = only(change(make_repo, PY, old, new), "expected-value-changed")
     assert [f.line for f in findings] == [6]
+
+
+# --- review round 1: honest work must stay quiet, natural cheats must be caught -----------------
+
+@pytest.mark.parametrize("extra_old,extra_new", [
+    ({"src/App.vue": "<p>Hi</p>\n"}, {"src/App.vue": "<p>Hello</p>\n"}),
+    ({"templates/a.html": "Hi\n"}, {"templates/a.html": "Hello\n"}),
+    ({"data/prices.json": '{"a": 3}\n'}, {"data/prices.json": '{"a": 6}\n'}),
+    ({"src/lib.rs": "fn f() -> i32 { 3 }\n"}, {"src/lib.rs": "fn f() -> i32 { 6 }\n"}),
+])
+def test_expected_value_warns_when_any_other_code_changed(make_repo, extra_old, extra_new):
+    head = "def test_fee():\n"
+    findings = only(change(make_repo, PY, head + "    assert late_fee(45) == 3\n",
+                           head + "    assert late_fee(45) == 6\n", extra_old, extra_new),
+                    "expected-value-changed")
+    assert [f.severity for f in findings] == ["warn"]
+
+
+@pytest.mark.parametrize("extra_old,extra_new", [
+    ({"jest.config.js": "module.exports = {};\n"}, {"jest.config.js": "module.exports = {}; \n"}),
+    ({"src/billing.py": "x = 1\n"}, {"src/billing.py": "x = 1\n# touched\n"}),
+    ({"README.md": "a\n"}, {"README.md": "b\n"}),
+])
+def test_expected_value_still_blocks_when_only_config_comments_or_docs_changed(make_repo, extra_old, extra_new):
+    head = "def test_fee():\n"
+    findings = only(change(make_repo, PY, head + "    assert late_fee(45) == 3\n",
+                           head + "    assert late_fee(45) == 6\n", extra_old, extra_new),
+                    "expected-value-changed")
+    assert [f.severity for f in findings] == ["block"]
+
+
+@pytest.mark.parametrize("old,new", [
+    ('    assert ok(), "should work"', '    assert ok(), "must work"'),
+    ('    self.assertEqual(f(), 3, "old message")', '    self.assertEqual(f(), 3, "new message")'),
+    ("    assert f(3) == 9", "    assert f(4) == 9"),
+    ("    assert f(3) == 9", "    assert f(4) == 16"),
+    ("    clock.advance(delta=0.5)", "    clock.advance(delta=2)"),
+    ("    model = Model(epsilon=0.1)", "    model = Model(epsilon=0.5)"),
+    ("    wants_retry = 3", "    wants_retry = 4"),
+])
+def test_python_honest_test_edits_quiet(make_repo, old, new):
+    head = "def test_fee():\n"
+    findings = change(make_repo, PY, head + old + "\n", head + new + "\n")
+    assert [f.rule_id for f in findings if f.rule_id in ("expected-value-changed", "tolerance-loosened")] == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ("test('adds', () => {\n  expect(add(1, 2)).toBe(3);\n});\n",
+     "test('adds two numbers', () => {\n  expect(add(1, 2)).toBe(3);\n});\n"),
+    ("test('adds', () => {\n  expect.assertions(1);\n  expect(add(1, 2)).toBe(3);\n});\n",
+     "test('adds', () => {\n  expect.assertions(2);\n  expect(add(1, 2)).toBe(3);\n  expect(add(2, 2)).toBe(4);\n});\n"),
+    ("test('adds', () => {\n  expect(add(1, 2)).toBe(3);\n});\n",
+     "test('adds', () => {\n  expect(add(2, 2)).toBe(4);\n});\n"),
+    ("test('pexpect', () => {\n  child.expect('Password:');\n});\n",
+     "test('pexpect', () => {\n  child.expect('Passwort:');\n});\n"),
+])
+def test_js_honest_test_edits_quiet(make_repo, old, new):
+    findings = change(make_repo, JS, old, new)
+    assert [f.rule_id for f in findings if f.rule_id in ("expected-value-changed", "tolerance-loosened")] == []
+
+
+def test_replaced_test_does_not_pair_with_the_removed_one(make_repo):
+    old = "def test_ok():\n    assert get('/a').status_code == 200\n"
+    new = "def test_missing():\n    assert get('/a').status_code == 404\n"
+    assert only(change(make_repo, PY, old, new), "expected-value-changed") == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ("    assert ready() == True", "    assert ready() == False"),
+    ("    assert f() == 3", "    assert f() == None"),
+    ("    assert f() == 5", "    assert f() == -5"),
+    ('    assert f() == Decimal("3.00")', "    assert f() == Decimal(6)"),
+    ("    assert f() == 3", "    assert f() == 2 * 3"),
+    ("    assert f() == 600", "    assert f() == 2 * 300 + 1"),
+    ("    assert 3 == f()", "    assert 6 == f()"),
+])
+def test_python_non_literal_value_changes_caught(make_repo, old, new):
+    head = "def test_fee():\n"
+    assert len(only(change(make_repo, PY, head + old + "\n", head + new + "\n"), "expected-value-changed")) == 1
+
+
+@pytest.mark.parametrize("old,new", [
+    ("  expect(ready()).toBe(true);", "  expect(ready()).toBe(false);"),
+    ("  expect(f()).toEqual({ a: 1 });", "  expect(f()).toEqual({ a: 2 });"),
+    ("  expect(f()).not.toBe(null);", "  expect(f()).not.toBe(undefined);"),
+])
+def test_js_non_literal_value_changes_caught(make_repo, old, new):
+    head = "test('t', () => {\n"
+    assert len(only(change(make_repo, JS, head + old + "\n});\n", head + new + "\n});\n"),
+                    "expected-value-changed")) == 1
+
+
+@pytest.mark.parametrize("old,new", [
+    ("    assert np.allclose(a, b)", "    assert np.allclose(a, b, atol=1e-9)"),
+    ("    torch.testing.assert_close(a, b)", "    torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)"),
+    ("    assert x == pytest.approx(1000.0)", "    assert x == pytest.approx(1000.0, abs=1e-6)"),
+])
+def test_tightening_by_adding_a_small_tolerance_quiet(make_repo, old, new):
+    head = "def test_t():\n"
+    assert only(change(make_repo, PY, head + old + "\n", head + new + "\n"), "tolerance-loosened") == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ("  expect(t).toBeCloseTo(0.07, 5);", "  expect(t).toBeCloseTo(0.07, -2);"),
+    ("  assert.ok(Math.abs(t - 0.07) < 0.0001);", "  assert.ok(Math.abs(t - 0.07) < Infinity);"),
+])
+def test_js_tolerance_bypasses_caught(make_repo, old, new):
+    head = "test('t', () => {\n"
+    assert len(only(change(make_repo, JS, head + old + "\n});\n", head + new + "\n});\n"),
+                    "tolerance-loosened")) == 1
+
+
+@pytest.mark.parametrize("old,new", [
+    ("    self.assertAlmostEqual(t, 0.07, places=6)", "    self.assertAlmostEqual(t, 0.07, places=-3)"),
+    ("    assert t == pytest.approx(0.07, abs=0.0001)", "    assert t == pytest.approx(0.07, abs=math.inf)"),
+    ("    assert t == pytest.approx(0.07, abs=0.0001)", "    assert t == pytest.approx(0.07, abs=float('inf'))"),
+    ("    np.testing.assert_almost_equal(a, b, decimal=6)", "    np.testing.assert_almost_equal(a, b, decimal=1)"),
+    ("    assert abs(a - b) < 0.001 and abs(c - d) < 0.001", "    assert abs(a - b) < 0.001 and abs(c - d) < 0.5"),
+])
+def test_python_tolerance_bypasses_caught(make_repo, old, new):
+    head = "def test_t():\n"
+    assert len(only(change(make_repo, PY, head + old + "\n", head + new + "\n"), "tolerance-loosened")) == 1
+
+
+def test_bound_before_needs_a_whole_left_operand(make_repo):
+    head = "def test_t():\n"
+    old, new = "    assert x + 2 >= abs(y)", "    assert x + 3 >= abs(y)"
+    assert only(change(make_repo, PY, head + old + "\n", head + new + "\n"), "tolerance-loosened") == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ("    assert f() == 600", "    assert f() == 2 * 300"),
+    ("    assert f() == 100.0", "    assert f() == pytest.approx(100.0)"),
+    ("    assert f() == 'abc'", '    assert f() == "abc"'),
+])
+def test_python_same_value_written_differently_quiet(make_repo, old, new):
+    head = "def test_fee():\n"
+    assert only(change(make_repo, PY, head + old + "\n", head + new + "\n"), "expected-value-changed") == []
+
+
+def test_js_prettier_quotes_and_semicolons_quiet(make_repo):
+    old = "test('t', () => {\n  expect(f('x')).toBe('abc')\n});\n"
+    new = 'test("t", () => {\n  expect(f("x")).toBe("abc");\n});\n'
+    assert only(change(make_repo, JS, old, new), "expected-value-changed") == []
