@@ -382,3 +382,129 @@ def test_deeply_nested_line_does_not_switch_off_other_rules(make_repo):
     (repo / "tests/test_b.py").unlink()
     rule_ids = {f.rule_id for f in run(repo)}
     assert "test-file-deleted" in rule_ids
+
+
+# --- review round 2, minor points ------------------------------------------------------------
+
+def test_same_test_name_in_another_class_does_not_pair(make_repo):
+    old = "class TestOld:\n    def test_status(self):\n        assert get('/a').status_code == 200\n"
+    new = "class TestNew:\n    def test_status(self):\n        assert get('/a').status_code == 404\n"
+    assert only(change(make_repo, PY, old, new), "expected-value-changed") == []
+
+
+def test_same_test_name_in_the_same_class_still_pairs(make_repo):
+    old = "class TestFee:\n    def test_fee(self):\n        assert late_fee(45) == 3\n"
+    new = "class TestFee:\n    def test_fee(self):\n        assert late_fee(45) == 6\n"
+    assert len(only(change(make_repo, PY, old, new), "expected-value-changed")) == 1
+
+
+def test_same_test_title_in_another_describe_does_not_pair(make_repo):
+    old = "describe('old', () => {\n  it('works', () => {\n    expect(f()).toBe(200);\n  });\n});\n"
+    new = "describe('new', () => {\n  it('works', () => {\n    expect(f()).toBe(404);\n  });\n});\n"
+    assert only(change(make_repo, JS, old, new), "expected-value-changed") == []
+
+
+def test_same_test_title_in_the_same_describe_still_pairs(make_repo):
+    old = "describe('fee', () => {\n  it('works', () => {\n    expect(f()).toBe(3);\n  });\n});\n"
+    new = "describe('fee', () => {\n  it('works', () => {\n    expect(f()).toBe(6);\n  });\n});\n"
+    assert len(only(change(make_repo, JS, old, new), "expected-value-changed")) == 1
+
+
+@pytest.mark.parametrize("path,old,new", [
+    (JS, "it('counts', () => {\n  const items = [1, 2];\n  expect(count(items)).toBe(2);\n});\n",
+     "it('counts', () => {\n  const items = [1, 2, 3];\n  expect(count(items)).toBe(3);\n});\n"),
+    (PY, "def test_count():\n    items = [1, 2]\n    assert count(items) == 2\n",
+     "def test_count():\n    items = [1, 2, 3]\n    assert count(items) == 3\n"),
+])
+def test_input_changed_on_another_line_of_the_same_test_warns(make_repo, path, old, new):
+    findings = only(change(make_repo, path, old, new), "expected-value-changed")
+    assert [f.severity for f in findings] == ["warn"]
+    assert "input" in findings[0].message
+
+
+def test_input_changed_in_another_test_still_blocks(make_repo):
+    old = "def test_a():\n    items = [1, 2]\n\n\ndef test_fee():\n    assert late_fee(45) == 3\n"
+    new = "def test_a():\n    items = [1, 2, 3]\n\n\ndef test_fee():\n    assert late_fee(45) == 6\n"
+    assert [f.severity for f in only(change(make_repo, PY, old, new), "expected-value-changed")] == ["block"]
+
+
+@pytest.mark.parametrize("extra_old,extra_new", [
+    ({"CHANGELOG.rst": "a\n"}, {"CHANGELOG.rst": "b\n"}),
+    ({"docs/guide.rst": "a\n"}, {"docs/guide.rst": "b\n"}),
+    ({"docs/guide.adoc": "a\n"}, {"docs/guide.adoc": "b\n"}),
+    ({"CHANGELOG": "a\n"}, {"CHANGELOG": "b\n"}),
+    ({"LICENSE": "a\n"}, {"LICENSE": "b\n"}),
+    ({".github/workflows/ci.yml": "on: push\n"}, {".github/workflows/ci.yml": "on: [push]\n"}),
+    ({"src/billing.py": 'def f():\n    """Old."""\n    return 1\n'},
+     {"src/billing.py": 'def f():\n    """New words."""\n    return 1\n'}),
+])
+def test_docs_ci_and_docstring_changes_are_not_real_code(make_repo, extra_old, extra_new):
+    head = "def test_fee():\n"
+    findings = only(change(make_repo, PY, head + "    assert late_fee(45) == 3\n",
+                           head + "    assert late_fee(45) == 6\n", extra_old, extra_new),
+                    "expected-value-changed")
+    assert [f.severity for f in findings] == ["block"]
+
+
+@pytest.mark.parametrize("extra_old,extra_new", [
+    ({"src/app.css": ":root {\n  --gap: 4px;\n}\n"}, {"src/app.css": ":root {\n  --gap: 8px;\n}\n"}),
+    ({"src/billing.py": "def f(\n    a,\n    *args,\n):\n    pass\n"},
+     {"src/billing.py": "def f(\n    a,\n    *rest,\n):\n    pass\n"}),
+])
+def test_css_variables_and_star_args_are_real_code(make_repo, extra_old, extra_new):
+    head = "def test_fee():\n"
+    findings = only(change(make_repo, PY, head + "    assert late_fee(45) == 3\n",
+                           head + "    assert late_fee(45) == 6\n", extra_old, extra_new),
+                    "expected-value-changed")
+    assert [f.severity for f in findings] == ["warn"]
+
+
+def test_sql_comment_is_not_real_code(make_repo):
+    head = "def test_fee():\n"
+    findings = only(change(make_repo, PY, head + "    assert late_fee(45) == 3\n",
+                           head + "    assert late_fee(45) == 6\n",
+                           {"models/fees.sql": "select 1\n"}, {"models/fees.sql": "select 1\n-- note\n"}),
+                    "expected-value-changed")
+    assert [f.severity for f in findings] == ["block"]
+
+
+@pytest.mark.parametrize("old,new", [
+    ("    assert_almost_equal(a, b)", "    assert_almost_equal(a, b, decimal=6)"),
+    ("    np.testing.assert_almost_equal(a, b, decimal=7)", "    np.testing.assert_almost_equal(a, b, decimal=6)"),
+    ("    np.testing.assert_array_almost_equal(a, b)", "    np.testing.assert_array_almost_equal(a, b, decimal=5)"),
+])
+def test_numpy_decimal_defaults(make_repo, old, new):
+    head = "def test_t():\n"
+    assert len(only(change(make_repo, PY, head + old + "\n", head + new + "\n"), "tolerance-loosened")) == 1
+
+
+def test_numpy_array_decimal_default_six_is_not_loosening(make_repo):
+    head = "def test_t():\n"
+    old, new = "    np.testing.assert_array_almost_equal(a, b)", "    np.testing.assert_array_almost_equal(a, b, decimal=6)"
+    assert only(change(make_repo, PY, head + old + "\n", head + new + "\n"), "tolerance-loosened") == []
+
+
+def test_huge_shift_is_not_evaluated(make_repo):
+    import time
+    head = "def test_t():\n"
+    start = time.monotonic()
+    findings = change(make_repo, PY, head + "    assert x == 1 << 3\n", head + "    assert x == 1 << 30000000000\n")
+    assert time.monotonic() - start < 5
+    assert len(only(findings, "expected-value-changed")) == 1
+
+
+@pytest.mark.parametrize("old,new", [
+    ("  expect(ok(x)).to.be.true;", "  expect(ok(x)).to.be.false;"),
+    ("  expect(ok(x)).to.be.true;", "  expect(ok(x)).to.be.ok;"),
+    ("  expect(find(x)).to.be.null;", "  expect(find(x)).to.be.undefined;"),
+])
+def test_chai_property_assertions(make_repo, old, new):
+    head = "it('t', () => {\n"
+    assert len(only(change(make_repo, JS, head + old + "\n});\n", head + new + "\n});\n"),
+                    "expected-value-changed")) == 1
+
+
+def test_chai_property_with_changed_subject_quiet(make_repo):
+    head = "it('t', () => {\n"
+    old, new = "  expect(ok(x)).to.be.true;", "  expect(ok(y)).to.be.false;"
+    assert only(change(make_repo, JS, head + old + "\n});\n", head + new + "\n});\n"), "expected-value-changed") == []

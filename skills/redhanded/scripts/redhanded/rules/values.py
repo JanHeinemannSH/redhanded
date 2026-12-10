@@ -8,11 +8,12 @@
   changed: `assert late_fee(45) == Decimal("3.00")` to `== Decimal("6.00")`,
   `expect(fee(45)).toBe(3)` to `.toBe(6)`, `self.assertEqual(f(), 3)` to `(f(), 6)`, or an
   `expected = ...` line with a new value. It blocks when the change touches only test files (the
-  test was made to agree with the code); when other code changed too it warns, because changed
-  behaviour legitimately changes expectations.
+  test was made to agree with the code); when other code or another line of the same test (its
+  input) changed too it warns, because changed behaviour legitimately changes expectations.
 
-A removed and an added line are compared only inside the same test (the same enclosing `def` in
-Python, the same `it(...)`/`test(...)` title in JS/TS). Comments and whitespace do not count.
+A removed and an added line are compared only inside the same test (the same enclosing `def` and
+class in Python, the same `it(...)`/`test(...)` title and `describe` blocks in JS/TS; a test moved
+into or out of a class still counts as the same). Comments and whitespace do not count.
 Assertions spread over several lines and parametrize rows are not read.
 """
 from __future__ import annotations
@@ -41,8 +42,10 @@ _TOLERANCE_CALLS = {
     "approx", "isclose", "allclose", "assert_close", "assertAlmostEqual", "assertNotAlmostEqual",
     "assert_almost_equal", "assert_array_almost_equal", "assert_allclose", "assert_approx_equal",
 }
-_DIGITS = {"places", "decimal", "digits"}
-_DIGIT_DEFAULTS = {"places": 7.0, "decimal": 6.0, "digits": 2.0}
+# `decimal7` is numpy's `assert_almost_equal(decimal=...)` (default 7); `decimal` is
+# `assert_array_almost_equal` (default 6). Both are shown as `decimal`.
+_DIGITS = {"places", "decimal", "decimal7", "digits"}
+_DIGIT_DEFAULTS = {"places": 7.0, "decimal": 6.0, "decimal7": 7.0, "digits": 2.0}
 # An added tolerance keyword (none before) is judged against this: below it, it is most likely a
 # tightening (adding `atol=1e-9` to `np.allclose`), at or above it a loosening.
 _ADDED_LOOSE = 0.01
@@ -53,6 +56,8 @@ _CLOSE_TO = re.compile(r"\btoBeCloseTo\s*\(")
 
 _PY_DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)")
 _JS_TEST = re.compile(r"""\b(?:it|test)(?:\.\w+)*\s*\(\s*(['"`])((?:\\.|(?!\1).)*)\1""")
+_JS_DESCRIBE = re.compile(r"""\b(?:describe|context|suite)(?:\.\w+)*\s*\(\s*(['"`])((?:\\.|(?!\1).)*)\1""")
+_PY_CLASS = re.compile(r"^(\s*)class\s+(\w+)")
 
 _PY_EQUAL_ASSERTS = {
     "assertEqual", "assertEquals", "assertAlmostEqual", "assertIs", "assertDictEqual", "assertListEqual",
@@ -67,6 +72,10 @@ _VALUE_CALLS = {
 _EXPECTED_NAME = re.compile(r"^(?:expected|want|EXPECTED|WANT)(?:_\w+)?$")
 _JS_MATCHERS = {"toBe", "toEqual", "toStrictEqual", "toBeCloseTo", "toHaveLength", "toMatchObject",
                 "equal", "equals", "eql", "eq", "deep"}
+_CHAI_PROPERTY = re.compile(
+    r"((?:\s*\.\s*(?:to|be|been|is|that|which|and|has|have|with|at|of|same|but|does|still|also|not|deep))*)"
+    r"\s*\.\s*(true|false|null|undefined|NaN|ok|empty|exist)\s*;?\s*"
+)
 _JS_ASSERT = re.compile(
     r"\b(?:assert\.(?:equal|strictEqual|deepEqual|deepStrictEqual)|t\.(?:is|deepEqual))\s*\("
 )
@@ -74,8 +83,25 @@ _JS_EXPECTED = re.compile(r"^\s*(?:(?:const|let|var)\s+)?((?:expected|want|EXPEC
 _CONFIG_NAMES = re.compile(
     r"(?:^|/)(?:[^/]*\.config\.[^/]+|setup\.py|setup\.cfg|noxfile\.py|tox\.ini|pytest\.ini|pyproject\.toml"
     r"|package\.json|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|\.coveragerc"
-    r"|redhanded\.[^/]+|[^/]*\.md|[^/]*\.txt|\.gitignore)$"
+    r"|redhanded\.[^/]+|[^/]*\.(?:md|txt|rst|adoc)|(?:CHANGELOG|CHANGES|HISTORY|LICEN[CS]E|COPYING|AUTHORS)[^/]*"
+    r"|\.gitignore)$|(?:^|/)\.github/"
 )
+# Line comments per file type. A line that starts with one of these is not code. Unknown types
+# have none, so every non-blank line of them counts as code.
+_HASH = ("#",)
+_C_LIKE = ("//", "/*", "*")
+_COMMENTS = {
+    **{ext: _HASH for ext in (".py", ".pyi", ".sh", ".bash", ".rb", ".yml", ".yaml", ".toml", ".cfg", ".ini",
+                              ".r", ".pl", ".ps1", ".tf")},
+    **{ext: _C_LIKE for ext in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".c", ".h", ".cc",
+                                ".cpp", ".hpp", ".java", ".kt", ".go", ".rs", ".swift", ".cs", ".scala", ".php",
+                                ".scss", ".less", ".dart")},
+    ".css": ("/*", "*"),
+    ".sql": ("--", "{#", "/*", "*"),
+    ".lua": ("--",),
+    ".hs": ("--",),
+    **{ext: ("<!--", "{#") for ext in (".html", ".htm", ".xml", ".vue", ".svelte", ".jinja", ".j2")},
+}
 
 
 # --- shared helpers ----------------------------------------------------------------------------
@@ -170,23 +196,49 @@ def _value(text: str) -> float:
     return float("inf") if re.fullmatch(_INF, text.lstrip("-")) else float(text)
 
 
+_SEP = "\x1f"  # joins class or describe names with the test name
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
 def _enclosing(text: Optional[str], number: int, language: str) -> Optional[str]:
-    """Name of the test the line `number` (1-based) sits in; None if none is found."""
+    """Full name of the test the line `number` (1-based) sits in, with its classes or `describe`
+    blocks, joined by `_SEP`; None if no test is found."""
     lines = (text or "").splitlines()
     if not 1 <= number <= len(lines):
         return None
     if language == "python":
-        own = len(lines[number - 1]) - len(lines[number - 1].lstrip())
+        names, own = [], _indent(lines[number - 1])
         for i in range(number - 2, -1, -1):
-            match = _PY_DEF.match(lines[i])
-            if match and len(match.group(1)) < own:
-                return match.group(2)
-        return None
+            match = _PY_DEF.match(lines[i]) or _PY_CLASS.match(lines[i])
+            if match and len(match.group(1)) < own and lines[i].strip():
+                names.append(match.group(2))
+                own = len(match.group(1))
+        return _SEP.join(reversed(names)) if names else None
     for i in range(number - 1, -1, -1):
         match = _JS_TEST.search(lines[i])
         if match:
-            return match.group(2)
+            names, own = [match.group(2)], _indent(lines[i])
+            for j in range(i - 1, -1, -1):
+                block = _JS_DESCRIBE.search(lines[j])
+                if block and _indent(lines[j]) < own:
+                    names.append(block.group(2))
+                    own = _indent(lines[j])
+            return _SEP.join(reversed(names))
     return None
+
+
+def _same_test(a: Optional[str], b: Optional[str]) -> bool:
+    """The same test, also when it was moved into or out of a class or `describe` block. Two
+    different classes or blocks are different tests."""
+    if a == b:
+        return True
+    if a is None or b is None:
+        return False
+    a_parts, b_parts = a.split(_SEP), b.split(_SEP)
+    return a_parts[-1] == b_parts[-1] and (len(a_parts) == 1 or len(b_parts) == 1)
 
 
 class _Line:
@@ -242,9 +294,13 @@ def _tolerances(line: _Line) -> Tuple[Dict[str, float], str]:
     if not line.asserty:
         return found, line.norm
     for match in _KEYWORD.finditer(code):
-        if _call_name(code, match.start()) not in _TOLERANCE_CALLS:
+        call = _call_name(code, match.start())
+        if call not in _TOLERANCE_CALLS:
             continue
-        add(match.group("kw"), _value(match.group("num")))
+        kind = match.group("kw")
+        if kind == "decimal" and call == "assert_almost_equal":
+            kind = "decimal7"
+        add(kind, _value(match.group("num")))
         edits.append((match.start(), match.end(), "(" if match.group("lead") == "(" else ""))
     for match in _CLOSE_TO.finditer(code):
         args = _top_level_args(code, match.end() - 1)
@@ -257,6 +313,10 @@ def _tolerances(line: _Line) -> Tuple[Dict[str, float], str]:
             edits.append((comma, close, ""))
         elif len(args) == 1:
             add("digits", _DIGIT_DEFAULTS["digits"])
+    for match in re.finditer(r"\bassert_almost_equal\s*\(", code):
+        args = _top_level_args(code, match.end() - 1)
+        if args and "decimal7" not in found and not any(re.match(r"decimal\s*=", a) for a in args):
+            add("decimal7", _DIGIT_DEFAULTS["decimal7"])
     for match in _ABS_CALL.finditer(code):
         close = _closing(code, match.end() - 1)
         if close is None:
@@ -292,6 +352,11 @@ def _kind(key: str) -> str:
     return key.split("#", 1)[0]
 
 
+def _shown(key: str) -> str:
+    kind = _kind(key)
+    return "decimal" if kind == "decimal7" else kind
+
+
 def _loosened(old: Dict[str, float], new: Dict[str, float]) -> bool:
     for key in set(old) | set(new):
         kind = _kind(key)
@@ -314,7 +379,7 @@ def _describe(old: Dict[str, float], new: Dict[str, float]) -> str:
         before, after = old.get(key), new.get(key)
         if before != after:
             parts.append("{} {} -> {}".format(
-                _kind(key), "none" if before is None else "{:g}".format(before),
+                _shown(key), "none" if before is None else "{:g}".format(before),
                 "none" if after is None else "{:g}".format(after)))
     return ", ".join(parts)
 
@@ -329,7 +394,7 @@ def _tolerance_pairs(removed: List[_Line], added: List[_Line]):
         new_tol, new_core = info[id(new)]
         candidates = [
             old for old in removed
-            if not old.used and old.test == new.test and info[id(old)][1] == new_core
+            if not old.used and _same_test(old.test, new.test) and info[id(old)][1] == new_core
             and info[id(old)][0] != new_tol and (info[id(old)][0] or new_tol)
         ]
         if candidates:
@@ -382,7 +447,7 @@ def _constant(node: ast.AST):
         if isinstance(n, ast.UnaryOp):
             return pure(n.operand)
         if isinstance(n, ast.BinOp):
-            return not isinstance(n.op, ast.Pow) and pure(n.left) and pure(n.right)
+            return not isinstance(n.op, (ast.Pow, ast.LShift, ast.RShift)) and pure(n.left) and pure(n.right)
         return False
     if pure(node):
         try:
@@ -457,6 +522,11 @@ def _js_expectation(code: str) -> Optional[Tuple[str, str, str]]:
         close = _closing(code, match.end() - 1)
         if close is None:
             return None
+        checked = code[match.end():close]
+        prop = _CHAI_PROPERTY.fullmatch(code[close + 1:])
+        if prop:  # chai: `expect(x).to.be.true`
+            key = ("expect", squash(checked), squash(prop.group(1)), "property").__repr__()
+            return key, prop.group(2), prop.group(2)
         chain = re.match(r"((?:\s*\.\s*\w+)*?)\s*\.\s*(\w+)\s*\(", code[close + 1:])
         if not chain or chain.group(2) not in _JS_MATCHERS:
             return None
@@ -464,7 +534,6 @@ def _js_expectation(code: str) -> Optional[Tuple[str, str, str]]:
         args = _top_level_args(code, open_index)
         if not args:
             return None
-        checked = code[match.end():close]
         key = ("expect", squash(checked), squash(chain.group(1)), chain.group(2)).__repr__()
         return key, squash(args[0]), args[0]
     match = _JS_ASSERT.search(code)
@@ -499,7 +568,7 @@ def _value_pairs(removed: List[_Line], added: List[_Line]):
             continue
         candidates = [
             o for o in removed
-            if not o.used and old_info.get(id(o)) and o.test == new.test
+            if not o.used and old_info.get(id(o)) and _same_test(o.test, new.test)
             and old_info[id(o)][0] == mine[0] and old_info[id(o)][1] != mine[1]
         ]
         if candidates:
@@ -508,16 +577,52 @@ def _value_pairs(removed: List[_Line], added: List[_Line]):
             yield old, new, old_info[id(old)][2], mine[2]
 
 
+def _tests_with_input_change(lines: List[_Line]) -> List[Optional[str]]:
+    """Tests with a changed line that is not an assertion and not `expected = ...`: their input
+    changed (`items = [1, 2]` to `[1, 2, 3]`)."""
+    return [
+        line.test for line in lines
+        if not line.used and line.test is not None and line.code.strip() and not line.asserty
+        and not _PY_DEF.match(line.code) and not _JS_TEST.search(line.code) and _expectation(line) is None
+    ]
+
+
 def _real_code_change(change: FileChange) -> bool:
     """A change to a non-test file that is not config or docs and has a line that is not blank or a
     comment."""
     if is_test_file(change.path) or _CONFIG_NAMES.search(change.path.replace("\\", "/")):
         return False
+    if change.status == "D":
+        return True
+    suffix = Path(change.path).suffix.lower()
+    if suffix in (".py", ".pyi") and change.old_text is not None and change.new_text is not None:
+        old, new = _py_code_only(change.old_text), _py_code_only(change.new_text)
+        if old is not None and new is not None:
+            return old != new
+    comments = _COMMENTS.get(suffix, ())
     for _, text in change.added + change.removed:
         stripped = text.strip()
-        if stripped and not stripped.startswith(("#", "//", "/*", "*", "--", "<!--")):
+        if stripped and not stripped.startswith(comments):
             return True
-    return change.status == "D"
+    return False
+
+
+def _py_code_only(text: str) -> Optional[str]:
+    """The Python module without comments and docstrings, as an ast dump; None if it does not parse."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and body \
+                and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                and isinstance(body[0].value.value, str):
+            node.body = body[1:] or [ast.Pass()]
+    try:
+        return ast.dump(tree)
+    except RecursionError:
+        return None
 
 
 def _short(text: str, limit: int = 60) -> str:
@@ -529,10 +634,15 @@ def check_expected_value_changed(changes: List[FileChange], root: Path) -> List[
     findings = []
     other_code_changed = any(_real_code_change(c) for c in changes)
     for change, removed, added in _test_changes(changes, root):
+        input_changed = _tests_with_input_change(removed + added)
         list(_tolerance_pairs(removed, added))  # tolerance changes belong to tolerance-loosened
         for _old, new, before, after in _value_pairs(removed, added):
             if other_code_changed:
                 severity, tail = "warn", "Check that the new value is the intended behaviour."
+            elif any(_same_test(new.test, t) for t in input_changed):
+                severity, tail = "warn", (
+                    "The test's input changed on another line too. Check that the new input is not "
+                    "chosen to hide a bug.")
             else:
                 severity, tail = "block", (
                     "Only test files changed, so the test was changed to agree with the code. If the "
