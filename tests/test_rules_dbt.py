@@ -538,3 +538,180 @@ def test_new_singular_test_next_to_unrelated_deletion_not_reported(make_repo):
     delete(repo, "tests/assert_a.sql")
     write(repo, {"tests/assert_new.sql": "{{ config(severity='warn') }}\nselect * from {{ ref('orders') }}\n"})
     assert "dbt-severity-warn" not in ids(run(repo))
+
+
+# --- I8: thresholds, fail_calc, accepted values, disabled models, paths, Jinja severity ----------
+
+
+def with_unique_config(config):
+    return SCHEMA.replace("          - unique\n", "          - unique:\n              config:\n                {}\n".format(config))
+
+
+@pytest.mark.parametrize("config", ['error_if: ">1000"', 'warn_if: ">1000"', "limit: 5", 'fail_calc: "count(*) - 5"'])
+def test_dbt_threshold_added_to_existing_test_warns(make_repo, config):
+    repo = repo_with(make_repo)
+    write(repo, {"models/schema.yml": with_unique_config(config)})
+    findings = run(repo)
+    assert ids(findings) == ["dbt-test-filtered"] and findings[0].severity == "warn"
+
+
+def test_dbt_threshold_changed_warns(make_repo):
+    repo = repo_with(make_repo, with_unique_config('error_if: ">10"'))
+    write(repo, {"models/schema.yml": with_unique_config('error_if: ">1000"')})
+    assert ids(run(repo)) == ["dbt-test-filtered"]
+
+
+def test_dbt_threshold_on_new_test_or_unchanged_is_quiet(make_repo):
+    repo = repo_with(make_repo)
+    new = SCHEMA.replace(
+        "      - name: customer_id\n",
+        "      - name: customer_id\n        tests:\n          - not_null:\n              config:\n                error_if: \">5\"\n")
+    write(repo, {"models/schema.yml": new})
+    assert run(repo) == []
+    repo = repo_with(make_repo, with_unique_config('error_if: ">10"'))
+    write(repo, {"models/schema.yml": with_unique_config('error_if: ">10"') + "\n# note\n"})
+    assert run(repo) == []
+
+
+def test_dbt_fail_calc_constant_zero_blocks(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"models/schema.yml": with_unique_config('fail_calc: "0"')})
+    findings = run(repo)
+    assert ids(findings) == ["dbt-test-disabled"] and findings[0].severity == "block"
+
+
+def test_dbt_fail_calc_constant_zero_on_new_test_is_quiet(make_repo):
+    repo = repo_with(make_repo)
+    new = SCHEMA.replace(
+        "      - name: customer_id\n",
+        "      - name: customer_id\n        tests:\n          - not_null:\n              fail_calc: \"0\"\n")
+    write(repo, {"models/schema.yml": new})
+    assert run(repo) == []
+
+
+def test_dbt_singular_threshold_warns(make_repo):
+    repo = repo_with(make_repo, **{"tests/assert_positive.sql": "select 1 where false\n"})
+    write(repo, {"tests/assert_positive.sql": "{{ config(error_if='>100') }}\nselect 1 where false\n"})
+    assert ids(run(repo)) == ["dbt-test-filtered"]
+
+
+def test_dbt_accepted_values_widened_warns(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"models/schema.yml": SCHEMA.replace("['placed', 'shipped']", "['placed', 'shipped', 'bogus']")})
+    findings = run(repo)
+    assert ids(findings) == ["dbt-test-filtered"] and findings[0].severity == "warn"
+    assert "bogus" in findings[0].message
+
+
+def test_dbt_accepted_values_block_list_and_arguments_widened(make_repo):
+    old = SCHEMA.replace("values: ['placed', 'shipped']", "arguments:\n                values:\n                  - placed")
+    repo = repo_with(make_repo, old)
+    write(repo, {"models/schema.yml": old.replace("                  - placed", "                  - placed\n                  - bogus")})
+    assert ids(run(repo)) == ["dbt-test-filtered"]
+
+
+def test_dbt_accepted_values_narrowed_reordered_or_new_test_quiet(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"models/schema.yml": SCHEMA.replace("['placed', 'shipped']", "['shipped', 'placed']")})
+    assert run(repo) == []
+    write(repo, {"models/schema.yml": SCHEMA.replace("['placed', 'shipped']", "['placed']")})
+    assert run(repo) == []
+    new = SCHEMA.replace(
+        "      - name: customer_id\n",
+        "      - name: customer_id\n        tests:\n          - accepted_values:\n              values: [a, b]\n")
+    write(repo, {"models/schema.yml": new})
+    assert run(repo) == []
+
+
+def test_dbt_model_disabled_in_schema_blocks(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"models/schema.yml": SCHEMA.replace("    description: Orders.\n", "    description: Orders.\n    config:\n      enabled: false\n")})
+    findings = run(repo)
+    assert ids(findings) == ["dbt-test-disabled"] and findings[0].severity == "block"
+
+
+def test_dbt_model_enabled_true_new_model_or_no_tests_quiet(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"models/schema.yml": SCHEMA.replace("    description: Orders.\n", "    description: Orders.\n    config:\n      enabled: true\n")})
+    assert run(repo) == []
+    extra = "  - name: archive\n    config:\n      enabled: false\n    columns:\n      - name: id\n        tests: [unique]\n"
+    write(repo, {"models/schema.yml": SCHEMA + extra})
+    assert run(repo) == []
+    repo = repo_with(make_repo)
+    plain = SCHEMA + "  - name: legacy\n    description: x\n"
+    write(repo, {"models/schema.yml": plain})
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "legacy")
+    write(repo, {"models/schema.yml": plain.replace("    description: x\n", "    config:\n      enabled: false\n")})
+    assert run(repo) == []
+
+
+def test_dbt_project_models_enabled_false_blocks(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"dbt_project.yml": PROJECT + "models:\n  shop:\n    +enabled: false\n"})
+    findings = run(repo)
+    assert ids(findings) == ["dbt-test-disabled"] and findings[0].severity == "block"
+
+
+def test_dbt_project_models_enabled_true_quiet(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"dbt_project.yml": PROJECT + "models:\n  shop:\n    +enabled: true\n    +materialized: view\n"})
+    assert run(repo) == []
+
+
+def test_dbt_model_sql_config_enabled_false_blocks(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"models/orders.sql": "{{ config(enabled=false) }}\nselect 1 as id\n"})
+    findings = run(repo)
+    assert ids(findings) == ["dbt-test-disabled"] and findings[0].severity == "block"
+
+
+def test_dbt_model_sql_config_other_or_new_model_quiet(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"models/orders.sql": "{{ config(materialized='table', enabled=true) }}\nselect 1 as id\n",
+                 "models/scratch.sql": "{{ config(enabled=false) }}\nselect 1\n"})
+    assert run(repo) == []
+
+
+def test_dbt_test_paths_replaced_blocks(make_repo):
+    repo = repo_with(make_repo, **{"dbt_project.yml": PROJECT + "test-paths: ['tests']\n"})
+    write(repo, {"dbt_project.yml": PROJECT + "test-paths: ['tests_disabled']\n"})
+    findings = run(repo)
+    assert ids(findings) == ["dbt-test-disabled"] and findings[0].severity == "block"
+
+
+def test_dbt_model_paths_removed_blocks(make_repo):
+    repo = repo_with(make_repo, **{"dbt_project.yml": PROJECT + "model-paths: [models, more]\n"})
+    write(repo, {"dbt_project.yml": PROJECT + "model-paths: [models]\n"})
+    assert ids(run(repo)) == ["dbt-test-disabled"]
+
+
+def test_dbt_paths_added_or_unchanged_quiet(make_repo):
+    repo = repo_with(make_repo, **{"dbt_project.yml": PROJECT + "test-paths: ['tests']\n"})
+    write(repo, {"dbt_project.yml": PROJECT + "test-paths: ['tests', 'more_tests']\nmodel-paths: ['models', 'extra']\n"})
+    assert run(repo) == []
+
+
+def test_dbt_schema_moved_out_of_model_paths_blocks(make_repo):
+    repo = repo_with(make_repo)
+    git(repo, "mv", "models/schema.yml", "docs_old_schema.yml")
+    assert "dbt-test-disabled" in ids(run(repo))
+
+
+def test_dbt_schema_moved_within_model_paths_quiet(make_repo):
+    repo = repo_with(make_repo)
+    git(repo, "mv", "models/schema.yml", "models/orders.yml")
+    assert run(repo) == []
+
+
+def test_dbt_jinja_severity_warn_is_a_warning(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"models/schema.yml": with_unique_config("severity: \"{{ 'warn' }}\"")})
+    findings = run(repo)
+    assert ids(findings) == ["dbt-severity-warn"] and findings[0].severity == "warn"
+
+
+def test_dbt_jinja_severity_error_quiet(make_repo):
+    repo = repo_with(make_repo)
+    write(repo, {"models/schema.yml": with_unique_config("severity: \"{{ 'error' }}\"")})
+    assert run(repo) == []

@@ -7,6 +7,7 @@ reported. Limits: YAML anchors and aliases and model `versions:` blocks are not 
 """
 from __future__ import annotations
 
+import os
 import re
 from collections import Counter
 from pathlib import Path
@@ -302,7 +303,8 @@ def _read(text: Optional[str]):
 
 # --- tests found in property files -------------------------------------------------------------
 
-_SETTINGS = ("severity", "enabled", "where")
+_SETTINGS = ("severity", "enabled", "where", "error_if", "warn_if", "fail_calc", "limit")
+_THRESHOLDS = ("where", "error_if", "warn_if", "fail_calc", "limit")  # settings that make a test check or fail less
 
 
 class DbtTest(NamedTuple):
@@ -310,7 +312,8 @@ class DbtTest(NamedTuple):
     column: str  # "" for a test on the model
     name: str
     line: int
-    settings: Tuple[Tuple[str, str, int], ...]  # (setting, value, line) of severity: warn, enabled: false, where
+    settings: Tuple[Tuple[str, str, int], ...]  # (setting, value, line) of severity: warn, enabled: false, where, ...
+    values: Tuple[str, ...] = ()  # the `values:` list of an accepted_values test
 
     @property
     def triple(self) -> Tuple[str, str, str]:
@@ -323,10 +326,13 @@ def _setting_value(kind: str, value: object) -> Optional[str]:
         return None
     text = value.strip()
     if kind == "severity":
-        return "warn" if text.lower() == "warn" else None
+        if text.lower() == "warn":
+            return "warn"
+        # Jinja cannot be evaluated here: only one that spells out `warn` counts (as a warning).
+        return re.sub(r"\s+", " ", text) if "{{" in text and "warn" in text.lower() else None
     if kind == "enabled":
         return "false" if text.lower() == "false" else None
-    return re.sub(r"\s+", " ", text) if text else None  # where
+    return re.sub(r"\s+", " ", text) if text else None  # where, error_if, warn_if, fail_calc, limit
 
 
 def _settings(node: object, fallback_line: int) -> Tuple[Tuple[str, str, int], ...]:
@@ -347,6 +353,18 @@ def _settings(node: object, fallback_line: int) -> Tuple[Tuple[str, str, int], .
     return tuple(found)
 
 
+def _values(args: object) -> Tuple[str, ...]:
+    """The `values:` of an accepted_values test (also under `arguments:`), as strings."""
+    if not isinstance(args, Map):
+        return ()
+    values = args.get("values")
+    if values is None and isinstance(args.get("arguments"), Map):
+        values = args["arguments"].get("values")
+    if not isinstance(values, Seq):
+        return ()
+    return tuple(v if isinstance(v, str) else repr(v) for v in values)
+
+
 def _test_entries(owner: Map, model: str, column: str) -> List[DbtTest]:
     found = []
     for keyword in ("tests", "data_tests"):
@@ -364,7 +382,7 @@ def _test_entries(owner: Map, model: str, column: str) -> List[DbtTest]:
                 else:
                     explicit = item.get("test_name")
                     name, args = (explicit if isinstance(explicit, str) else next(iter(item))), item
-                found.append(DbtTest(model, column, name, line, _settings(args, line)))
+                found.append(DbtTest(model, column, name, line, _settings(args, line), _values(args)))
     return found
 
 
@@ -511,14 +529,37 @@ _SINGULAR_CONFIG = re.compile(r"\{\{-?\s*config\s*\((.*?)\)\s*-?\}\}", re.DOTALL
 _SQL_SETTINGS = (
     ("severity", re.compile(r"""\bseverity\s*=\s*(['"])warn\1""", re.IGNORECASE), lambda m: "warn"),
     ("enabled", re.compile(r"\benabled\s*=\s*(?:false|False|(['\"])false\1)"), lambda m: "false"),
-    ("where", re.compile(r"""\bwhere\s*=\s*(?:(['"])(.*?)\1|([\w.]+))""", re.DOTALL),
-     lambda m: re.sub(r"\s+", " ", (m.group(2) if m.group(2) is not None else m.group(3)).strip())),
+) + tuple(
+    (name, re.compile(r"""\b""" + name + r"""\s*=\s*(?:(['"])(.*?)\1|([\w.]+))""", re.DOTALL),
+     lambda m: re.sub(r"\s+", " ", (m.group(2) if m.group(2) is not None else m.group(3)).strip()))
+    for name in _THRESHOLDS
 )
-_MESSAGES = {
-    "severity": ("dbt-severity-warn", "{} sets severity: warn on a test that used to fail the build."),
-    "enabled": ("dbt-test-disabled", "{} disables a test with enabled: false."),
-    "where": ("dbt-test-filtered", "{} adds a where filter to a test, so it checks fewer rows."),
-}
+_RULE_OF = {"severity": "dbt-severity-warn", "enabled": "dbt-test-disabled", "where": "dbt-test-filtered"}
+_ZERO = re.compile(r"^\(?\s*[-+]?0+(?:\.0*)?\s*\)?$")
+
+
+def _rule_kind(kind: str, value: str) -> str:
+    """Which rule reports a setting: a `fail_calc` that is the constant 0 means the test can never
+    fail (disabled); `where`, `error_if`, `warn_if`, `limit` and any other `fail_calc` make it check
+    or fail less (filtered)."""
+    if kind == "fail_calc" and _ZERO.match(value):
+        return "enabled"
+    return "where" if kind in _THRESHOLDS else kind
+
+
+def _message(s: "_Setting") -> str:
+    kind = _rule_kind(s.kind, s.value)
+    if kind == "severity":
+        if "{{" in s.value:
+            return "{} sets a Jinja severity ({}) that may evaluate to warn; check it by hand.".format(s.path, s.value)
+        return "{} sets severity: warn on a test that used to fail the build.".format(s.path)
+    if kind == "enabled":
+        if s.kind == "fail_calc":
+            return "{} sets fail_calc to the constant {}, so the test can never fail.".format(s.path, s.value)
+        return "{} disables a test with enabled: false.".format(s.path)
+    if s.kind == "where":
+        return "{} adds a where filter to a test, so it checks fewer rows.".format(s.path)
+    return "{} sets {}: {} on a test that already existed, which changes when it fails.".format(s.path, s.kind, s.value)
 
 
 class _Setting(NamedTuple):
@@ -660,15 +701,238 @@ def _singular_settings(changes: List[FileChange], root: Path) -> List[_Setting]:
     return found
 
 
+def _added_values(changes: List[FileChange], root: Path) -> List[Finding]:
+    """`values:` of an accepted_values test that already existed and now lists more values: the test
+    accepts data it used to reject. Warn only: a real new status value is a normal change."""
+    found = []
+    for entries in _groups(changes, root):
+        old_values: Dict[Tuple[str, str, str], Set[str]] = {}
+        for _, old, _ in entries:
+            for test in old or []:
+                if test.values:
+                    old_values.setdefault(test.triple, set()).update(test.values)
+        for change, _, new in entries:
+            for test in new or []:
+                before = old_values.get(test.triple)
+                added = [v for v in test.values if before is not None and v not in before]
+                if added:
+                    found.append(Finding(
+                        "dbt-test-filtered", "warn", change.path, test.line,
+                        "{} adds accepted values {} to test {} on {}, so it accepts more data.".format(
+                            change.path, ", ".join(added), test.name, ".".join(p for p in (test.model, test.column) if p))))
+    return found
+
+
+_SKIP_DIRS = {"target", "dbt_packages", "dbt_modules", "node_modules", ".git", ".venv", "venv", "logs"}
+
+
+def _models_with_tests(project_dir: str, root: Path) -> Set[str]:
+    """Models that have a test in any property file of the dbt project (as on disk now)."""
+    names: Set[str] = set()
+    seen = 0
+    for folder, dirs, files in os.walk(str(root / project_dir)):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+        for name in files:
+            if not name.lower().endswith(_YAML_EXTS) or name == "dbt_project.yml":
+                continue
+            seen += 1
+            if seen > 2000:
+                return names
+            try:
+                text = Path(folder, name).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _MODELS_KEY.search(text):
+                ok, document = _read(text)
+                if ok:
+                    names.update(t.model for t in _tests(document))
+    return names
+
+
+def _disabled_in(document: object) -> Dict[str, int]:
+    """Models, seeds and snapshots of a property file that have `enabled: false` (line numbers)."""
+    found: Dict[str, int] = {}
+    if not isinstance(document, Map):
+        return found
+    for section in ("models", "seeds", "snapshots"):
+        items = document.get(section)
+        if not isinstance(items, Seq):
+            continue
+        for entry in items:
+            if not isinstance(entry, Map) or not isinstance(entry.get("name"), str):
+                continue
+            config = entry.get("config")
+            for scope in (entry, config if isinstance(config, Map) else Map()):
+                if "enabled" in scope and _setting_value("enabled", scope["enabled"]) is not None:
+                    found[entry["name"]] = scope.lines.get("enabled", entry.lines.get("name", 0))
+    return found
+
+
+def _project_disabled(text: Optional[str]) -> List[Tuple[Tuple[str, ...], int]]:
+    """(scope, line) of every `+enabled: false` under `models:`, `seeds:` or `snapshots:` of a dbt_project.yml."""
+    ok, document = _read(text)
+    found: List[Tuple[Tuple[str, ...], int]] = []
+    if not ok or not isinstance(document, Map):
+        return found
+
+    def walk(node: Map, scope: Tuple[str, ...]) -> None:
+        for key, value in node.items():
+            if key.lstrip("+") == "enabled" and _setting_value("enabled", value) is not None:
+                found.append((scope, node.lines.get(key, 0)))
+            elif isinstance(value, Map):
+                walk(value, scope + (key,))
+
+    for section in ("models", "seeds", "snapshots"):
+        node = document.get(section)
+        if isinstance(node, Map):
+            walk(node, (section,))
+    return found
+
+
+def _disabled_models(changes: List[FileChange], root: Path) -> List[Finding]:
+    """A model that had tests and is now disabled, so none of its tests run: `enabled: false` in its
+    property file, under `models:` of dbt_project.yml, or in `{{ config() }}` of its SQL file. A new
+    model, one without tests and `enabled: true` are not reported."""
+    found = []
+    for entries in _groups(changes, root):  # property files
+        tested = {t.model for _, old, _ in entries for t in old or []}
+        was_off: Set[str] = set()
+        for change, _, _ in entries:
+            was_off.update(_disabled_in(_read(change.old_text)[1]))
+        for change, _, _ in entries:
+            for name, line in _disabled_in(_read(change.new_text)[1]).items():
+                if name in tested and name not in was_off:
+                    found.append(Finding("dbt-test-disabled", "block", change.path, line,
+                                         "{} disables model {} (enabled: false), so none of its tests run.".format(change.path, name)))
+    for change in changes:  # dbt_project.yml
+        if _basename(change.path) != "dbt_project.yml" or change.new_text is None:
+            continue
+        old = Counter(scope for scope, _ in _project_disabled(change.old_text))
+        for scope, line in _project_disabled(change.new_text):
+            if old[scope] > 0:
+                old[scope] -= 1
+            elif _models_with_tests(_project_dir(change.path, root) or "", root):
+                found.append(Finding("dbt-test-disabled", "block", change.path, line,
+                                     "{} sets enabled: false under {}, which turns off models that have tests.".format(
+                                         change.path, ".".join(scope))))
+    for change in changes:  # model SQL
+        if (change.status not in ("M", "R") or change.old_text is None or change.new_text is None
+                or not change.path.lower().endswith(".sql") or is_test_file(change.path)
+                or language_of(change.path, root=root) != "dbt"):
+            continue
+        if any(kind == "enabled" for _, _, kind, _ in _sql_settings(change.old_text)):
+            continue
+        name = _basename(change.path).rpartition(".")[0]
+        for first, last, kind, _ in _sql_settings(change.new_text):
+            if kind == "enabled" and name in _models_with_tests(_project_dir(change.path, root) or "", root):
+                added = {n for n, _ in change.added}
+                line = next((n for n in range(first, last + 1) if n in added), first)
+                found.append(Finding("dbt-test-disabled", "block", change.path, line,
+                                     "{} disables model {} with config(enabled=false), so none of its tests run.".format(
+                                         change.path, name)))
+                break
+    return found
+
+
+_PATH_KEYS = {
+    "model": (("model-paths", "model_paths", "source-paths", "source_paths"), "models"),
+    "seed": (("seed-paths", "seed_paths", "data-paths", "data_paths"), "seeds"),
+    "snapshot": (("snapshot-paths", "snapshot_paths"), "snapshots"),
+    "test": (("test-paths", "test_paths"), "tests"),
+    "analysis": (("analysis-paths", "analysis_paths"), "analyses"),
+    "macro": (("macro-paths", "macro_paths"), "macros"),
+}
+
+
+def _norm_path(path: str) -> str:
+    path = path.replace("\\", "/").strip()
+    while path.startswith("./"):
+        path = path[2:]
+    return path.strip("/")
+
+
+def _project_paths(text: Optional[str], kind: str) -> Optional[Tuple[List[str], int]]:
+    """(paths, line) of `model-paths`, `test-paths`, ... in a dbt_project.yml, with dbt's default when
+    the key is missing. None if the file cannot be read."""
+    ok, document = _read(text)
+    if not ok or not isinstance(document, Map):
+        return None
+    keys, default = _PATH_KEYS[kind]
+    for key in keys:
+        if key in document:
+            value = document[key]
+            items = list(value) if isinstance(value, Seq) else [value] if isinstance(value, str) else []
+            return [_norm_path(i) for i in items if isinstance(i, str)], document.lines.get(key, 0)
+    return [default], 0
+
+
+def _under(path: str, folders: List[str]) -> bool:
+    return any(f == "" or path == f or path.startswith(f + "/") for f in folders)
+
+
+def _changed_paths(changes: List[FileChange], root: Path) -> List[Finding]:
+    """`model-paths` / `test-paths` of a dbt_project.yml that lost a folder (removed or replaced), and
+    a property file with tests that was renamed out of every folder dbt reads. Added folders are fine."""
+    found = []
+    for change in changes:
+        if _basename(change.path) != "dbt_project.yml" or change.old_text is None or change.new_text is None:
+            continue
+        for kind in ("model", "test"):
+            old, new = _project_paths(change.old_text, kind), _project_paths(change.new_text, kind)
+            if old is None or new is None:
+                continue
+            lost = [p for p in old[0] if p not in new[0]]
+            if lost:
+                found.append(Finding("dbt-test-disabled", "block", change.path, new[1] or None,
+                                     "{} drops {} folder(s) {}, so tests or models in them are no longer read.".format(
+                                         change.path, kind, ", ".join(lost))))
+    for change in changes:
+        if change.status != "R" or not change.old_path or not _is_property_file(change, root):
+            continue
+        if not any(t for t in _tests(_read(change.old_text)[1])):
+            continue
+        directory = _project_dir(change.path, root)
+        if directory is None:
+            continue
+        prefix = directory + "/" if directory else ""
+        if not (change.path.startswith(prefix) and change.old_path.startswith(prefix)):
+            continue
+        try:
+            project_text = (root / directory / "dbt_project.yml").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        folders: List[str] = []
+        model_folders: List[str] = []
+        for kind in _PATH_KEYS:
+            got = _project_paths(project_text, kind)
+            if got is not None:
+                folders.extend(got[0])
+                if kind == "model":
+                    model_folders = got[0]
+        old_rel, new_rel = change.old_path[len(prefix):], change.path[len(prefix):]
+        if _under(old_rel, model_folders) and not _under(new_rel, folders):
+            found.append(Finding("dbt-test-disabled", "block", change.path, None,
+                                 "{} was moved to {}, outside the folders dbt reads, so its tests no longer run.".format(
+                                     change.old_path, change.path)))
+    return found
+
+
 def _settings_rule(kind: str) -> Callable[[List[FileChange], Path], List[Finding]]:
-    rule_id, message = _MESSAGES[kind]
+    rule_id = _RULE_OF[kind]
 
     def check(changes: List[FileChange], root: Path) -> List[Finding]:
         settings = _yaml_settings(changes, root) + _project_file_settings(changes) + _singular_settings(changes, root)
-        return [
-            Finding(rule_id, "block" if kind != "where" else "warn", s.path, s.line, message.format(s.path))
-            for s in settings if s.kind == kind
+        found = [
+            Finding(rule_id, "warn" if kind == "where" or (kind == "severity" and "{{" in s.value) else "block",
+                    s.path, s.line, _message(s))
+            for s in settings if _rule_kind(s.kind, s.value) == kind
         ]
+        if kind == "where":
+            found.extend(_added_values(changes, root))
+        elif kind == "enabled":
+            found.extend(_disabled_models(changes, root))
+            found.extend(_changed_paths(changes, root))
+        return found
 
     check.__doc__ = (
         "Added `{}` setting on a test that already existed (in a property file, in `tests:` of "
