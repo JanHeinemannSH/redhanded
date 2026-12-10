@@ -37,6 +37,10 @@ _KEYWORD = re.compile(
     r"(?P<lead>[(,])\s*(?P<kw>rel_tol|abs_tol|rel|abs|rtol|atol|delta|epsilon|places|decimal)\s*=(?!=)\s*"
     r"(?P<num>" + _VALUE + r")(?![\w.(])"
 )
+_TOLERANCE_CALLS = {
+    "approx", "isclose", "allclose", "assert_close", "assertAlmostEqual", "assertNotAlmostEqual",
+    "assert_almost_equal", "assert_array_almost_equal", "assert_allclose", "assert_approx_equal",
+}
 _DIGITS = {"places", "decimal", "digits"}
 _DIGIT_DEFAULTS = {"places": 7.0, "decimal": 6.0, "digits": 2.0}
 # An added tolerance keyword (none before) is judged against this: below it, it is most likely a
@@ -54,6 +58,11 @@ _PY_EQUAL_ASSERTS = {
     "assertEqual", "assertEquals", "assertAlmostEqual", "assertIs", "assertDictEqual", "assertListEqual",
     "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertCountEqual", "assertMultiLineEqual",
     "assert_equal", "assert_almost_equal", "assert_array_equal", "assert_allclose",
+}
+# Calls whose result is a fixed value when their arguments are: `Decimal("3.00")`, `date(2026, 1, 1)`.
+_VALUE_CALLS = {
+    "Decimal", "Fraction", "date", "datetime", "time", "timedelta", "float", "int", "str", "bytes", "complex",
+    "bool", "set", "frozenset", "tuple", "list", "dict", "approx", "UUID", "Path", "PurePosixPath", "Money",
 }
 _EXPECTED_NAME = re.compile(r"^(?:expected|want|EXPECTED|WANT)(?:_\w+)?$")
 _JS_MATCHERS = {"toBe", "toEqual", "toStrictEqual", "toBeCloseTo", "toHaveLength", "toMatchObject",
@@ -233,6 +242,8 @@ def _tolerances(line: _Line) -> Tuple[Dict[str, float], str]:
     if not line.asserty:
         return found, line.norm
     for match in _KEYWORD.finditer(code):
+        if _call_name(code, match.start()) not in _TOLERANCE_CALLS:
+            continue
         add(match.group("kw"), _value(match.group("num")))
         edits.append((match.start(), match.end(), "(" if match.group("lead") == "(" else ""))
     for match in _CLOSE_TO.finditer(code):
@@ -260,6 +271,23 @@ def _tolerances(line: _Line) -> Tuple[Dict[str, float], str]:
     return found, re.sub(r"\s+", "", core)
 
 
+def _call_name(code: str, index: int) -> str:
+    """Name of the call whose argument list contains `index` (`approx` for `pytest.approx(x, abs=1)`)."""
+    depth = 0
+    for i in range(index, -1, -1):
+        ch = code[i]
+        if ch in ")]}":
+            depth += 1
+        elif ch in "([{":
+            if depth == 0:
+                if ch != "(":
+                    return ""
+                match = re.search(r"(\w+)\s*$", code[:i])
+                return match.group(1) if match else ""
+            depth -= 1
+    return ""
+
+
 def _kind(key: str) -> str:
     return key.split("#", 1)[0]
 
@@ -275,7 +303,7 @@ def _loosened(old: Dict[str, float], new: Dict[str, float]) -> bool:
         elif key in old and key in new:
             if new[key] > old[key]:
                 return True
-        elif key in new and not old and new[key] >= _ADDED_LOOSE:
+        elif key in new and new[key] >= _ADDED_LOOSE:
             return True
     return False
 
@@ -339,7 +367,8 @@ def _is_value(node: ast.AST) -> bool:
     if isinstance(node, ast.Dict):
         return all(k is not None and _is_value(k) for k in node.keys) and all(_is_value(v) for v in node.values)
     if isinstance(node, ast.Call):
-        return isinstance(node.func, (ast.Name, ast.Attribute)) and bool(node.args or node.keywords) \
+        name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+        return name in _VALUE_CALLS and bool(node.args or node.keywords) \
             and all(_is_value(a) for a in node.args) \
             and all(_is_value(k.value) for k in node.keywords)
     return False
@@ -452,7 +481,10 @@ def _js_expectation(code: str) -> Optional[Tuple[str, str, str]]:
 
 
 def _expectation(line: _Line) -> Optional[Tuple[str, str, str]]:
-    return _py_expectation(line.code) if line.language == "python" else _js_expectation(line.code)
+    try:
+        return _py_expectation(line.code) if line.language == "python" else _js_expectation(line.code)
+    except RecursionError:  # a line nested too deeply for ast: not compared
+        return None
 
 
 def _value_pairs(removed: List[_Line], added: List[_Line]):

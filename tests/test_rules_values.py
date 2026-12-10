@@ -335,3 +335,50 @@ def test_js_prettier_quotes_and_semicolons_quiet(make_repo):
     old = "test('t', () => {\n  expect(f('x')).toBe('abc')\n});\n"
     new = 'test("t", () => {\n  expect(f("x")).toBe("abc");\n});\n'
     assert only(change(make_repo, JS, old, new), "expected-value-changed") == []
+
+
+# --- review round 2 ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("old,new", [
+    ("    assert t == pytest.approx(0.07, rel=1e-9)", "    assert t == pytest.approx(0.07, abs=0.05)"),
+    ("    assert t == pytest.approx(0.07, rel=1e-6)", "    assert t == pytest.approx(0.07, rel=1e-6, abs=1.0)"),
+])
+def test_switched_or_extra_tolerance_keyword_blocks(make_repo, old, new):
+    head = "def test_t():\n"
+    assert len(only(change(make_repo, PY, head + old + "\n", head + new + "\n"), "tolerance-loosened")) == 1
+
+
+@pytest.mark.parametrize("old,new", [
+    ("    m.assert_called_with(delta=0.5)", "    m.assert_called_with(delta=2)"),
+    ("    assert_trained(model, epsilon=0.1)", "    assert_trained(model, epsilon=0.5)"),
+])
+def test_keywords_outside_tolerance_calls_quiet(make_repo, old, new):
+    head = "def test_t():\n"
+    assert only(change(make_repo, PY, head + old + "\n", head + new + "\n"), "tolerance-loosened") == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ("    self.assertEqual(3, late_fee(45))", "    self.assertEqual(6, late_fee(45))"),
+    ("    assert 3 == late_fee(45)", "    assert 6 == late_fee(45)"),
+])
+def test_expected_value_on_the_left_caught(make_repo, old, new):
+    head = "def test_fee():\n"
+    assert len(only(change(make_repo, PY, head + old + "\n", head + new + "\n"), "expected-value-changed")) == 1
+
+
+@pytest.mark.parametrize("old,new", [
+    ("    self.assertEqual(3, add(1, 2))", "    self.assertEqual(3, add(2, 1))"),
+    ('    assert slugify("Hello World") == expected', '    assert slugify("Hello  World") == expected'),
+])
+def test_input_change_is_not_an_expected_value(make_repo, old, new):
+    head = "def test_fee():\n"
+    assert only(change(make_repo, PY, head + old + "\n", head + new + "\n"), "expected-value-changed") == []
+
+
+def test_deeply_nested_line_does_not_switch_off_other_rules(make_repo):
+    deep = "    assert x == " + "-" * 3000 + "1\n"
+    repo = make_repo({PY: "def test_a():\n    assert f() == 1\n", "tests/test_b.py": "def test_b():\n    assert g() == 2\n"})
+    write(repo, {PY: "def test_a():\n" + deep})
+    (repo / "tests/test_b.py").unlink()
+    rule_ids = {f.rule_id for f in run(repo)}
+    assert "test-file-deleted" in rule_ids

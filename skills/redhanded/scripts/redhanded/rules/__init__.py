@@ -26,7 +26,15 @@ def run_rules(changes: List[FileChange], severities: Dict[str, str], root: Path)
         severity = severities.get(rule_id, default)
         if severity == "off":
             continue
-        for finding in func(usable, root):
+        try:
+            produced = func(usable, root)
+        except RecursionError:
+            # Input nested too deeply for this rule. Fail closed for this rule only, so the other
+            # rules still run (an internal error would switch them all off).
+            produced = [Finding(rule_id, "block", ".", None,
+                                "Rule {} could not read this change (code nested too deeply). Review the "
+                                "diff by hand.".format(rule_id))]
+        for finding in produced:
             if rule_id in severities:
                 finding.severity = severity
             elif not finding.severity:
