@@ -694,8 +694,8 @@ def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
     Whole deleted files belong to `test-file-deleted`. A test is identified by its describe path
     and name; a test that changed describe block, or was renamed without changing its body,
     counts as present, and so do tests merged into `.each` cases (as many as the `.each` tests
-    gained, for tables written as an array or a template table). A test of the same name that already existed in another file does not
-    count: it is a different test.
+    gained, for tables written as an array or a template table). A test of the same name that
+    already existed in another file does not count: it is a different test.
     """
     return [
         Finding("js-test-deleted", "block", loss.change.path, None,
