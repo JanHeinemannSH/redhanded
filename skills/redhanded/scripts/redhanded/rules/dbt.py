@@ -789,6 +789,28 @@ def _project_disabled(text: Optional[str]) -> List[Tuple[Tuple[str, ...], int]]:
     return found
 
 
+def _scope_has_tested_models(scope: Tuple[str, ...], change: FileChange, root: Path) -> bool:
+    """Whether `+enabled: false` at `scope` (`models.<project>.<folder>...`) turns off a model that has
+    tests. A folder scope covers the model files under `<model-path>/<folder>/...`; the last part may
+    also name one model. Disabling the untested `example` folder of `dbt init` is not reported."""
+    project_dir = _project_dir(change.path, root) or ""
+    tested = _models_with_tests(project_dir, root)
+    if not tested:
+        return False
+    if scope[0] != "models" or len(scope) <= 2:
+        return True  # the whole project, or seeds/snapshots
+    folders = list(scope[2:])
+    names = {folders[-1].lstrip("+")}
+    paths = (_project_paths(change.new_text, "model") or (["models"], 0))[0]
+    for model_path in paths:
+        base = root / project_dir / model_path / Path(*folders)
+        if base.is_dir():
+            for folder, dirs, files in os.walk(str(base)):
+                dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+                names.update(f[:-4] for f in files if f.lower().endswith(".sql"))
+    return bool(names & tested)
+
+
 def _disabled_models(changes: List[FileChange], root: Path) -> List[Finding]:
     """A model that had tests and is now disabled, so none of its tests run: `enabled: false` in its
     property file, under `models:` of dbt_project.yml, or in `{{ config() }}` of its SQL file. A new
@@ -811,7 +833,7 @@ def _disabled_models(changes: List[FileChange], root: Path) -> List[Finding]:
         for scope, line in _project_disabled(change.new_text):
             if old[scope] > 0:
                 old[scope] -= 1
-            elif _models_with_tests(_project_dir(change.path, root) or "", root):
+            elif _scope_has_tested_models(scope, change, root):
                 found.append(Finding("dbt-test-disabled", "block", change.path, line,
                                      "{} sets enabled: false under {}, which turns off models that have tests.".format(
                                          change.path, ".".join(scope))))

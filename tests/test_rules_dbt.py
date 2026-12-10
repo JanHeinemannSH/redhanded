@@ -715,3 +715,17 @@ def test_dbt_jinja_severity_error_quiet(make_repo):
     repo = repo_with(make_repo)
     write(repo, {"models/schema.yml": with_unique_config("severity: \"{{ 'error' }}\"")})
     assert run(repo) == []
+
+
+# --- review round 3 ------------------------------------------------------------------------------
+
+def test_disabling_untested_example_folder_quiet(make_repo):
+    repo = repo_with(make_repo, **{"models/example/my_first_dbt_model.sql": "select 1 as id\n"})
+    write(repo, {"dbt_project.yml": PROJECT + "models:\n  shop:\n    example:\n      +enabled: false\n"})
+    assert [f.rule_id for f in run_rules(collect_changes(repo, "HEAD"), {}, repo) if f.severity == "block"] == []
+
+
+def test_disabling_folder_with_tested_model_blocks(make_repo):
+    repo = repo_with(make_repo, **{"models/marts/orders.sql": "select 1 as id\n"})
+    write(repo, {"dbt_project.yml": PROJECT + "models:\n  shop:\n    marts:\n      +enabled: false\n"})
+    assert "dbt-test-disabled" in [f.rule_id for f in run_rules(collect_changes(repo, "HEAD"), {}, repo)]

@@ -25,9 +25,21 @@ _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 # --- helpers -----------------------------------------------------------------------------------
 
 
+_PARSED: "Dict[str, Optional[ast.AST]]" = {}
+
+
 def _parse(text: Optional[str]) -> Optional[ast.AST]:
+    """The parsed module, cached: several rules parse the same old and new texts."""
     if text is None:
         return None
+    if text not in _PARSED:
+        if len(_PARSED) > 32:
+            _PARSED.clear()
+        _PARSED[text] = _parse_uncached(text)
+    return _PARSED[text]
+
+
+def _parse_uncached(text: str) -> Optional[ast.AST]:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -690,12 +702,31 @@ def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
                         hits.append((_span(statement), "block", key_of(statement, "block")))
         if isinstance(node, (ast.Module, ast.ClassDef)):
             for statement in node.body:
-                if _disables_collection(statement):
+                if _disables_collection(statement) and (_holds_test_defs(node) or _names_a_test(statement)):
                     hits.append((_span(statement), "block", key_of(statement, "block")))
     for node in ast.walk(tree):  # any other skip call (inside an `if`, a `with`, ...) depends on a condition
         if isinstance(node, ast.Call) and id(node) not in direct and _is_skip_call(node, aliases):
             hits.append((_span(node), "warn", key_of(node, "warn")))
     return hits
+
+
+def _holds_test_defs(node: ast.AST) -> bool:
+    """A module or class with `test*` functions or methods (a module also counts with a `Test*` class).
+    `__test__ = False` on a helper class without tests (`class TestClient:`) is the pytest idiom to
+    keep it from being collected, not a skip."""
+    for child in getattr(node, "body", []):
+        if isinstance(child, _FUNC) and child.name.startswith("test"):
+            return True
+        if isinstance(node, ast.Module) and isinstance(child, ast.ClassDef) and _holds_test_defs(child):
+            return True
+    return False
+
+
+def _names_a_test(statement: ast.AST) -> bool:
+    """`test_x.__test__ = False` or `TestX.__test__ = False`."""
+    targets = getattr(statement, "targets", None) or [getattr(statement, "target", None)]
+    return any(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)
+               and t.value.id.lower().startswith("test") for t in targets)
 
 
 def _disables_collection(statement: ast.AST) -> bool:

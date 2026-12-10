@@ -1526,3 +1526,28 @@ def test_del_in_non_test_file_ok(make_repo):
 def test_existing_del_not_reported(make_repo):
     old = BASE_TEST + "\n\ndel test_a\n"
     assert "py-test-deleted" not in ids(_changed(make_repo, old + "\n\ndef test_b():\n    assert 2\n", old=old))
+
+
+# --- review round 3 ------------------------------------------------------------------------------
+
+def test_dunder_test_false_on_helper_class_quiet(make_repo):
+    old = "def test_a():\n    assert f() == 1\n"
+    new = ("class TestClient:\n    __test__ = False\n\n    def __init__(self):\n        self.x = 1\n\n"
+           "    def get(self):\n        return 1\n\n\ndef test_a():\n    assert TestClient().get() == 1\n")
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": new})
+    assert [f.rule_id for f in run_rules(collect_changes(repo, "HEAD"), {}, repo) if f.severity == "block"] == []
+
+
+def test_dunder_test_false_in_helper_module_quiet(make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert f() == 1\n"})
+    write(repo, {"tests/helpers.py": "__test__ = False\n\n\ndef make():\n    return 1\n"})
+    assert [f.rule_id for f in run_rules(collect_changes(repo, "HEAD"), {}, repo) if f.severity == "block"] == []
+
+
+def test_dunder_test_false_on_class_with_tests_blocks(make_repo):
+    old = "class TestA:\n    def test_a(self):\n        assert f() == 1\n"
+    new = "class TestA:\n    __test__ = False\n\n    def test_a(self):\n        assert f() == 1\n"
+    repo = make_repo({"tests/test_a.py": old})
+    write(repo, {"tests/test_a.py": new})
+    assert "py-test-skipped" in [f.rule_id for f in run_rules(collect_changes(repo, "HEAD"), {}, repo)]

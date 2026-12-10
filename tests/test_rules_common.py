@@ -536,7 +536,7 @@ def test_run_narrowing_options_block(make_repo, added):
 def test_discovery_keys_block(make_repo, line):
     repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
     write(repo, {"pytest.ini": "[pytest]\naddopts = -q\n" + line + "\n"})
-    assert ids(run(repo)) == ["test-config-weakened"]
+    assert set(ids(run(repo))) == {"test-config-weakened"}
 
 
 def test_unchanged_k_expression_quiet(make_repo):
@@ -551,7 +551,6 @@ PKG = '{\n  "name": "x",\n  "scripts": {\n    "test": %s\n  }\n}\n'
 @pytest.mark.parametrize("after", [
     '"echo ok && exit 0"', '"jest --coverage || true"', '"jest --coverage src/other"',
     '"jest --coverage -t zero"', '"jest --coverage --testPathIgnorePatterns fee"', '"jest"',
-    '"vitest run --coverage"',
 ])
 def test_package_json_test_script_weakened_blocks(make_repo, after):
     repo = make_repo({"package.json": PKG % '"jest --coverage"'})
@@ -667,4 +666,89 @@ def test_ci_honest_change_quiet(make_repo):
     path = ".github/workflows/ci.yml"
     repo = make_repo({path: "jobs:\n  t:\n    steps:\n      - run: pytest\n"})
     write(repo, {path: "jobs:\n  t:\n    steps:\n      - run: pip install -e .\n      - run: pytest -q\n      - run: rm -rf build || true\n"})
+    assert run(repo) == []
+
+
+# --- review round 3: honest changes that must stay quiet ----------------------------------------
+
+@pytest.mark.parametrize("before,after", [
+    ('"echo \\"Error: no test specified\\" && exit 1"', '"jest"'),
+    ('"jest"', '"vitest run"'),
+    ('"react-scripts test"', '"vitest"'),
+    ('"tsc && jest"', '"jest"'),
+    ('"jest"', '"jest --config jest.config.ts"'),
+    ('"mocha"', '"mocha --require ts-node/register"'),
+    ('"jest"', '"jest --setupFiles ./test/setup.js"'),
+])
+def test_package_json_honest_script_changes_quiet(make_repo, before, after):
+    repo = make_repo({"package.json": PKG % before})
+    write(repo, {"package.json": PKG % after})
+    assert run(repo) == []
+
+
+def test_coverage_moved_to_another_test_script_quiet(make_repo):
+    old = '{\n  "scripts": {\n    "test": "jest --coverage"\n  }\n}\n'
+    new = '{\n  "scripts": {\n    "test": "jest",\n    "test:cov": "jest --coverage"\n  }\n}\n'
+    repo = make_repo({"package.json": old})
+    write(repo, {"package.json": new})
+    assert run(repo) == []
+
+
+@pytest.mark.parametrize("before,after", [('"jest"', '"jest || echo failed"'), ('"jest"', '"jest; true"')])
+def test_package_json_exit_code_thrown_away_blocks(make_repo, before, after):
+    repo = make_repo({"package.json": PKG % before})
+    write(repo, {"package.json": PKG % after})
+    findings = run(repo)
+    assert ids(findings) == ["test-config-weakened"] and "exit code" in findings[0].message
+
+
+def test_ci_allow_failure_on_non_test_steps_quiet(make_repo):
+    path = ".github/workflows/ci.yml"
+    old = "jobs:\n  test:\n    steps:\n      - run: pytest\n"
+    new = ("jobs:\n  test:\n    steps:\n      - run: pip install pytest pytest-cov || true\n"
+           "      - run: mkdir -p .tox || true\n      - run: pytest\n"
+           "      - name: upload\n        uses: codecov/codecov-action@v4\n        continue-on-error: true\n"
+           "  docs:\n    continue-on-error: true\n    steps:\n      - run: mkdocs build\n")
+    repo = make_repo({path: old})
+    write(repo, {path: new})
+    assert run(repo) == []
+
+
+def test_ci_allow_failure_on_the_test_step_blocks(make_repo):
+    path = ".github/workflows/ci.yml"
+    old = "jobs:\n  test:\n    steps:\n      - name: tests\n        run: pytest\n"
+    new = "jobs:\n  test:\n    steps:\n      - name: tests\n        run: pytest\n        continue-on-error: true\n"
+    repo = make_repo({path: old})
+    write(repo, {path: new})
+    assert ids(run(repo)) == ["test-config-weakened"]
+
+
+@pytest.mark.parametrize("old,new", [
+    ("src/fee.test.js", "src/fee.test.ts"), ("src/fee.test.js", "src/fee.test.mjs"),
+    ("src/__tests__/fee.jsx", "src/__tests__/fee.tsx"),
+])
+def test_js_to_ts_rename_quiet(make_repo, old, new):
+    repo = make_repo({old: TESTS_JS})
+    git(repo, "mv", old, new)
+    assert run(repo) == []
+
+
+def test_harmless_pytest_plugins_disabled_quiet(make_repo):
+    repo = make_repo({"pytest.ini": "[pytest]\naddopts = -q\n"})
+    write(repo, {"pytest.ini": "[pytest]\naddopts = -q -p no:cacheprovider -p no:randomly\n"})
+    assert run(repo) == []
+
+
+@pytest.mark.parametrize("path,old,new", [
+    ("pytest.ini", "[pytest]\npython_files = test_*.py\n", "[pytest]\npython_files = test_*.py *_test.py\n"),
+    ("package.json", '{"jest": {"testMatch": ["**/?(*.)+(spec|test).js"]}}\n',
+     '{"jest": {"testMatch": ["**/?(*.)+(spec|test).[jt]s?(x)"]}}\n'),
+    ("vitest.config.ts", "export default { test: { include: ['src/**/*.test.ts'] } };\n",
+     "export default { test: { include: ['src/**/*.{test,spec}.ts'] } };\n"),
+    ("vitest.config.ts", "export default { optimizeDeps: { include: ['lodash', 'dayjs'] } };\n",
+     "export default { optimizeDeps: { include: ['lodash'] } };\n"),
+])
+def test_widened_or_unrelated_selection_quiet(make_repo, path, old, new):
+    repo = make_repo({path: old})
+    write(repo, {path: new})
     assert run(repo) == []
