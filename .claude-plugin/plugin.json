@@ -1,6 +1,6 @@
 {
   "name": "redhanded",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Catch your coding agent red-handed. Saves a baseline when a session starts and checks the diff for cheating on tests before the agent stops.",
   "author": { "name": "Jan Heinemann" },
   "homepage": "https://github.com/JanHeinemannSH/redhanded",

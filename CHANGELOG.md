@@ -2,6 +2,14 @@
 
 All notable changes to redhanded are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - unreleased
+
+### Added
+
+- Ask mode, switched on with `/redhanded:mode ask` (or `redhanded mode ask`). On a block, Claude Code shows the user a form with one click per finding: a real error (the agent fixes it), not an error (redhanded adds an allow entry to `redhanded.config.json`), or ignore it this time. It runs through a small MCP server in the plugin (`run.py mcp`, tool `decide`). Without a form it falls back to the old behavior.
+- `IGNORED` findings on the receipt and `"ignored"` in the JSON receipt.
+- The receipt marks a config accepted from the form with "(dialog)".
+
 ## [0.1.0] - 2026-12-11
 
 The first release.
@@ -18,4 +26,5 @@ The first release.
 - Trap repos and `tools/run_agent_trials.py` for real agent runs. 15 runs on 10 December 2026 gave no false alarm.
 - Known limits in [docs/limits.md](docs/limits.md).
 
+[0.2.0]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.2.0
 [0.1.0]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.1.0

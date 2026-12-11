@@ -149,6 +149,22 @@ The plugin adds two hooks:
 
 Outside a git repository, or in one without commits, both hooks stay silent.
 
+### Ask mode
+
+By default the Stop hook decides alone: it sends the agent back once. In ask mode, you decide. Switch it on in Claude Code with:
+
+```
+/redhanded:mode ask
+```
+
+On a block, the Stop hook asks the agent to call the `decide` tool of redhanded's MCP server. Claude Code then shows you a form with one question per blocking finding. You only click:
+
+- **Yes, a real error: fix it and run the tests again.** The agent goes back to work.
+- **No, not an error: add an exception to redhanded.config.json.** redhanded adds an allow entry with the reason "allowed by the user in the redhanded dialog". It covers this rule in the whole file, for good, also for your team and CI. You see it in the config diff, and the receipt says "Config accepted ... (dialog)" for 12 hours.
+- **Ignore it this time.** The agent may stop once. The next stop asks again.
+
+The agent never answers the form. Without a screen (`claude -p`, CI), or when you close the form, redhanded falls back to auto mode for that stop. After 3 blocks in a row without a decision it only reports. The mode is stored per clone in `.git/redhanded/mode`; `/redhanded:mode auto` switches back. Tested with Claude Code 2.1.341 and 2.1.345.
+
 ### In CI
 
 There is no GitHub Action yet. You can run `python3 <skill-dir>/scripts/run.py check --base origin/main` in any CI job. It exits with code 1 on a blocking finding.

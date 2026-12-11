@@ -104,4 +104,5 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 
 - **Languages.** Python, JavaScript/TypeScript and dbt only.
 - **No GitHub Action yet.** You can run `check --base origin/main` in any CI job.
+- **Ask mode.** The form needs a Claude Code with MCP elicitation (tested: 2.1.341 and 2.1.345). If the agent never calls `decide`, there is no form; redhanded then blocks up to 3 times and only reports after that. An allow from the form covers its rule in the whole file. A sabotaging agent could fake the answer: write `.git/redhanded/ignored.json` itself, or start `run.py mcp` and play Claude Code. Every allow from the form is a new line in `redhanded.config.json`, and the receipt shows "Config accepted ... (dialog)" for 12 hours, so a faked allow stays visible. A faked ignore lasts one stop.
 - **Threat model.** redhanded catches cheating patterns in the diff. It leaves traces when someone changes its config or baseline. An agent that deliberately runs redhanded's commands for humans (`accept-config`, `baseline --force`) or edits `.git/redhanded/` is out of scope. The skill forbids it. Nothing enforces it.
