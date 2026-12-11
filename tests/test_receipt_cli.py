@@ -1490,3 +1490,19 @@ def test_plain_check_ignores_ignored_json(monkeypatch, capsys, skip_repo):
     run_cli(monkeypatch, capsys, skip_repo, "check")
     ignore_all(skip_repo)
     assert run_cli(monkeypatch, capsys, skip_repo, "check")[0] == 1
+
+
+def test_fresh_stop_restarts_the_ask_count(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "mode", "ask")
+    for _ in range(3):
+        hook(monkeypatch, capsys, skip_repo, True)  # a loop the user left with Esc
+    assert hook(monkeypatch, capsys, skip_repo, False)["decision"] == "block"
+
+
+def test_session_start_clears_the_ask_state(monkeypatch, capsys, skip_repo):
+    from redhanded.git import ask_unavailable, bump_ask_blocks, mark_ask_unavailable
+    for _ in range(3):
+        bump_ask_blocks(skip_repo)
+    mark_ask_unavailable(skip_repo)
+    run_cli(monkeypatch, capsys, skip_repo, "baseline", "--hook", "claude", stdin='{"source": "startup"}')
+    assert not ask_unavailable(skip_repo) and bump_ask_blocks(skip_repo) == 1

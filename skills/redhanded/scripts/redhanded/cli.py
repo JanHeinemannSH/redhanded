@@ -25,6 +25,7 @@ from .git import (
     accept_config,
     ask_unavailable,
     bump_ask_blocks,
+    clear_ask_blocks,
     baseline_refusal,
     baseline_time,
     collect_changes,
@@ -283,12 +284,14 @@ def _ask_answer(
 
     Without a usable form (ask-unavailable) it answers like auto mode. Whenever the agent may stop,
     the ask state (counter, marker, ignored findings) is cleared: an ignore counts for one stop."""
+    if not stop_hook_active:
+        clear_ask_blocks(root)  # a fresh stop: a loop left earlier (Esc, closed session) counts no more
     if ask_unavailable(root):
         answer = _hook_answer(verdict, markdown, findings, stop_hook_active, has_notes)
     elif verdict == "blocked" and bump_ask_blocks(root) <= 3:
         answer = {"decision": "block", "reason": markdown + "\n\n" + ASK_INSTRUCTION}
     else:
-        answer = _hook_answer(verdict, markdown, findings, True, has_notes)
+        answer = _hook_answer(verdict, markdown, findings, stop_hook_active, has_notes)
     if "decision" not in answer:
         reset_ask_state(root)
     return answer
@@ -418,6 +421,8 @@ def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any
             print("{}")
             return 0
         message = _baseline(args, cwd)
+        if hook:  # a new session: no block count, fallback or ignore carries over
+            reset_ask_state(repo_root(cwd))
         print(json.dumps({"systemMessage": message}) if hook else message)
         return 0
     ask = bool(hook) and load_mode(repo_root(cwd)) == "ask"
