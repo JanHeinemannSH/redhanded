@@ -1,5 +1,10 @@
 # redhanded
 
+[![tests](https://github.com/JanHeinemannSH/redhanded/actions/workflows/test.yml/badge.svg)](https://github.com/JanHeinemannSH/redhanded/actions/workflows/test.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
+![dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)
+
 **Catch your coding agent red-handed.**
 
 Watching a coding agent work can feel like watching a shell game. The hands move fast, the smile is friendly, and at the end it shows you a result: "All tests pass." What you didn't see is the failing test it slid under a cup: skipped, deleted, or turned into `assert True`. redhanded lifts the cups.

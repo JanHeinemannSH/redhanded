@@ -178,4 +178,5 @@ def main():
     print(out, len(frames), "frames", round(sum(durs) / 1000, 1), "s", out.stat().st_size // 1024, "KB")
 
 
-main()
+if __name__ == "__main__":
+    main()
