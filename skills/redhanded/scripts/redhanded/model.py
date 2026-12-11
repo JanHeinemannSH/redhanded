@@ -25,3 +25,4 @@ class Finding:
     message: str
     allowed: bool = False
     allow_reason: Optional[str] = None
+    ignored: bool = False  # the user chose "ignore" in the ask-mode dialog

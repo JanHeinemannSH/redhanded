@@ -12,7 +12,7 @@ FOOTER = ("Allowed findings stay on the receipt. Only the user may allow a findi
 
 
 def _verdict(findings: List[Finding]) -> str:
-    open_findings = [f for f in findings if not f.allowed]
+    open_findings = [f for f in findings if not f.allowed and not f.ignored]
     if any(f.severity == "block" for f in open_findings):
         return "blocked"
     return "warn" if open_findings else "clean"
@@ -35,10 +35,11 @@ def render_markdown(
     config_accepted: Optional[List[Dict[str, str]]] = None,
     notes: Optional[List[str]] = None,
 ) -> str:
-    open_findings = [f for f in findings if not f.allowed]
+    open_findings = [f for f in findings if not f.allowed and not f.ignored]
     blocks = sum(1 for f in open_findings if f.severity == "block")
     warns = len(open_findings) - blocks
-    allowed = len(findings) - len(open_findings)
+    allowed = sum(1 for f in findings if f.allowed)
+    ignored = sum(1 for f in findings if f.ignored and not f.allowed)
     verdict = _verdict(findings)
     parts = []
     if blocks:
@@ -47,6 +48,8 @@ def render_markdown(
         parts.append("{} warning{}".format(warns, "" if warns == 1 else "s"))
     if allowed:
         parts.append("{} allowed".format(allowed))
+    if ignored:
+        parts.append("{} ignored".format(ignored))
     summary = ", ".join(parts) if parts else "no findings"
     lines = [
         "## redhanded receipt",
@@ -64,6 +67,8 @@ def render_markdown(
         for f in findings:
             if f.allowed:
                 label, detail = "ALLOWED", "{} (allowed: {})".format(f.message, f.allow_reason)
+            elif f.ignored:
+                label, detail = "IGNORED", "{} (ignored by you in the redhanded dialog)".format(f.message)
             else:
                 label, detail = f.severity.upper(), f.message
             lines += [

@@ -15,7 +15,7 @@ findings in a file it means, so it allows none of them. A config allow works for
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from .model import FileChange, Finding
 
@@ -91,3 +91,14 @@ def added_allow_findings(findings: List[Finding], changes: List[FileChange], sev
             "{}:{} adds an allow comment ('{}') that excuses {}. Check that you wrote it, not the agent."
             .format(path, number, reason, ", ".join(sorted(set(rules))))))
     return out
+
+
+def apply_ignores(findings: List[Finding], ignored: List[Dict[str, Any]]) -> None:
+    """Mark open findings the user chose to ignore in the ask-mode dialog.
+
+    An entry matches only the same rule, path, line and message, so a finding that moved or
+    changed is asked about again."""
+    keys = {(e.get("rule_id"), e.get("path"), e.get("line"), e.get("message")) for e in ignored}
+    for finding in findings:
+        if not finding.allowed and (finding.rule_id, finding.path, finding.line, finding.message) in keys:
+            finding.ignored = True

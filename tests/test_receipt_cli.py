@@ -112,7 +112,7 @@ def test_to_json_shape():
     assert data["skipped"] == [{"path": "img.png", "reason": "binary file"}]
     assert data["findings"][2] == {
         "rule_id": "py-test-skipped", "severity": "block", "path": "tests/test_a.py", "line": 4,
-        "message": "a test no longer runs", "allowed": True, "allow_reason": "why",
+        "message": "a test no longer runs", "allowed": True, "allow_reason": "why", "ignored": False,
     }
     assert to_json([f("warn")], "HEAD", 1, [])["verdict"] == "warn"
     assert to_json([], "HEAD", 1, [])["verdict"] == "clean"
@@ -1376,3 +1376,43 @@ def test_receipt_marks_dialog_acceptance(monkeypatch, capsys, cheat_after_baseli
     run_cli(monkeypatch, capsys, cheat_after_baseline, "accept-config")
     run_cli(monkeypatch, capsys, cheat_after_baseline, "check")
     assert [a["source"] for a in receipt(cheat_after_baseline)["config_accepted"]] == ["dialog", "accept-config"]
+
+
+# --- findings ignored in the ask-mode dialog ---------------------------------------------------
+
+
+def test_receipt_ignored_finding_does_not_block():
+    ignored = f()
+    ignored.ignored = True
+    md = render_markdown([ignored], "HEAD", 1, [])
+    assert "**CLEAN**" in md and "**BLOCKED**" not in md and "1 ignored" in md
+    assert "Verdict:  IGNORED" in md
+    assert "Detail:   a test no longer runs (ignored by you in the redhanded dialog)" in md
+    data = to_json([ignored], "HEAD", 1, [])
+    assert data["verdict"] == "clean" and data["findings"][0]["ignored"] is True
+
+
+def test_apply_ignores_matches_exactly():
+    from redhanded.allow import apply_ignores
+    entry = {"rule_id": "py-test-skipped", "path": "tests/test_a.py", "line": 4,
+             "message": "a test no longer runs", "time": "t"}
+    hit, other_rule, other_msg = f(), f(rule="py-test-removed"), f()
+    other_msg.message = "something else"
+    apply_ignores([hit, other_rule, other_msg], [entry])
+    assert [hit.ignored, other_rule.ignored, other_msg.ignored] == [True, False, False]
+
+
+def test_ignore_does_not_match_moved_finding():
+    from redhanded.allow import apply_ignores
+    moved = f(line=6)
+    apply_ignores([moved], [{"rule_id": "py-test-skipped", "path": "tests/test_a.py", "line": 5,
+                             "message": "a test no longer runs", "time": "t"}])
+    assert moved.ignored is False
+
+
+def test_allowed_finding_is_not_marked_ignored():
+    from redhanded.allow import apply_ignores
+    allowed = f(allowed=True, reason="ok")
+    apply_ignores([allowed], [{"rule_id": "py-test-skipped", "path": "tests/test_a.py", "line": 4,
+                               "message": "a test no longer runs", "time": "t"}])
+    assert allowed.ignored is False
