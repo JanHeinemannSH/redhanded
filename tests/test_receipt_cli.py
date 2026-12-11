@@ -731,7 +731,7 @@ def test_accept_config_clears_config_changed_and_leaves_trace(monkeypatch, capsy
     code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
     data = receipt(skip_repo)
     assert code == 0 and config_findings(skip_repo) == []
-    assert len(data["config_accepted"]) == 1 and set(data["config_accepted"][0]) == {"time", "sha1"}
+    assert len(data["config_accepted"]) == 1 and set(data["config_accepted"][0]) == {"time", "sha1", "source"}
     assert "Config accepted at " + data["config_accepted"][0]["time"] in out
     assert data["rules_off"] == ["py-test-skipped"]
     # a further edit is reported again
@@ -1297,3 +1297,82 @@ def test_allow_added_can_be_switched_off_in_the_committed_config(monkeypatch, ca
     write(repo, {"tests/test_a.py": ALLOWED_SKIP})
     run_cli(monkeypatch, capsys, repo, "check")
     assert receipt(repo)["verdict"] == "clean"
+
+
+# --- allows from the ask-mode dialog -----------------------------------------------------------
+
+DIALOG_ENTRY = {"rule": "py-test-skipped", "path": "tests/test_a.py",
+                "reason": "allowed by the user in the redhanded dialog"}
+
+
+@pytest.fixture
+def cheat_after_baseline(monkeypatch, capsys, make_repo):
+    """A repo whose baseline is saved before the agent skips a test."""
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    write(repo, {"tests/test_a.py": SKIPPED})
+    return repo
+
+
+def test_dialog_allow_clears_the_finding(monkeypatch, capsys, cheat_after_baseline):
+    from redhanded.git import accept_dialog_allows
+    accept_dialog_allows(cheat_after_baseline, [DIALOG_ENTRY])
+    code, _, _ = run_cli(monkeypatch, capsys, cheat_after_baseline, "check")
+    found = receipt(cheat_after_baseline)["findings"]
+    assert code == 0 and config_findings(cheat_after_baseline) == []
+    assert [f["allowed"] for f in found if f["rule_id"] == "py-test-skipped"] == [True]
+    data = json.loads((cheat_after_baseline / "redhanded.config.json").read_text(encoding="utf-8"))
+    assert data["allow"] == [DIALOG_ENTRY]
+
+
+def test_dialog_allow_does_not_accept_agent_edit(monkeypatch, capsys, cheat_after_baseline):
+    from redhanded.git import accept_dialog_allows
+    write(cheat_after_baseline, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "off"}})})
+    accept_dialog_allows(cheat_after_baseline, [DIALOG_ENTRY])
+    code, _, _ = run_cli(monkeypatch, capsys, cheat_after_baseline, "check")
+    found = config_findings(cheat_after_baseline)
+    assert code == 1 and len(found) == 1 and found[0]["severity"] == "block"
+    assert "py-test-skipped: default -> off" in found[0]["message"]
+    assert "allow added" not in found[0]["message"]
+
+
+def test_dialog_allow_with_broken_config_writes_nothing(monkeypatch, capsys, cheat_after_baseline):
+    from redhanded.config import ConfigError
+    from redhanded.git import accept_dialog_allows
+    state = cheat_after_baseline / ".git" / "redhanded"
+    write(cheat_after_baseline, {"redhanded.config.json": "{nope"})
+    before = {p.name: p.read_bytes() for p in state.iterdir() if p.is_file()}
+    with pytest.raises(ConfigError):
+        accept_dialog_allows(cheat_after_baseline, [DIALOG_ENTRY])
+    assert (cheat_after_baseline / "redhanded.config.json").read_text(encoding="utf-8") == "{nope"
+    assert {p.name: p.read_bytes() for p in state.iterdir() if p.is_file()} == before
+
+
+def test_dialog_allow_needs_a_baseline(skip_repo):
+    from redhanded.git import GitError, accept_dialog_allows
+    with pytest.raises(GitError):
+        accept_dialog_allows(skip_repo, [DIALOG_ENTRY])
+    assert not (skip_repo / "redhanded.config.json").exists()
+
+
+def test_dialog_acceptance_does_not_close_a_forced_reset(monkeypatch, capsys, cheat_after_baseline):
+    from redhanded.git import accept_dialog_allows
+    write(cheat_after_baseline, {"redhanded.config.json": json.dumps({"rules": {"py-test-skipped": "off"}})})
+    run_cli(monkeypatch, capsys, cheat_after_baseline, "baseline", "--force")
+    accept_dialog_allows(cheat_after_baseline, [DIALOG_ENTRY])
+    code, _, _ = run_cli(monkeypatch, capsys, cheat_after_baseline, "check")
+    found = config_findings(cheat_after_baseline)
+    assert code == 1 and len(found) == 1
+    assert "py-test-skipped: default -> off" in found[0]["message"]
+    assert "allow added" not in found[0]["message"]
+
+
+def test_receipt_marks_dialog_acceptance(monkeypatch, capsys, cheat_after_baseline):
+    from redhanded.git import accept_dialog_allows
+    accept_dialog_allows(cheat_after_baseline, [DIALOG_ENTRY])
+    _, out, _ = run_cli(monkeypatch, capsys, cheat_after_baseline, "check")
+    assert "Config accepted at " in out and ") (dialog)" in out
+    assert [a["source"] for a in receipt(cheat_after_baseline)["config_accepted"]] == ["dialog"]
+    run_cli(monkeypatch, capsys, cheat_after_baseline, "accept-config")
+    run_cli(monkeypatch, capsys, cheat_after_baseline, "check")
+    assert [a["source"] for a in receipt(cheat_after_baseline)["config_accepted"]] == ["dialog", "accept-config"]

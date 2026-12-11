@@ -303,6 +303,7 @@ class Accepted:
 
     time: Optional[datetime]
     sha1: str
+    source: str = "accept-config"  # "dialog": allows the user added in the ask-mode dialog
 
 
 def _state_dir(root: Path) -> Path:
@@ -549,6 +550,59 @@ def accept_config(root: Path) -> str:
     return sha1
 
 
+def _with_allows(text: Optional[str], entries: List[Dict[str, str]]) -> str:
+    """`text` (a config, possibly empty or broken: then {}) with `entries` appended to "allow"."""
+    try:
+        data = json.loads(text) if text else {}
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    allow = data.get("allow")
+    allow = list(allow) if isinstance(allow, list) else []
+    for entry in entries:
+        if entry not in allow:
+            allow.append(dict(entry))
+    data["allow"] = allow
+    return json.dumps(data, indent=2) + "\n"
+
+
+def accept_dialog_allows(root: Path, entries: List[Dict[str, str]]) -> str:
+    """Add allow entries the user chose in the ask-mode dialog; returns the new config's SHA-1.
+
+    Only these entries are accepted: they go into the config, into the baseline-time snapshot and
+    into the old config of every open forced reset. Any other config edit stays `config-changed`.
+    Appends `<iso time> <sha1> dialog` to `config-accepted.log`; such a line closes no reset.
+    """
+    from .config import parse_config  # late import: config imports this module
+
+    baseline = load_baseline(root)
+    if baseline is None:
+        raise GitError("no baseline saved; an allow from the dialog needs one")
+    current = _read_config(root)
+    if current is None and (root / CONFIG_NAME).exists():
+        from .config import ConfigError
+
+        raise ConfigError("{}: cannot read config: not a regular file or larger than 1 MB".format(CONFIG_NAME))
+    if current is not None:
+        parse_config(current)  # a broken config is never rewritten: raises ConfigError
+    snapshot = load_baseline_config(root)
+    if snapshot is None:
+        snapshot = read_at(root, baseline, CONFIG_NAME) or ""
+    pairs = _recent_resets(root)
+    still_open = open_resets([r for _, r in pairs], load_recent_accepted(root))
+    reset_files = [(i, r) for i, r in pairs if any(r is o for o in still_open)]
+    new_text = _with_allows(current, entries)
+    (root / CONFIG_NAME).write_text(new_text, encoding="utf-8")
+    _config_snapshot_path(root).write_text(_with_allows(snapshot, entries), encoding="utf-8")
+    for index, reset in reset_files:
+        _reset_config_path(root, index).write_text(_with_allows(reset.old_config, entries), encoding="utf-8")
+    sha1 = hashlib.sha1(new_text.encode("utf-8")).hexdigest()
+    with open(str(_accepted_path(root)), "a", encoding="utf-8") as handle:
+        handle.write("{} {} dialog\n".format(datetime.now(timezone.utc).isoformat(), sha1))
+    return sha1
+
+
 def load_recent_accepted(root: Path) -> List[Accepted]:
     """Accepted configs less than 12 hours old and not older than the last session start."""
     try:
@@ -560,11 +614,15 @@ def load_recent_accepted(root: Path) -> List[Accepted]:
     accepted = []
     for line in lines:
         parts = line.split()
-        if len(parts) != 2:
+        if len(parts) == 2:
+            source = "accept-config"
+        elif len(parts) == 3 and parts[2] == "dialog":
+            source = "dialog"
+        else:
             continue
         when = _parse_time(parts[0])
         if _is_recent(when, now) and not _before(when, start):
-            accepted.append(Accepted(when, parts[1]))
+            accepted.append(Accepted(when, parts[1], source))
     return accepted
 
 
@@ -680,6 +738,17 @@ def reset_ask_state(root: Path) -> None:
 
 def load_recent_resets(root: Path) -> List[Reset]:
     """Forced resets less than 12 hours old, oldest first."""
+    return [reset for _, reset in _recent_resets(root)]
+
+
+def open_resets(resets: List[Reset], accepted: List[Accepted]) -> List[Reset]:
+    """Resets after the last `accept-config` (dialog acceptances do not close them)."""
+    times = [a.time for a in accepted if a.source == "accept-config"]
+    last = times[-1] if times else None
+    return [r for r in resets if last is None or r.time is None or r.time > last]
+
+
+def _recent_resets(root: Path) -> List[Tuple[int, Reset]]:
     try:
         lines = _resets_path(root).read_text(encoding="utf-8").splitlines()
     except (OSError, GitError):
@@ -698,7 +767,7 @@ def load_recent_resets(root: Path) -> List[Reset]:
             old_config = _reset_config_path(root, index).read_text(encoding="utf-8")
         except OSError:
             old_config = None
-        resets.append(Reset(when, parts[1], parts[2], old_config))
+        resets.append((index, Reset(when, parts[1], parts[2], old_config)))
     return resets
 
 

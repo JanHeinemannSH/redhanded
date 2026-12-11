@@ -32,6 +32,7 @@ from .git import (
     load_baseline,
     load_baseline_config,
     load_recent_accepted,
+    open_resets,
     save_last_json,
     load_recent_resets,
     repo_root,
@@ -156,11 +157,9 @@ def _meta_findings(root: Path, base: str, label: str, args: argparse.Namespace, 
     at_baseline = base == load_baseline(root)
     resets = load_recent_resets(root) if at_baseline and not args.base else []
     snapshot = load_baseline_config(root) if at_baseline else None
-    accepted = load_recent_accepted(root)
-    last_accepted = accepted[-1].time if accepted else None
-    open_resets = [r for r in resets if last_accepted is None or r.time is None or r.time > last_accepted]
-    if open_resets:  # compare with the config from before the earliest forced reset not accepted since
-        snapshot = open_resets[0].old_config or ""
+    still_open = open_resets(resets, load_recent_accepted(root))
+    if still_open:  # compare with the config from before the earliest forced reset not accepted since
+        snapshot = still_open[0].old_config or ""
     changed = config_changed_finding(root, base, label, config, snapshot, at_baseline)
     if changed:
         found.append(changed)
@@ -216,7 +215,7 @@ def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any
     findings += added_allow_findings(findings, changes,
                                      config["rules"].get("allow-added", META_RULES["allow-added"]))
     rules_off = sorted(rule for rule, severity in config["rules"].items() if severity == "off")
-    accepted = [{"time": a.time.isoformat() if a.time else "unknown time", "sha1": a.sha1}
+    accepted = [{"time": a.time.isoformat() if a.time else "unknown time", "sha1": a.sha1, "source": a.source}
                 for a in load_recent_accepted(root)]
     notes: List[str] = []
     receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes)

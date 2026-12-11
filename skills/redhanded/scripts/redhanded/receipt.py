@@ -58,7 +58,8 @@ def render_markdown(
     if rules_off:
         lines += ["Rules switched off: {}".format(", ".join(rules_off)), ""]
     for entry in config_accepted or []:
-        lines += ["Config accepted at {} (sha1 {})".format(entry["time"], entry["sha1"][:7]), ""]
+        dialog = " (dialog)" if entry.get("source") == "dialog" else ""
+        lines += ["Config accepted at {} (sha1 {}){}".format(entry["time"], entry["sha1"][:7], dialog), ""]
     if findings:
         for f in findings:
             if f.allowed:
