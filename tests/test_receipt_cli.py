@@ -1416,3 +1416,77 @@ def test_allowed_finding_is_not_marked_ignored():
     apply_ignores([allowed], [{"rule_id": "py-test-skipped", "path": "tests/test_a.py", "line": 4,
                                "message": "a test no longer runs", "time": "t"}])
     assert allowed.ignored is False
+
+
+# --- ask mode: the mode command and the Stop hook ----------------------------------------------
+
+
+def hook(monkeypatch, capsys, repo, active=False):
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--hook", "claude",
+                           stdin=json.dumps({"stop_hook_active": active}))
+    assert code == 0
+    return json.loads(out)
+
+
+def ignore_all(repo):
+    from redhanded.git import add_ignored
+    add_ignored(repo, [Finding(**x) for x in receipt(repo)["findings"]])
+
+
+def test_mode_command_shows_and_sets(monkeypatch, capsys, skip_repo):
+    assert run_cli(monkeypatch, capsys, skip_repo, "mode")[:2] == (0, "redhanded: mode is auto\n")
+    assert run_cli(monkeypatch, capsys, skip_repo, "mode", "ask")[:2] == (0, "redhanded: mode set to ask\n")
+    assert run_cli(monkeypatch, capsys, skip_repo, "mode")[:2] == (0, "redhanded: mode is ask\n")
+    assert run_cli(monkeypatch, capsys, skip_repo, "mode", "auto")[:2] == (0, "redhanded: mode set to auto\n")
+
+
+def test_ask_mode_blocks_even_when_stop_hook_active(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "mode", "ask")
+    for active in (False, True):
+        payload = hook(monkeypatch, capsys, skip_repo, active)
+        assert payload["decision"] == "block"
+        assert payload["reason"].startswith("## redhanded receipt") and cli.ASK_INSTRUCTION in payload["reason"]
+        assert "`decide`" in cli.ASK_INSTRUCTION
+
+
+def test_ask_mode_cap_after_three_blocks(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "mode", "ask")
+    answers = [hook(monkeypatch, capsys, skip_repo, True) for _ in range(5)]
+    assert ["decision" in a for a in answers] == [True, True, True, False, True]
+    assert answers[3]["systemMessage"].startswith("## redhanded receipt")
+
+
+def test_ask_mode_ignored_finding_lets_agent_stop_and_clears(monkeypatch, capsys, skip_repo):
+    from redhanded.git import load_ignored
+    run_cli(monkeypatch, capsys, skip_repo, "mode", "ask")
+    hook(monkeypatch, capsys, skip_repo)
+    ignore_all(skip_repo)
+    payload = hook(monkeypatch, capsys, skip_repo, True)
+    assert "decision" not in payload and "Verdict:  IGNORED" in payload["systemMessage"]
+    assert load_ignored(skip_repo) == []
+    assert hook(monkeypatch, capsys, skip_repo)["decision"] == "block"
+
+
+def test_ask_unavailable_falls_back_to_auto(monkeypatch, capsys, skip_repo):
+    from redhanded.git import ask_unavailable, mark_ask_unavailable
+    run_cli(monkeypatch, capsys, skip_repo, "mode", "ask")
+    mark_ask_unavailable(skip_repo)
+    first = hook(monkeypatch, capsys, skip_repo, False)
+    assert first["decision"] == "block" and cli.ASK_INSTRUCTION not in first["reason"]
+    assert ask_unavailable(skip_repo)
+    assert "decision" not in hook(monkeypatch, capsys, skip_repo, True)
+    assert not ask_unavailable(skip_repo)
+
+
+def test_auto_mode_ignores_ignored_json(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    ignore_all(skip_repo)
+    payload = hook(monkeypatch, capsys, skip_repo)
+    assert payload["decision"] == "block" and cli.ASK_INSTRUCTION not in payload["reason"]
+
+
+def test_plain_check_ignores_ignored_json(monkeypatch, capsys, skip_repo):
+    run_cli(monkeypatch, capsys, skip_repo, "mode", "ask")
+    run_cli(monkeypatch, capsys, skip_repo, "check")
+    ignore_all(skip_repo)
+    assert run_cli(monkeypatch, capsys, skip_repo, "check")[0] == 1

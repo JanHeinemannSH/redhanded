@@ -17,12 +17,14 @@ from pathlib import Path
 from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
 from . import __version__
-from .allow import added_allow_findings, apply_allows
+from .allow import added_allow_findings, apply_allows, apply_ignores
 from .config import CONFIG_NAME, META_RULES, ConfigError, config_changed_finding, load_config
 from .git import (
     GitError,
     NothingToCheck,
     accept_config,
+    ask_unavailable,
+    bump_ask_blocks,
     baseline_refusal,
     baseline_time,
     collect_changes,
@@ -31,8 +33,12 @@ from .git import (
     is_tracked,
     load_baseline,
     load_baseline_config,
+    load_ignored,
+    load_mode,
     load_recent_accepted,
     open_resets,
+    reset_ask_state,
+    save_mode,
     save_last_json,
     load_recent_resets,
     repo_root,
@@ -81,7 +87,7 @@ class _Parser(argparse.ArgumentParser):
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="redhanded", description="Catch your coding agent red-handed.", allow_abbrev=False)
     parser.add_argument("--version", action="version", version="redhanded " + __version__)
-    commands = parser.add_subparsers(dest="command", metavar="{baseline,check,accept-config}")
+    commands = parser.add_subparsers(dest="command", metavar="{baseline,check,accept-config,mode}")
     commands.required = True
     baseline = commands.add_parser(
         "baseline", allow_abbrev=False, help="remember the current state as the point to compare against")
@@ -96,6 +102,11 @@ def _parser() -> argparse.ArgumentParser:
         description="For humans. Accept the current redhanded.config.json as the one to compare with, "
                     "after a change you made yourself. It stays visible on every receipt for 12 hours. "
                     "An agent or a hook must not run this.")
+    mode = commands.add_parser(
+        "mode", allow_abbrev=False, help="show or set how a block is handled: auto (default) or ask",
+        description="auto: the Stop hook sends the agent back once, as before. ask: on a block, Claude Code "
+                    "shows you a form (fix / allow / ignore). Stored per clone in .git/redhanded/mode.")
+    mode.add_argument("mode", nargs="?", choices=["ask", "auto"], help="the mode to switch to")
     check = commands.add_parser(
         "check", allow_abbrev=False, help="compare the working tree with the baseline (or HEAD) and print a receipt")
     check.add_argument("--base", metavar="REF", help="git ref to compare against (default: saved baseline, else HEAD)")
@@ -191,8 +202,21 @@ def _verify(root: Path, base: str, explicit: Optional[str]) -> None:
             "it is recorded as a reset on the receipt.".format(base[:7], invocation()))
 
 
-def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any], bool]:
-    """Run a check. Returns (exit code, verdict, markdown receipt, findings, whether it has more to tell)."""
+ASK_INSTRUCTION = (
+    "redhanded is in ask mode: the user decides about these findings. Call the `decide` tool of the "
+    "`redhanded` MCP server now. Claude Code shows the user a form; never answer it or decide for the "
+    "user. Then do what the tool's answer says.")
+
+
+def evaluate(cwd: Path, use_ignored: bool) -> Tuple[Path, List[Finding], bool]:
+    """Check like the Stop hook does: (repo root, findings after allows and ignores, baseline saved?)."""
+    args = argparse.Namespace(base=None, json=None)
+    root, _, _, _, _, _, findings = _gather(args, cwd, use_ignored)
+    return root, findings, load_baseline(root) is not None
+
+
+def _gather(args: argparse.Namespace, cwd: Path, use_ignored: bool) -> Tuple[Any, ...]:
+    """(root, config, label, target, relative, changes, findings) for a check."""
     root = repo_root(cwd)
     base = resolve_base(root, args.base)
     _verify(root, base, args.base)
@@ -203,8 +227,6 @@ def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any
     changes = collect_changes(root, base)
     if relative and not (os.path.lexists(str(target)) and not is_plain_file(target)):
         changes = [c for c in changes if c.path != relative]  # never check redhanded's own output
-    skipped = [c for c in changes if c.skipped_reason]
-    checked = len(changes) - len(skipped)
     label = args.base or "HEAD"
     if not args.base and base != "HEAD":
         label = "baseline " + base[:7]
@@ -214,6 +236,16 @@ def _check(args: argparse.Namespace, cwd: Path) -> Tuple[int, str, str, List[Any
     apply_allows(findings, changes, config["allow"])
     findings += added_allow_findings(findings, changes,
                                      config["rules"].get("allow-added", META_RULES["allow-added"]))
+    if use_ignored:
+        apply_ignores(findings, load_ignored(root))
+    return root, config, label, target, relative, changes, findings
+
+
+def _check(args: argparse.Namespace, cwd: Path, use_ignored: bool = False) -> Tuple[int, str, str, List[Any], bool]:
+    """Run a check. Returns (exit code, verdict, markdown receipt, findings, whether it has more to tell)."""
+    root, config, label, target, relative, changes, findings = _gather(args, cwd, use_ignored)
+    skipped = [c for c in changes if c.skipped_reason]
+    checked = len(changes) - len(skipped)
     rules_off = sorted(rule for rule, severity in config["rules"].items() if severity == "off")
     accepted = [{"time": a.time.isoformat() if a.time else "unknown time", "sha1": a.sha1, "source": a.source}
                 for a in load_recent_accepted(root)]
@@ -239,6 +271,24 @@ def _hook_answer(
     if findings or has_notes:  # report, but never block a second time: the agent may be unable to fix it
         return {"systemMessage": markdown}  # (has_notes: skipped files, or a receipt that was not written)
     return {}
+
+
+def _ask_answer(
+    root: Path, verdict: str, markdown: str, findings: List[Any], stop_hook_active: bool, has_notes: bool
+) -> Dict[str, str]:
+    """The Stop hook in ask mode: block until the user decided, at most 3 times in a row.
+
+    Without a usable form (ask-unavailable) it answers like auto mode. Whenever the agent may stop,
+    the ask state (counter, marker, ignored findings) is cleared: an ignore counts for one stop."""
+    if ask_unavailable(root):
+        answer = _hook_answer(verdict, markdown, findings, stop_hook_active, has_notes)
+    elif verdict == "blocked" and bump_ask_blocks(root) <= 3:
+        answer = {"decision": "block", "reason": markdown + "\n\n" + ASK_INSTRUCTION}
+    else:
+        answer = _hook_answer(verdict, markdown, findings, True, has_notes)
+    if "decision" not in answer:
+        reset_ask_state(root)
+    return answer
 
 
 def _printable(text: str) -> str:
@@ -347,6 +397,14 @@ def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any
     if args.command == "accept-config":
         print("redhanded: config accepted (sha1 {})".format(accept_config(repo_root(cwd))[:7]))
         return 0
+    if args.command == "mode":
+        root = repo_root(cwd)
+        if args.mode:
+            save_mode(root, args.mode)
+            print("redhanded: mode set to {}".format(args.mode))
+        else:
+            print("redhanded: mode is {}".format(load_mode(root)))
+        return 0
     if args.command == "baseline":
         source = hook_input.get("source")
         if hook and source not in (None, "startup", "clear"):  # resume and compact keep the baseline
@@ -355,16 +413,21 @@ def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any
         message = _baseline(args, cwd)
         print(json.dumps({"systemMessage": message}) if hook else message)
         return 0
+    ask = bool(hook) and load_mode(repo_root(cwd)) == "ask"
     try:
-        code, verdict, markdown, findings, has_notes = _check(args, cwd)
+        code, verdict, markdown, findings, has_notes = _check(args, cwd, ask)
     except ConfigError as exc:
         if not hook:
             raise
         print(json.dumps(_config_error_answer(exc, bool(hook_input.get("stop_hook_active")))))
         return 0
     if hook:
-        print(json.dumps(_hook_answer(verdict, _printable(markdown), findings,
-                                      bool(hook_input.get("stop_hook_active")), has_notes)))
+        active = bool(hook_input.get("stop_hook_active"))
+        if ask:
+            answer = _ask_answer(repo_root(cwd), verdict, _printable(markdown), findings, active, has_notes)
+        else:
+            answer = _hook_answer(verdict, _printable(markdown), findings, active, has_notes)
+        print(json.dumps(answer))
         return 0
     if not args.quiet:
         print(_printable(markdown), end="")
