@@ -719,6 +719,11 @@ def bump_ask_blocks(root: Path) -> int:
     return count
 
 
+def clear_ask_blocks(root: Path) -> None:
+    """The user decided in the form: count blocks without a decision from zero again."""
+    _remove_state(_ask_blocks_path(root))
+
+
 def mark_ask_unavailable(root: Path) -> None:
     _write_state(_ask_unavailable_path(root), datetime.now(timezone.utc).isoformat() + "\n")
 
