@@ -57,7 +57,8 @@ def test_receipt_markdown_shape():
     )
     assert md.startswith("## redhanded receipt")
     assert "**BLOCKED**" in md
-    assert "| Verdict | Rule | Location | Detail |" in md
+    assert "Verdict:  BLOCK\nRule:     py-test-skipped\nLocation: tests/test_a.py:4\nDetail:   " in md
+    assert "Verdict:  ALLOWED" in md
     assert "tests/test_a.py:4" in md
     assert "flaky on CI" in md
     assert "big.lock" in md and "file larger than 1 MB" in md
@@ -70,7 +71,7 @@ def test_receipt_verdict_lines():
     warn = render_markdown([f("warn")], "HEAD", 1, [])
     assert "**WARN**" in warn and "**BLOCKED**" not in warn
     clean = render_markdown([], "HEAD", 1, [])
-    assert "**CLEAN**" in clean and "| Verdict |" not in clean
+    assert "**CLEAN**" in clean and "Verdict:" not in clean
     allowed_only = render_markdown([f(allowed=True, reason="why")], "HEAD", 1, [])
     assert "**CLEAN**" in allowed_only and "why" in allowed_only
 
@@ -79,11 +80,10 @@ def test_receipt_without_skipped_files_has_no_skipped_section():
     assert "Skipped (not checked)" not in render_markdown([f()], "HEAD", 1, [])
 
 
-def test_receipt_table_cells_are_escaped():
+def test_receipt_fields_stay_on_one_line():
     finding = Finding("r", "warn", "a|b.py", None, "line one\nline | two")
     md = render_markdown([finding], "HEAD", 1, [])
-    assert "a\\|b.py" in md and "line one line \\| two" in md
-    assert "a|b.py:" not in md
+    assert "Location: a|b.py\n" in md and "Detail:   line one line | two\n" in md
 
 
 def test_receipt_lists_rules_off():

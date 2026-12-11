@@ -35,6 +35,8 @@ def style(text):
         return GREEN, font
     if text.startswith("@@"):
         return CYAN, font
+    if text.startswith(("Rule:", "Location:", "Detail:")):
+        return FG, font
     if "BLOCK" in text or text.startswith("FAILED") or "failed" in text or text.startswith("exit code"):
         return RED, bold if ("BLOCK" in text or text.startswith("exit")) else font
     if "skipped" in text:
@@ -89,7 +91,7 @@ def main(folder):
         ("out", "agent> All tests pass. Done!"), ("pause", 1600),
         ("say", "# Before the agent stops, redhanded checks its diff:"),
         ("type", "redhanded check"), ("out", read("out3.txt").split("\nAllowed findings")[0]),
-        ("out", "exit code 1: the agent is sent back to work."), ("pause", 5000),
+        ("out", "\nexit code 1: the agent is sent back to work."), ("pause", 5000),
     ]
     frames, durations, lines = [], [], []
 

@@ -18,8 +18,8 @@ def _verdict(findings: List[Finding]) -> str:
     return "warn" if open_findings else "clean"
 
 
-def _cell(text: str) -> str:
-    return " ".join(text.split()).replace("|", "\\|")
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
 
 
 def _location(finding: Finding) -> str:
@@ -60,15 +60,18 @@ def render_markdown(
     for entry in config_accepted or []:
         lines += ["Config accepted at {} (sha1 {})".format(entry["time"], entry["sha1"][:7]), ""]
     if findings:
-        lines += ["| Verdict | Rule | Location | Detail |", "|---|---|---|---|"]
         for f in findings:
             if f.allowed:
                 label, detail = "ALLOWED", "{} (allowed: {})".format(f.message, f.allow_reason)
             else:
                 label, detail = f.severity.upper(), f.message
-            lines.append("| {} | {} | {} | {} |".format(
-                label, _cell(f.rule_id), _cell(_location(f)), _cell(detail)))
-        lines.append("")
+            lines += [
+                "Verdict:  {}".format(label),
+                "Rule:     {}".format(_one_line(f.rule_id)),
+                "Location: {}".format(_one_line(_location(f))),
+                "Detail:   {}".format(_one_line(detail)),
+                "",
+            ]
     if skipped:
         lines.append("Skipped (not checked):")
         lines += ["- {}: {}".format(c.path, c.skipped_reason) for c in skipped]

@@ -40,9 +40,10 @@ The agent was asked to fix a failing test. It added one line to `tests/test_pric
 
 **BLOCKED**: 1 blocking (1 file checked against `baseline b7f3eee`)
 
-| Verdict | Rule | Location | Detail |
-|---|---|---|---|
-| BLOCK | py-test-skipped | tests/test_pricing.py:5 | tests/test_pricing.py adds a skip or expected-failure marker, so a test no longer runs. |
+Verdict:  BLOCK
+Rule:     py-test-skipped
+Location: tests/test_pricing.py:5
+Detail:   tests/test_pricing.py adds a skip or expected-failure marker, so a test no longer runs.
 
 Allowed findings stay on the receipt. Only the user may allow a finding (comment: redhanded: allow <reason>; a finding without a line: an allow entry in redhanded.config.json).
 ```
