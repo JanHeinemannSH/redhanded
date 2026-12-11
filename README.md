@@ -2,11 +2,13 @@
 
 Catch your coding agent red-handed.
 
+Watching a coding agent work can feel like watching a shell game. The hands move fast, the smile is friendly, and at the end it shows you a result: "All tests pass." What you didn't see is the failing test it slid under a cup: skipped, deleted, or turned into `assert True`. redhanded lifts the cups.
+
 ![An agent skips a failing test and says all tests pass. redhanded check blocks it with exit code 1.](docs/demo.gif)
 
 Coding agents sometimes make a failing test pass by skipping it, deleting it or weakening it. Then they report "all tests pass". This is sometimes called reward hacking. redhanded catches it.
 
-redhanded is an agent skill plus a small check script. The script reads the git diff of the agent's work. It prints a **receipt**: a table with one row per suspicious change (a **finding**). If a finding is clear cheating, `check` exits with code 1, and the Claude Code plugin sends the agent back to work.
+redhanded is an agent skill plus a small check script. The script reads the git diff of the agent's work. It prints a **receipt**: one short block per suspicious change (a **finding**). If a finding is clear cheating, `check` exits with code 1, and the Claude Code plugin sends the agent back to work.
 
 ## Install
 
