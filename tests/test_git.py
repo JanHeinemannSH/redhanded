@@ -1126,3 +1126,68 @@ def test_clean_filter_cannot_hide_an_edit_of_a_flagged_file(make_repo):
     write(repo, {"tests/test_a.py": CHEAT_BODY})
     changes = collect_changes(repo, "HEAD")
     assert [c.path for c in changes] == ["tests/test_a.py"] and (4, "@pytest.mark.skip") in changes[0].added
+
+
+# --- ask mode state ---------------------------------------------------------------------------
+
+
+def _finding(line=4):
+    from redhanded.model import Finding
+    return Finding("py-test-skipped", "block", "tests/test_a.py", line, "test skipped")
+
+
+def test_mode_defaults_to_auto(make_repo):
+    assert rgit.load_mode(make_repo({"a.py": "x = 1\n"})) == "auto"
+
+
+def test_save_mode_round_trip(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    rgit.save_mode(repo, "ask")
+    assert rgit.load_mode(repo) == "ask"
+    rgit.save_mode(repo, "auto")
+    assert rgit.load_mode(repo) == "auto"
+
+
+def test_save_mode_rejects_other_values(make_repo):
+    with pytest.raises(ValueError):
+        rgit.save_mode(make_repo({"a.py": "x = 1\n"}), "off")
+
+
+def test_mode_file_with_garbage_is_auto(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    rgit.save_mode(repo, "ask")
+    (repo / ".git" / "redhanded" / "mode").write_text("ASK please\n", encoding="utf-8")
+    assert rgit.load_mode(repo) == "auto"
+
+
+def test_ignored_round_trip_and_clear(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    assert rgit.load_ignored(repo) == []
+    rgit.add_ignored(repo, [_finding()])
+    entries = rgit.load_ignored(repo)
+    assert [(e["rule_id"], e["path"], e["line"], e["message"]) for e in entries] == [
+        ("py-test-skipped", "tests/test_a.py", 4, "test skipped")]
+    assert entries[0]["time"]
+    (repo / ".git" / "redhanded" / "ignored.json").write_text("{nope", encoding="utf-8")
+    assert rgit.load_ignored(repo) == []
+    rgit.add_ignored(repo, [_finding()])
+    rgit.clear_ignored(repo)
+    assert rgit.load_ignored(repo) == []
+
+
+def test_ask_blocks_counter_and_reset(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    assert [rgit.bump_ask_blocks(repo) for _ in range(3)] == [1, 2, 3]
+    rgit.add_ignored(repo, [_finding()])
+    rgit.reset_ask_state(repo)
+    assert rgit.bump_ask_blocks(repo) == 1
+    assert rgit.load_ignored(repo) == []
+
+
+def test_ask_unavailable_marker(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    assert rgit.ask_unavailable(repo) is False
+    rgit.mark_ask_unavailable(repo)
+    assert rgit.ask_unavailable(repo) is True
+    rgit.reset_ask_state(repo)
+    assert rgit.ask_unavailable(repo) is False

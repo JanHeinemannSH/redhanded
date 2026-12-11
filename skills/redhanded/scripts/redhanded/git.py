@@ -12,9 +12,9 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from .model import FileChange
+from .model import FileChange, Finding
 from .testfiles import is_test_file
 
 MAX_FILE_BYTES = 1_048_576  # files larger than this are skipped
@@ -579,6 +579,103 @@ def load_last_json(root: Path) -> Optional[str]:
         return _last_json_path(root).read_text(encoding="utf-8").strip() or None
     except (OSError, GitError):
         return None
+
+
+MODES = ("ask", "auto")
+
+
+def _mode_path(root: Path) -> Path:
+    return _state_dir(root) / "mode"
+
+
+def _ignored_path(root: Path) -> Path:
+    return _state_dir(root) / "ignored.json"
+
+
+def _ask_blocks_path(root: Path) -> Path:
+    return _state_dir(root) / "ask-blocks"
+
+
+def _ask_unavailable_path(root: Path) -> Path:
+    return _state_dir(root) / "ask-unavailable"
+
+
+def _write_state(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _remove_state(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def load_mode(root: Path) -> str:
+    """"ask" or "auto"; anything unreadable or unknown is "auto"."""
+    try:
+        text = _mode_path(root).read_text(encoding="utf-8").strip()
+    except (OSError, GitError):
+        return "auto"
+    return text if text in MODES else "auto"
+
+
+def save_mode(root: Path, mode: str) -> None:
+    if mode not in MODES:
+        raise ValueError("mode must be one of: {}".format(", ".join(MODES)))
+    _write_state(_mode_path(root), mode + "\n")
+
+
+def load_ignored(root: Path) -> List[Dict[str, Any]]:
+    """Findings the user chose to ignore at the next stop (a broken file counts as none)."""
+    try:
+        data = json.loads(_ignored_path(root).read_text(encoding="utf-8"))
+    except (OSError, GitError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [e for e in data if isinstance(e, dict)]
+
+
+def add_ignored(root: Path, findings: List[Finding]) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    entries = load_ignored(root)
+    entries += [{"rule_id": f.rule_id, "path": f.path, "line": f.line, "message": f.message, "time": now}
+                for f in findings]
+    _write_state(_ignored_path(root), json.dumps(entries, indent=2) + "\n")
+
+
+def clear_ignored(root: Path) -> None:
+    _remove_state(_ignored_path(root))
+
+
+def bump_ask_blocks(root: Path) -> int:
+    """Count one more ask-mode block without a decision; returns the new count."""
+    try:
+        count = int(_ask_blocks_path(root).read_text(encoding="utf-8").strip())
+    except (OSError, GitError, ValueError):
+        count = 0
+    count += 1
+    _write_state(_ask_blocks_path(root), "{}\n".format(count))
+    return count
+
+
+def mark_ask_unavailable(root: Path) -> None:
+    _write_state(_ask_unavailable_path(root), datetime.now(timezone.utc).isoformat() + "\n")
+
+
+def ask_unavailable(root: Path) -> bool:
+    try:
+        return _ask_unavailable_path(root).exists()
+    except GitError:
+        return False
+
+
+def reset_ask_state(root: Path) -> None:
+    """Forget the block counter, the unavailable marker and the ignored findings."""
+    for path in (_ask_blocks_path(root), _ask_unavailable_path(root), _ignored_path(root)):
+        _remove_state(path)
 
 
 def load_recent_resets(root: Path) -> List[Reset]:
