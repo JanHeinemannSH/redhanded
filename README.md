@@ -61,6 +61,16 @@ Allowed findings stay on the receipt. Only the user may allow a finding (comment
 
 `check` exits with code 1. It also writes the receipt as JSON to `redhanded.json` in the repo root. Add `redhanded.json` to your `.gitignore`.
 
+## Why not just ...
+
+**... read the diff yourself?** You can, and you should. But an agent's diff often touches many files. A skip is one line among hundreds, and it is easy to miss after the agent has already said "done". redhanded reads every changed line before the agent stops, and it sends the agent back to work on its own.
+
+**... run the tests in CI?** CI runs the tests that are still there. If a test was deleted, skipped, or its expected value was changed to match the bug, CI is green. redhanded looks at what changed in the tests and the test config, not only at whether they pass. You can also run it in CI, see [In CI](#in-ci).
+
+**... tell the agent not to cheat?** Agents are told that already, and they still do it when a test will not pass. A prompt is a request. `check` is a test with an exit code: it does not trust the agent's report.
+
+redhanded does not replace your review. It catches the known tricks, so your review can focus on the code.
+
 ## What it catches
 
 Python, JavaScript/TypeScript and dbt. A **block** finding makes `check` exit with code 1. A **warn** finding is only reported.
