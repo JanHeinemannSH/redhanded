@@ -87,7 +87,7 @@ class _Parser(argparse.ArgumentParser):
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="redhanded", description="Catch your coding agent red-handed.", allow_abbrev=False)
     parser.add_argument("--version", action="version", version="redhanded " + __version__)
-    commands = parser.add_subparsers(dest="command", metavar="{baseline,check,accept-config,mode}")
+    commands = parser.add_subparsers(dest="command", metavar="{baseline,check,accept-config,mode,mcp}")
     commands.required = True
     baseline = commands.add_parser(
         "baseline", allow_abbrev=False, help="remember the current state as the point to compare against")
@@ -107,6 +107,9 @@ def _parser() -> argparse.ArgumentParser:
         description="auto: the Stop hook sends the agent back once, as before. ask: on a block, Claude Code "
                     "shows you a form (fix / allow / ignore). Stored per clone in .git/redhanded/mode.")
     mode.add_argument("mode", nargs="?", choices=["ask", "auto"], help="the mode to switch to")
+    commands.add_parser(
+        "mcp", allow_abbrev=False,
+        help="for Claude Code: serve the decide tool over MCP (the plugin starts it)")
     check = commands.add_parser(
         "check", allow_abbrev=False, help="compare the working tree with the baseline (or HEAD) and print a receipt")
     check.add_argument("--base", metavar="REF", help="git ref to compare against (default: saved baseline, else HEAD)")
@@ -397,6 +400,10 @@ def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any
     if args.command == "accept-config":
         print("redhanded: config accepted (sha1 {})".format(accept_config(repo_root(cwd))[:7]))
         return 0
+    if args.command == "mcp":
+        from .mcp import serve  # late import: mcp imports ask, which imports this module lazily
+
+        return serve(sys.stdin, sys.stdout, Path(os.environ.get("CLAUDE_PROJECT_DIR") or str(cwd)))
     if args.command == "mode":
         root = repo_root(cwd)
         if args.mode:
