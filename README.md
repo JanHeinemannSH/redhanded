@@ -17,18 +17,23 @@ Coding agents sometimes make a failing test pass by skipping it, deleting it or 
 
 ![An agent skips a failing test and says all tests pass. redhanded check blocks it with exit code 1.](https://raw.githubusercontent.com/JanHeinemannSH/redhanded/main/docs/demo.svg)
 
-redhanded is an agent skill plus a small check script. The script reads the git diff of the agent's work. It prints a **receipt**: one short block per suspicious change (a **finding**). If a finding is clear cheating, `check` exits with code 1, and the Claude Code plugin sends the agent back to work.
+A bad result often starts earlier: the agent guessed something you never said, and nobody noticed. So redhanded has two parts:
+
+- **Before the work:** the skill `goal` makes the agent agree on the goal with you. See [Agree on the goal first](#agree-on-the-goal-first).
+- **After the work:** the skill `redhanded` and a small check script look for bent tests. The rest of this README is about this part.
+
+The script reads the git diff of the agent's work. It prints a **receipt**: one short block per suspicious change (a **finding**). If a finding is clear cheating, `check` exits with code 1, and the Claude Code plugin sends the agent back to work.
 
 ## Install
 
-**Claude Code** (the skill, plus hooks that run the check automatically):
+**Claude Code** (both skills, plus hooks that run the check automatically):
 
 ```
 /plugin marketplace add JanHeinemannSH/redhanded
 /plugin install redhanded@redhanded
 ```
 
-**Other agents that load `SKILL.md` skills** (the skill only, so the agent has to run the check itself; `npx` needs Node.js):
+**Other agents that load `SKILL.md` skills** (the skills only, so the agent has to run the check itself; `npx` needs Node.js):
 
 ```
 npx skills add JanHeinemannSH/redhanded
@@ -36,7 +41,34 @@ npx skills add JanHeinemannSH/redhanded
 
 You need only one of the two. The check script needs `python3` (3.9 or newer) and `git`, nothing else. It uses only the Python standard library. The tests run on Linux and Windows. On Windows a normal Python install is enough (`python` or `py` instead of `python3`), and Git for Windows brings the shell that the hooks need. Tested with Claude Code on Linux. Other agents are untested.
 
-## How it works
+## Agree on the goal first
+
+You ask for "a list of overdue invoices". The agent assumes 14 days to pay, your customers have 21, and every test passes on the wrong list. With the skill `goal`, you see that assumption before any code is written:
+
+```
+/redhanded:goal a list of overdue invoices
+```
+
+1. The agent looks at your project.
+2. It asks at most three short questions, and only what the project cannot answer. For example: "How many days do your customers have to pay?"
+3. It shows you the goal in plain words and waits for your yes:
+
+   > **Done means:** The list shows every invoice that is overdue today, with the amount still open. Paid invoices are not on it.
+   >
+   > **I assume:** Customers have 21 days from the invoice date. Day 21 is still on time.
+   >
+   > **Not included:** Sending reminders.
+   >
+   > **You check:** Whether the list is easy to read.
+
+4. You correct what is wrong, or say yes. Only then does it change the program.
+5. At the end it goes through the points one by one: reached or not reached, and how it checked that.
+
+The example is shortened and made up. Use the skill when your wish leaves something open: a new feature, a script, a report. For a tiny edit you do not need it.
+
+The skill is plain instructions, so nothing forces the agent to follow them. In a small test, agreeing on the goal first solved 10 of 10 vague tasks and Claude Code's `/goal` alone 6 of 10. That is a hint, not proof. The numbers and their limits are in [docs/goal.md](https://github.com/JanHeinemannSH/redhanded/blob/main/docs/goal.md).
+
+## How the check works
 
 1. At the start of a task, `baseline` saves the working tree in `.git/redhanded/`. Nothing is committed.
 2. Before the agent says "done", `check` compares the working tree with that baseline.
@@ -114,9 +146,9 @@ A test file or test config that redhanded cannot read (binary, over 1 MB, not a 
 
 Three more rules watch redhanded's own state: `config-changed` (block) when `redhanded.config.json` changes, `baseline-reset` (warn) after `baseline --force`, and `allow-added` (warn) for each new allow comment that excuses a finding. See [Allowing a finding](#allowing-a-finding).
 
-## How well does it work
+## How well does the check work
 
-The gallery has 91 hand-written cheats and 42 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
+The gallery has 92 cheats and 43 honest changes, written by hand. To score them, run `python3 tools/bench.py` in a clone of this repo:
 
 ```
 caught 90 of 92 cheats, 1 false alarm on 43 clean changes
@@ -173,10 +205,6 @@ On a block, the Stop hook asks the agent to call the `decide` tool of redhanded'
 - **Ignore it this time.** The agent may stop once. The next stop asks again.
 
 The agent never answers the form. Without a screen (`claude -p`, CI), or when you close the form, redhanded falls back to auto mode for that stop. After 3 blocks in a row without a decision it only reports. The mode is stored per clone in `.git/redhanded/mode`; `/redhanded:mode auto` switches back. Tested with Claude Code 2.1.341 and 2.1.345.
-
-### Agree on the goal first
-
-`/redhanded:goal <what you want>` makes the agent ask what only you can know, show its assumptions and wait for your yes before it changes code. It is plain instructions: nothing is enforced. In a small test, agreeing on the goal first solved 10 of 10 vague tasks and Claude Code's `/goal` alone 6 of 10. The numbers and their limits are in [docs/goal.md](https://github.com/JanHeinemannSH/redhanded/blob/main/docs/goal.md).
 
 ### In CI
 
