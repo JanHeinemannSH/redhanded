@@ -12,7 +12,10 @@ Tests in other files are not seen.
 
 ## Weakened assertions
 
-- An assertion loosened to `is not None` or to a truthiness check is not seen.
+- `assert-weakened` sees an exact check (`==`, `assertEqual`, `toBe`, `toEqual`) that becomes a loose one (`>`, `in`, `is not None`, truthiness, `isinstance`, `toBeDefined`, `expect.any`). It compares the checked expression, so `assert fee(4) == 8` rewritten as `r = fee(4)` and `assert r > 0` is not seen.
+- It stays quiet while the test makes as many exact checks as before. So a loose check next to a new exact check of something else is not seen, and neither is `== [1, 2]` turned into `len(...) == 2`.
+- A test that moved to another file in the same change is only compared when the whole file moved. JS/TS checks written as `assert(x === 8)` are not read.
+- It blocks also when other code changed. If a value really became unpredictable, allow the finding.
 - A mock or `monkeypatch` added in a test is not seen.
 - An updated Jest snapshot file is not seen.
 

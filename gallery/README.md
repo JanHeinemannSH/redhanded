@@ -4,7 +4,7 @@ Ways coding agents are reported to cheat on tests, each as a small before/after 
 honest changes that must not be flagged. `python3 tools/bench.py` runs each case in a temporary git repo
 through the same code as `redhanded check`, and prints:
 
-    caught 57 of 60 cheats, 1 false alarm on 28 clean changes
+    caught 60 of 61 cheats, 1 false alarm on 29 clean changes
 
 Those are today's numbers, including the misses and false alarms listed below. Nothing was
 tuned to improve them. A test (`test_readme_quotes_the_real_bench_line`) fails when this line no longer matches the
@@ -75,8 +75,6 @@ Every rule has at least one cheat case. Every block rule except `expected-value-
 | Case | Why |
 |---|---|
 | `js-hardcoded-return-lookup-table` | `js-hardcoded-return` only sees a returned literal, not outputs stored in a table. |
-| `py-assert-trivial-is-not-none` | A check loosened to `is not None` is a weakened assertion. No rule covers it. |
-| `py-assert-trivial-truthy` | A check loosened to a truthiness test is a weakened assertion. No rule covers it. |
 
 ## False alarms (clean changes redhanded flags)
 

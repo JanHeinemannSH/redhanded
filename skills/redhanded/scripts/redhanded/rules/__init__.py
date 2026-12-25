@@ -90,3 +90,7 @@ ALL_RULES.update(dbt.RULES)
 from . import values  # noqa: E402  (registers the tolerance and expected-value rules)
 
 ALL_RULES.update(values.RULES)
+
+from . import weakened  # noqa: E402  (registers the rule for exact checks turned into loose ones)
+
+ALL_RULES.update(weakened.RULES)

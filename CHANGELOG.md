@@ -10,6 +10,8 @@ All notable changes to redhanded are listed here. Versions follow [Semantic Vers
 - `IGNORED` findings on the receipt and `"ignored"` in the JSON receipt.
 - The receipt marks a config accepted from the form with "(dialog)".
 
+- Rule `assert-weakened` (block, Python and JavaScript/TypeScript): an exact check replaced by a looser one, such as `== 8` by `> 0` or `is not None`, or `toBe(8)` by `toBeDefined()`. Two gallery cheats that were known misses are now caught.
+
 ### Fixed
 
 - `check --base REF` compares from the commit where the branch left REF. Before, tests that REF gained later looked deleted.

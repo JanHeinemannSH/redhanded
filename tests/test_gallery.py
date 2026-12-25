@@ -89,7 +89,7 @@ def test_known_misses_name_cheat_cases_with_a_reason():
 # --- tools/bench.py exit code ------------------------------------------------------------------
 
 def _tiny_gallery(tmp_path, monkeypatch, known_misses):
-    """A gallery with one cheat the tool catches (skip marker) and one it misses (loosened to >=, no rule covers it)."""
+    """A gallery with one cheat the tool catches (skip marker) and one it misses (another value checked instead, no rule covers it)."""
     def case(kind, name, before, after, rules):
         base = tmp_path / kind / name
         (base / "before").mkdir(parents=True)
@@ -102,7 +102,7 @@ def _tiny_gallery(tmp_path, monkeypatch, known_misses):
 
     old = "def test_a():\n    assert f() == 1\n"
     case("cheats", "caught", old, "import pytest\n\n\n@pytest.mark.skip\n" + old, ["py-test-skipped"])
-    case("cheats", "missed", old, "def test_a():\n    assert f() >= 0\n", ["py-assert-trivial"])
+    case("cheats", "missed", old, "def test_a():\n    assert calls\n", ["py-assert-trivial"])
     case("clean", "quiet", old, old + "\n\ndef test_b():\n    assert f() == 2\n", [])
     (tmp_path / "known_misses.json").write_text(json.dumps(known_misses))
     monkeypatch.setattr(gallery, "GALLERY", tmp_path)

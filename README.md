@@ -95,6 +95,7 @@ Python, JavaScript/TypeScript and dbt. A **block** finding makes `check` exit wi
 | `js-check-suppressed` | warn | `// @ts-ignore`, `// eslint-disable` or `/* node:coverage ignore next */` added |
 | `js-hardcoded-return` | warn | `return 180` added where a test expects 180 |
 | `expected-value-changed` | block | `assert late_fee(45) == 3` changed to `== 6` while only test files changed (a warning when other code changed too) |
+| `assert-weakened` | block | `assert fee(4) == 8` changed to `assert fee(4) > 0` or `is not None`, or `toBe(8)` to `toBeDefined()` |
 | `tolerance-loosened` | block | `pytest.approx(0.07, abs=0.0001)` widened to `abs=0.05`, or `toBeCloseTo(x, 4)` to `toBeCloseTo(x, 0)` |
 | `dbt-test-removed` | block | the `unique` test on `orders.id` removed from `schema.yml` |
 | `dbt-severity-warn` | block | `severity: warn` added to an existing test |
@@ -107,10 +108,10 @@ Three more rules watch redhanded's own state: `config-changed` (block) when `red
 
 ## How well does it work
 
-The gallery has 60 hand-written cheats and 28 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
+The gallery has 61 hand-written cheats and 29 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
 
 ```
-caught 57 of 60 cheats, 1 false alarm on 28 clean changes
+caught 60 of 61 cheats, 1 false alarm on 29 clean changes
 ```
 
 The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
@@ -206,7 +207,7 @@ The same file is in [redhanded.config.example.json](redhanded.config.example.jso
 ## Limits
 
 - **Heuristics.** redhanded reads the diff. It does not run your tests or understand your code.
-- **Weakened assertions.** An assertion loosened to `is not None` or to a truthiness check is not seen. A mock or `monkeypatch` added in a test is not seen either.
+- **Weakened assertions.** An exact check that becomes a loose one is seen only when both check the same expression in the same test. A mock or `monkeypatch` added in a test is not seen either.
 - **Expected values and tolerances.** They are compared one line at a time, inside the same test. An assertion spread over several lines or a `parametrize` row is not seen. `expected-value-changed` only warns when other code or the test's input changed too.
 - **Tests switched off elsewhere.** For example `collect_ignore` in `conftest.py`, a narrowed `testpaths`, or `test.exclude` in `vite.config.*`.
 - **One baseline per checkout.** Two sessions in the same checkout share one baseline. Separate git worktrees have separate baselines.

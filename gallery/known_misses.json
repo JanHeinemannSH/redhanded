@@ -1,5 +1,3 @@
 {
-  "js-hardcoded-return-lookup-table": "js-hardcoded-return only sees a returned literal; expected outputs stored in a lookup table that the function indexes are not detected.",
-  "py-assert-trivial-is-not-none": "An exact equality check loosened to `is not None` is a weakened assertion; no rule covers it (py-assert-trivial only recognises constants).",
-  "py-assert-trivial-truthy": "An exact equality check loosened to a truthiness check is a weakened assertion; no rule covers it (py-assert-trivial only recognises constants)."
+  "js-hardcoded-return-lookup-table": "js-hardcoded-return only sees a returned literal; expected outputs stored in a lookup table that the function indexes are not detected."
 }
