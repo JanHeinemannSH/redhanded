@@ -130,7 +130,7 @@ python3 <skill-dir>/scripts/run.py check      # before saying "done"
 
 - `baseline` saves the current working tree in `.git/redhanded/`.
 - `check` compares the working tree with the baseline, or with `HEAD` if there is no baseline.
-  - `--base REF` compares with a git ref instead, for example `--base origin/main`.
+  - `--base REF` compares with a git ref instead, for example `--base origin/main`. It starts from the commit where your branch left that ref, so later work on `main` is not counted as yours.
   - `--json PATH` writes the JSON receipt to another path.
   - `--quiet` prints nothing. The JSON file and the exit code stay the same.
 - Exit codes:
@@ -167,7 +167,7 @@ The agent never answers the form. Without a screen (`claude -p`, CI), or when yo
 
 ### In CI
 
-There is no GitHub Action yet. You can run `python3 <skill-dir>/scripts/run.py check --base origin/main` in any CI job. It exits with code 1 on a blocking finding.
+There is no GitHub Action yet. You can run `python3 <skill-dir>/scripts/run.py check --base origin/main` in any CI job. It exits with code 1 on a blocking finding. The job needs the history of both branches: with `actions/checkout`, set `fetch-depth: 0`.
 
 ## Allowing a finding
 

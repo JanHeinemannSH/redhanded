@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .model import FileChange, Finding
-from .testfiles import is_test_file
+from .testfiles import is_test_file, language_of
 
 MAX_FILE_BYTES = 1_048_576  # files larger than this are skipped
 _BINARY_REASON = "binary file"
@@ -168,6 +168,10 @@ def _untracked_record_path(root: Path) -> Path:
     return _baseline_path(root).parent / "untracked.json"
 
 
+def _untracked_tests_path(root: Path) -> Path:
+    return _baseline_path(root).parent / "untracked-tests.json"
+
+
 _TEST_CONFIG_NAMES = {
     "conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", ".coveragerc", "package.json",
     "dbt_project.yml",
@@ -281,6 +285,23 @@ def _load_untracked_record(root: Path) -> dict:
     except (OSError, ValueError, GitError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _keeps_content(root: Path, path: str) -> bool:
+    """Untracked files whose content the baseline keeps: tests, test config and dbt files. Other files
+    (a `.env`, data) are only recorded by hash."""
+    return is_test_file(path) or is_test_config_path(path) or language_of(path, root=root) == "dbt"
+
+
+def _load_untracked_tests(root: Path) -> Dict[str, str]:
+    """Path -> text of the untracked tests as they were when the baseline was saved ({} if there is none)."""
+    try:
+        data = json.loads(_untracked_tests_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError, GitError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {path: text for path, text in data.items() if isinstance(text, str)}
 
 
 RESET_WINDOW = timedelta(hours=12)  # `baseline` keeps a baseline this young while the tree differs from it
@@ -458,7 +479,8 @@ def save_baseline(root: Path, force: bool = False, new_session: bool = False) ->
 
     Tracked changes are captured by `git stash create`. Untracked, non-ignored files
     are recorded separately (path -> SHA-1 of content) because stash does not include
-    them; `collect_changes` uses the record to ignore them while they are unchanged.
+    them; `collect_changes` uses the record to ignore them while they are unchanged. The text of
+    untracked tests is kept too (`untracked-tests.json`), so a later edit or deletion can be compared.
 
     Every save is appended to `baseline.log` (`<iso time> <sha>`). The config file is copied to
     `config-at-baseline.json` (an untracked config is not part of the stash commit), see
@@ -483,16 +505,22 @@ def save_baseline(root: Path, force: bool = False, new_session: bool = False) ->
         # forced reset: the changes made before it are lost, and the receipt has to say so
         _record_reset(root, previous, sha, now)
     record = {}
+    tests: Dict[str, str] = {}
     for rel in _list_untracked(root):
         digest = _content_hash(root, rel)
         if digest is not None:
             record[rel] = digest
+            if _keeps_content(root, rel):
+                text, _ = _read_disk(root, rel)
+                if text is not None:
+                    tests[rel] = text
     flagged = _flagged_entries(root)
     if flagged:  # skip-worktree / assume-unchanged files that differ from the baseline commit now
         for rel, change in _flagged_changes(root, sha, flagged).items():
             if change is not None:
                 record[rel] = _content_hash(root, rel) or _GONE
     _untracked_record_path(root).write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    _untracked_tests_path(root).write_text(json.dumps(tests, sort_keys=True), encoding="utf-8")
     snapshot = _config_snapshot_path(root)
     config_text = _read_config(root)
     if config_text is None:
@@ -795,6 +823,18 @@ def load_baseline(root: Path) -> Optional[str]:
 def resolve_base(root: Path, base: Optional[str]) -> str:
     """Explicit `base` wins over the saved baseline, which wins over HEAD."""
     return base or load_baseline(root) or "HEAD"
+
+
+def merge_base(root: Path, ref: str) -> Optional[str]:
+    """The commit where HEAD branched off `ref`; None if git finds none (unrelated or shallow history)."""
+    proc = _run(root, "merge-base", ref, "HEAD", check=False)
+    return proc.stdout.strip() or None if proc.returncode == 0 else None
+
+
+def commit_id(root: Path, ref: str) -> Optional[str]:
+    """The id of the commit that `ref` names, None if it names none."""
+    proc = _run(root, "rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False)
+    return proc.stdout.strip() or None if proc.returncode == 0 else None
 
 
 def _parse_hunks(lines: List[str]) -> Tuple[List[Tuple[int, str]], List[Tuple[int, str]], bool]:
@@ -1215,8 +1255,25 @@ def _is_own_file(root: Path, path: str) -> bool:
     return path == "redhanded.json" and is_plain_file(root / path)
 
 
-def collect_changes(root: Path, base: str) -> List[FileChange]:
-    """Changes of the working tree versus `base`, including untracked files."""
+def _kept_test_change(root: Path, path: str, old_text: str) -> Optional[FileChange]:
+    """Change of a test that was untracked at the baseline, against its text back then (None: no change)."""
+    if not os.path.lexists(str(root / path)):
+        return FileChange(path, None, "D", [], _line_diff(old_text, "")[1], old_text, None, None)
+    new_text, reason = _read_disk(root, path)
+    if reason:
+        return _skipped(path, None, "M", reason)
+    if new_text == old_text:
+        return None
+    added, removed = _line_diff(old_text, new_text)
+    return FileChange(path, None, "M", added, removed, old_text, new_text, None)
+
+
+def collect_changes(root: Path, base: str, explicit: bool = False) -> List[FileChange]:
+    """Changes of the working tree versus `base`, including untracked files.
+
+    `explicit`: the user named the base (`--base REF`), so the records of the saved baseline do not
+    apply, even if both are the same commit.
+    """
     pins = _filter_pins(root)
     entries = _name_status(root, base, pins)
     sections = _diff_sections(root, base, pins)
@@ -1236,7 +1293,7 @@ def collect_changes(root: Path, base: str) -> List[FileChange]:
             i += 1
     if i != len(sections):
         raise GitError("unexpected git diff output")
-    at_baseline = base == load_baseline(root)
+    at_baseline = not explicit and base == load_baseline(root)
     record = _load_untracked_record(root) if at_baseline else {}
     flagged = _flagged_entries(root)
     if flagged:
@@ -1247,10 +1304,19 @@ def collect_changes(root: Path, base: str) -> List[FileChange]:
         net = {p: c for p, c in net.items() if c is not None and record.get(p) != (_content_hash(root, p) or _GONE)}
         changes = [c for c in changes if c.path not in {p for p, _ in flagged}] + list(net.values())
     # Untracked files that existed (with the same content) when the baseline was saved
-    # are not the agent's work. Limit: a file that was untracked at baseline and has
-    # changed since is reported as "A" with all its lines, not diffed against the old
-    # version. The record only applies when `base` is the saved baseline itself.
-    seen = {c.path for c in changes}
+    # are not the agent's work. A test that was untracked is compared with its text at the
+    # baseline, also when it was deleted or committed since. Limit: any other file that was
+    # untracked at baseline and has changed since is reported as "A" with all its lines.
+    # The record only applies when `base` is the saved baseline itself.
+    kept = _load_untracked_tests(root) if at_baseline else {}
+    renamed_to = {c.path for c in changes if c.status == "R"}  # already compared with the file it came from
+    kept = {path: text for path, text in kept.items() if path not in renamed_to and not _is_own_file(root, path)}
+    changes = [c for c in changes if c.path not in kept]
+    for path, old_text in sorted(kept.items()):
+        change = _kept_test_change(root, path, old_text)
+        if change is not None:
+            changes.append(change)
+    seen = {c.path for c in changes} | set(kept)
     for path in _list_untracked(root):
         if path in seen or _is_own_file(root, path):
             continue

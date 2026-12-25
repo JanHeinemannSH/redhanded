@@ -10,6 +10,11 @@ All notable changes to redhanded are listed here. Versions follow [Semantic Vers
 - `IGNORED` findings on the receipt and `"ignored"` in the JSON receipt.
 - The receipt marks a config accepted from the form with "(dialog)".
 
+### Fixed
+
+- `check --base REF` compares from the commit where the branch left REF. Before, tests that REF gained later looked deleted.
+- A test that was untracked when the baseline was saved is now compared with its text at that time. Before, an agent could empty or delete it and the receipt said clean.
+
 ## [0.1.0] - 2026-12-11
 
 The first release.
