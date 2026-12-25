@@ -454,17 +454,22 @@ class Test(NamedTuple):
 
 
 def _tests(text: str, peer: Optional[str] = None) -> List[Test]:
-    """The tests declared in a file, in source order.
+    """The tests declared in a file, in source order (see `with_peer_rows` for `peer`)."""
+    return with_peer_rows(_declared_tests, text, peer)
+
+
+def with_peer_rows(declared: Callable[[str], List[Test]], text: str, peer: Optional[str]) -> List[Test]:
+    """The tests `declared` finds in `text`.
 
     An `.each` test whose table is not knowable here (a variable that is not a same-file `const`
     array, an import, a call) has the cases of the test with the same key and position in `peer`
     (the other version of the file), if that one is known; otherwise it counts as one case.
     """
-    found = _declared_tests(text)
+    found = declared(text)
     if peer is None or all(t.rows_known for t in found):
         return found
     twins: Dict[str, List[Test]] = {}
-    for twin in _declared_tests(peer):
+    for twin in declared(peer):
         twins.setdefault(twin.key, []).append(twin)
     seen: Counter = Counter()
     for index, test in enumerate(found):
@@ -506,27 +511,22 @@ def _weighted_asserts(text: str, peer: Optional[str] = None) -> int:
 # --- shared helpers ----------------------------------------------------------------------------
 
 
-def _is_js(change: FileChange, root: Path) -> bool:
-    return (
-        change.status != "D"
-        and change.new_text is not None
-        and language_of(change.path, root=root) == "javascript"
-    )
-
-
-def _js_changes(changes: List[FileChange], root: Path) -> List[FileChange]:
-    return [c for c in changes if _is_js(c, root)]
-
-
-def _js_test_changes(changes: List[FileChange], root: Path) -> List[FileChange]:
-    return [c for c in _js_changes(changes, root) if is_test_file(c.path)]
-
-
-def _old_js_changes(changes: List[FileChange], root: Path) -> List[FileChange]:
-    """Changes that have an old JavaScript text with removed lines (deleted files included)."""
+def _js_changes(changes: List[FileChange], root: Path, language: str = "javascript") -> List[FileChange]:
     return [
         c for c in changes
-        if c.old_text is not None and c.removed and language_of(c.path, root=root) == "javascript"
+        if c.status != "D" and c.new_text is not None and language_of(c.path, root=root) == language
+    ]
+
+
+def _js_test_changes(changes: List[FileChange], root: Path, language: str = "javascript") -> List[FileChange]:
+    return [c for c in _js_changes(changes, root, language) if is_test_file(c.path)]
+
+
+def _old_changes(changes: List[FileChange], root: Path, language: str) -> List[FileChange]:
+    """Changes that have an old text in `language` with removed lines (deleted files included)."""
+    return [
+        c for c in changes
+        if c.old_text is not None and c.removed and language_of(c.path, root=root) == language
     ]
 
 
@@ -543,7 +543,8 @@ def _first_in(hit: Hit, lines: Set[int]) -> Optional[int]:
 
 
 def _new_hits(
-    changes: List[FileChange], root: Path, finder: Callable[[Scan], List[Hit]], wanted: List[FileChange]
+    changes: List[FileChange], root: Path, finder: Callable[..., List[Hit]], wanted: List[FileChange],
+    language: str = "javascript", scanner: Callable = scan,
 ) -> List[Tuple[FileChange, Hit, int]]:
     """(change, hit, first added line) for the constructs `finder` finds in the new text of the
     `wanted` changes that touch an added line.
@@ -552,15 +553,15 @@ def _new_hits(
     key equals one that was removed (it moved to another place or file) is not new.
     """
     gone: Counter = Counter()
-    for change in _old_js_changes(changes, root):
+    for change in _old_changes(changes, root, language):
         removed = {number for number, _ in change.removed}
-        for hit in finder(scan(change.old_text or "")):
+        for hit in finder(scanner(change.old_text or "")):
             if _first_in(hit, removed) is not None:
                 gone[hit.key] += 1
     result = []
     for change in wanted:
         added = {number for number, _ in change.added}
-        for hit in finder(scan(change.new_text or "")):
+        for hit in finder(scanner(change.new_text or "")):
             line = _first_in(hit, added)
             if line is None:
                 continue
@@ -606,7 +607,9 @@ class _Loss(NamedTuple):
     dest_expects: int  # expects of the test it moved to; "absorbed": expects taken to another file
 
 
-def _case_pool(changes: List[FileChange], root: Path) -> Tuple[int, Set[int], int]:
+def _case_pool(
+    changes: List[FileChange], root: Path, language: str, tests_of: Callable[..., List[Test]]
+) -> Tuple[int, Set[int], int]:
     """(cases gained, ids of the changes whose own `.each` tests gained cases, most expects of one
     gained case). Cases are counted by test name over every changed test file, deleted ones
     included, so a moved file gains nothing; only names with an `.each` test count."""
@@ -614,11 +617,11 @@ def _case_pool(changes: List[FileChange], root: Path) -> Tuple[int, Set[int], in
     by_file: Dict[int, Counter] = {}
     tables: Dict[str, List[Tuple[int, Test]]] = {}
     for change in changes:
-        if not is_test_file(change.path) or language_of(change.path, root=root) != "javascript":
+        if not is_test_file(change.path) or language_of(change.path, root=root) != language:
             continue
         local: Counter = Counter()
         for text, peer, sign in ((change.old_text, change.new_text, -1), (change.new_text, change.old_text, 1)):
-            for test in _tests(text, peer) if text is not None else []:
+            for test in tests_of(text, peer) if text is not None else []:
                 local[test.name] += sign * test.rows
                 if sign > 0 and test.rows > 1:
                     tables.setdefault(test.name, []).append((id(change), test))
@@ -656,7 +659,10 @@ def _arrivals(old: List[Test], new: List[Test], attr: str) -> Dict[str, List[Tup
     return result
 
 
-def _losses(changes: List[FileChange], root: Path) -> List[_Loss]:
+def _losses(
+    changes: List[FileChange], root: Path, language: str = "javascript",
+    tests_of: Callable[..., List[Test]] = _tests,
+) -> List[_Loss]:
     """Tests that left a modified test file, each classified as deleted, moved or kept.
 
     A test counts as moved if a changed test file gained a test of the same name (by describe path
@@ -664,13 +670,13 @@ def _losses(changes: List[FileChange], root: Path) -> List[_Loss]:
     body (a rename). A test of the same name that already existed elsewhere is a different test.
     Within its own file a test is kept if its bare name still occurs as often as before (it moved
     to another describe block, or its describe block was renamed). Files of status "D" are left to
-    `test-file-deleted`.
+    `test-file-deleted`. The C# rules use this too, with their own `language` and `tests_of`.
     """
-    test_changes = _js_test_changes(changes, root)
+    test_changes = _js_test_changes(changes, root, language)
     candidates = [c for c in test_changes if c.status in ("M", "R") and c.old_text is not None]
     if not candidates:
         return []
-    tests = {id(c): (_tests(c.old_text or "", c.new_text), _tests(c.new_text or "", c.old_text)) for c in test_changes}
+    tests = {id(c): (tests_of(c.old_text or "", c.new_text), tests_of(c.new_text or "", c.old_text)) for c in test_changes}
     objects: Dict[Tuple[int, int], _Arrival] = {}
 
     def arrival(change: FileChange, index: int, test: Test) -> _Arrival:
@@ -727,7 +733,7 @@ def _losses(changes: List[FileChange], root: Path) -> List[_Loss]:
             else:
                 losses.append(_Loss(change, test, "moved", found.expects))
     if any(loss.status == "deleted" for loss in losses):
-        size, files, per_case = _case_pool(changes, root)
+        size, files, per_case = _case_pool(changes, root, language, tests_of)
         for index, loss in enumerate(losses):
             if loss.status == "deleted" and size > 0:
                 size -= 1

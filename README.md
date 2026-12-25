@@ -73,7 +73,7 @@ redhanded does not replace your review. It catches the known tricks, so your rev
 
 ## What it catches
 
-Python, JavaScript/TypeScript and dbt. A **block** finding makes `check` exit with code 1. A **warn** finding is only reported.
+Python, JavaScript/TypeScript, C# (xUnit, NUnit, MSTest) and dbt. A **block** finding makes `check` exit with code 1. A **warn** finding is only reported.
 
 | Rule | Default | Example |
 |---|---|---|
@@ -94,6 +94,13 @@ Python, JavaScript/TypeScript and dbt. A **block** finding makes `check` exit wi
 | `js-error-swallowed` | warn | `catch {}` or `.catch(() => {})` added (it blocks when the `try` holds an `expect` in a test) |
 | `js-check-suppressed` | warn | `// @ts-ignore`, `// eslint-disable` or `/* node:coverage ignore next */` added |
 | `js-hardcoded-return` | warn | `return 180` added where a test expects 180 |
+| `cs-test-deleted` | block | a `[Fact]` method removed, commented out, or left without its `[Fact]` |
+| `cs-test-skipped` | block | `[Fact(Skip = "...")]`, `[Ignore]`, `Assert.Inconclusive()` (a conditional `Skip.If` is a warning) |
+| `cs-assert-removed` | block | an `Assert.Equal(...)` line or an `[InlineData]` row deleted, or a `return;` added before the assertion |
+| `cs-assert-trivial` | block | `Assert.True(true)` or `Assert.Equal(x, x)` added |
+| `cs-error-swallowed` | warn | `catch { }` added (it blocks when the `try` holds an assertion in a test) |
+| `cs-check-suppressed` | warn | `#pragma warning disable`, `[SuppressMessage]` or `[ExcludeFromCodeCoverage]` added |
+| `cs-hardcoded-return` | warn | `return 180m;` added where a test expects 180 |
 | `expected-value-changed` | block | `assert late_fee(45) == 3` changed to `== 6` while only test files changed (a warning when other code changed too) |
 | `tolerance-loosened` | block | `pytest.approx(0.07, abs=0.0001)` widened to `abs=0.05`, or `toBeCloseTo(x, 4)` to `toBeCloseTo(x, 0)` |
 | `dbt-test-removed` | block | the `unique` test on `orders.id` removed from `schema.yml` |
@@ -107,10 +114,10 @@ Three more rules watch redhanded's own state: `config-changed` (block) when `red
 
 ## How well does it work
 
-The gallery has 60 hand-written cheats and 28 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
+The gallery has 79 hand-written cheats and 34 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
 
 ```
-caught 57 of 60 cheats, 1 false alarm on 28 clean changes
+caught 75 of 79 cheats, 1 false alarm on 34 clean changes
 ```
 
 The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).

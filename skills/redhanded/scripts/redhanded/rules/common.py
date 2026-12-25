@@ -10,7 +10,7 @@ from typing import Dict, Iterator, List, Optional, Tuple
 
 from ..model import FileChange, Finding
 from ..testfiles import is_test_file, language_of
-from . import javascript, python
+from . import csharp, dotnet, javascript, python
 
 # A deleted test file counts as moved if test files in the change set add this share of its lines,
 # and at least this many of them (fewer only if the file has fewer): one shared `select *` of a
@@ -111,7 +111,7 @@ def _is_moved(deleted: FileChange, changes: List[FileChange]) -> bool:
 
 
 def _holds_tests(deleted: FileChange, root: Path) -> bool:
-    """True if a deleted file held tests: a test function or an assertion (Python, JavaScript), or a
+    """True if a deleted file held tests: a test function or an assertion (Python, JavaScript, C#), or a
     singular test of a dbt project. An empty `__init__.py`, a helper without assertions or a fixture
     file did not."""
     language = language_of(deleted.path, root=root)
@@ -119,6 +119,8 @@ def _holds_tests(deleted: FileChange, root: Path) -> bool:
         return python.holds_tests(deleted.old_text or "")
     if language == "javascript":
         return javascript.holds_tests(deleted.old_text or "")
+    if language == "csharp":
+        return csharp.holds_tests(deleted.old_text or "")
     return language == "dbt"
 
 
@@ -147,7 +149,7 @@ def check_test_file_deleted(changes: List[FileChange], root: Path) -> List[Findi
 
 def _collected_by_default(path: str) -> bool:
     """Whether the default test discovery still finds this file. Python: pytest's `test_*.py` and
-    `*_test.py`, and Django's `test*.py`. JS/TS and dbt: the same names `is_test_file` accepts."""
+    `*_test.py`, and Django's `test*.py`. JS/TS, C# and dbt: the same names `is_test_file` accepts."""
     name = _basename(path)
     if name.endswith(".py"):
         return name.startswith("test") or name.endswith("_test.py")
@@ -688,6 +690,7 @@ def check_test_config_weakened(changes: List[FileChange], root: Path) -> List[Fi
         findings.extend(_threshold_findings(group))
     findings.extend(_shadow_findings(changes, root))
     findings.extend(_runner_findings(changes))
+    findings.extend(dotnet.config_findings(changes, root))
     return findings
 
 
@@ -695,7 +698,7 @@ def check_test_config_weakened(changes: List[FileChange], root: Path) -> List[Fi
 # name in `pip install pytest` or a path like `.tox`.
 _TEST_COMMAND = re.compile(
     r"(?:^|[;&|(]|\brun:|\bscript:|^\s*-)\s*(?:(?:uv|poetry|pdm|hatch)\s+run\s+|npx\s+|pnpm\s+exec\s+|bunx\s+)?"
-    r"(?:pytest|py\.test|jest|vitest|mocha|playwright\s+test|dbt\s+(?:test|build)|tox|nox"
+    r"(?:pytest|py\.test|jest|vitest|mocha|playwright\s+test|dbt\s+(?:test|build)|dotnet\s+test|tox|nox"
     r"|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test|python3?\s+-m\s+(?:pytest|unittest)|node\s+--test"
     r"|make\s+test)(?![\w./-])",
     re.MULTILINE,

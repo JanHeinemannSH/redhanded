@@ -83,6 +83,10 @@ from . import javascript  # noqa: E402  (registers the JavaScript rules)
 
 ALL_RULES.update(javascript.RULES)
 
+from . import csharp  # noqa: E402  (registers the C# rules)
+
+ALL_RULES.update(csharp.RULES)
+
 from . import dbt  # noqa: E402  (registers the dbt rules)
 
 ALL_RULES.update(dbt.RULES)

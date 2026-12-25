@@ -7,6 +7,11 @@ from typing import Optional, Union
 
 _JS_EXTS = ("js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts")
 _JS_TEST_DIRS = ("__tests__", "test", "tests", "spec", "e2e", "cypress")  # mocha/ava/node:test, jasmine, e2e runners
+# C# projects and folders: `App.Tests/`, `AppTests/`, `App.UnitTests/`, `test/`, `Tests/`, `App.Specs/`. The capital
+# letter keeps `Latest/` and `Contest/` out.
+_CS_TEST_DIR = re.compile(r"^[Tt]ests?$|(?:[._-][Tt]|T)ests?$|^[Ss]pecs$|(?:[._-][Ss]|S)pecs$")
+_CS_TEST_STEM = re.compile(r"(?:Tests?|TestFixture|TestCases?|Specs)$")  # CartTests.cs; not `CustomerSpec.cs`
+_CS_OUTPUT_DIRS = ("bin", "obj")  # MSBuild output: generated, and not compiled as source
 _DBT_EXTS = ("yml", "yaml", "sql")
 _MODELS_KEY = re.compile(r"^models\s*:", re.MULTILINE)
 
@@ -22,7 +27,7 @@ def _split(path: str):
 
 
 def is_test_file(path: str) -> bool:
-    """True if `path` looks like a test file for Python, JavaScript/TypeScript or dbt."""
+    """True if `path` looks like a test file for Python, JavaScript/TypeScript, C# or dbt."""
     dirs, name, ext = _split(path)
     if ext == "py":
         return (
@@ -41,6 +46,11 @@ def is_test_file(path: str) -> bool:
             or (len(stem_parts) >= 3 and stem_parts[-2] in ("test", "spec", "cy"))  # a.test.js, a.cy.js (Cypress)
             or stem.endswith(("_spec", "-spec"))  # Jasmine fee_spec.js, Nest app.e2e-spec.ts
         )
+    if ext == "cs":
+        if any(d in _CS_OUTPUT_DIRS for d in dirs):
+            return False
+        return any(_CS_TEST_DIR.search(d) for d in dirs) or any(
+            _CS_TEST_STEM.search(part) for part in name.split(".")[:-1])
     if ext == "sql":
         return "tests" in dirs
     return False
@@ -65,7 +75,7 @@ def _declares_models(file: Path) -> bool:
 
 
 def language_of(path: str, root: Optional[Union[str, "os.PathLike[str]"]] = None) -> Optional[str]:
-    """Return "python", "javascript", "dbt" or None for `path`.
+    """Return "python", "javascript", "csharp", "dbt" or None for `path`.
 
     dbt files (.yml/.yaml/.sql) are recognised by a `dbt_project.yml` in the same
     folder or any folder above it (up to `root`, or the filesystem root for absolute
@@ -73,11 +83,13 @@ def language_of(path: str, root: Optional[Union[str, "os.PathLike[str]"]] = None
     resolved against `root` (default: the current directory); files that do not
     exist on disk are simply not inspected.
     """
-    _, _, ext = _split(path)
+    dirs, _, ext = _split(path)
     if ext == "py":
         return "python"
     if ext in _JS_EXTS:
         return "javascript"
+    if ext == "cs":
+        return None if any(d in _CS_OUTPUT_DIRS for d in dirs) else "csharp"
     if ext not in _DBT_EXTS:
         return None
 
