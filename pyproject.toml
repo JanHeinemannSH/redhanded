@@ -11,7 +11,7 @@ requires-python = ">=3.9"
 dependencies = []
 license = { text = "MIT" }
 authors = [{ name = "Jan Heinemann" }]
-keywords = ["testing", "pytest", "jest", "dbt", "ai-agents", "claude-code", "reward-hacking"]
+keywords = ["testing", "pytest", "jest", "xunit", "csharp", "dbt", "ai-agents", "claude-code", "reward-hacking"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",

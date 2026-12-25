@@ -1,4 +1,4 @@
-"""Rules for weakened checks inside one line of an existing Python or JS/TS test file.
+"""Rules for weakened checks inside one line of an existing Python, JS/TS or C# test file.
 
 - `tolerance-loosened` (block): an assertion line that is the same apart from a looser tolerance:
   `approx(x, abs=0.0001)` to `abs=0.05`, `places=6` to `places=1`, `abs(a - b) < 0.0001` to
@@ -12,7 +12,7 @@
   input) changed too it warns, because changed behaviour legitimately changes expectations.
 
 A removed and an added line are compared only inside the same test (the same enclosing `def` and
-class in Python, the same `it(...)`/`test(...)` title and `describe` blocks in JS/TS; a test moved
+class in Python, the same `it(...)`/`test(...)` title and `describe` blocks in JS/TS, the same method and class in C#; a test moved
 into or out of a class still counts as the same). Comments and whitespace do not count.
 Assertions spread over several lines and parametrize rows are not read.
 """
@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ..model import FileChange, Finding
 from ..testfiles import is_test_file, language_of
+from . import csharp
 
 _NUM = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 _INF = r"(?:math\.inf|float\(\s*['\"]inf(?:inity)?['\"]\s*\)|np\.inf|numpy\.inf|Infinity|Number\.MAX_VALUE|inf)"
@@ -44,11 +45,12 @@ _TOLERANCE_CALLS = {
 }
 # `decimal7` is numpy's `assert_almost_equal(decimal=...)` (default 7); `decimal` is
 # `assert_array_almost_equal` (default 6). Both are shown as `decimal`.
-_DIGITS = {"places", "decimal", "decimal7", "digits"}
+_DIGITS = {"places", "decimal", "decimal7", "digits", "precision"}
 _DIGIT_DEFAULTS = {"places": 7.0, "decimal": 6.0, "decimal7": 7.0, "digits": 2.0}
 # An added tolerance keyword (none before) is judged against this: below it, it is most likely a
 # tightening (adding `atol=1e-9` to `np.allclose`), at or above it a loosening.
 _ADDED_LOOSE = 0.01
+_ADDED_LOOSE_DIGITS = 2  # the same for C#'s `precision`, which has no default (none means exact)
 _ABS_CALL = re.compile(r"(?:\bmath\.fabs|\bMath\.abs|\bfabs|\babs)\s*\(")
 _BOUND_AFTER = re.compile(r"\)?\s*(?:<=?|\.toBeLessThan(?:OrEqual)?\s*\()\s*(" + _VALUE + r")(?![\w.(*/])")
 _BOUND_BEFORE = re.compile(r"(?:^\s*assert\s+|[(,]\s*)(" + _VALUE + r")\s*>=?\s*$")
@@ -83,7 +85,7 @@ _JS_EXPECTED = re.compile(r"^\s*(?:(?:const|let|var)\s+)?((?:expected|want|EXPEC
 _CONFIG_NAMES = re.compile(
     r"(?:^|/)(?:[^/]*\.config\.[^/]+|setup\.py|setup\.cfg|noxfile\.py|tox\.ini|pytest\.ini|pyproject\.toml"
     r"|package\.json|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|\.coveragerc"
-    r"|redhanded\.[^/]+|[^/]*\.(?:md|txt|rst|adoc)|(?:CHANGELOG|CHANGES|HISTORY|LICEN[CS]E|COPYING|AUTHORS)[^/]*"
+    r"|redhanded\.[^/]+|[^/]*\.(?:csproj|props|targets|runsettings|sln|slnx)|[^/]*\.(?:md|txt|rst|adoc)|(?:CHANGELOG|CHANGES|HISTORY|LICEN[CS]E|COPYING|AUTHORS)[^/]*"
     r"|\.gitignore)$|(?:^|/)\.github/"
 )
 # Line comments per file type. A line that starts with one of these is not code. Unknown types
@@ -115,7 +117,7 @@ def _js_norm(text: str) -> str:
     return re.sub(r"\s+", "", _SINGLE_QUOTED.sub(r'"\1"', text)).rstrip(";")
 
 def _code(text: str, language: str) -> str:
-    """The line without its trailing comment (`#` in Python, `//` in JS/TS), strings kept."""
+    """The line without its trailing comment (`#` in Python, `//` in JS/TS and C#), strings kept."""
     quote = None
     i = 0
     while i < len(text):
@@ -130,7 +132,7 @@ def _code(text: str, language: str) -> str:
             quote = ch
         elif language == "python" and ch == "#":
             return text[:i]
-        elif language == "javascript" and text.startswith("//", i):
+        elif language in ("javascript", "csharp") and text.startswith("//", i):
             return text[:i]
         i += 1
     return text
@@ -251,7 +253,8 @@ class _Line:
         self.test = test
         self.code = _code(text, language)
         self.norm = _js_norm(self.code) if language == "javascript" else re.sub(r"\s+", "", self.code)
-        self.asserty = _ASSERTY.search(self.code) is not None
+        self.asserty = (csharp.is_assertion(self.code) if language == "csharp"
+                        else _ASSERTY.search(self.code) is not None)
         self.used = False
 
 
@@ -267,16 +270,22 @@ def _pair_unchanged(removed: List[_Line], added: List[_Line]) -> None:
             old.used = new.used = True
 
 
+def _lines_of(numbered: List[Tuple[int, str]], text: str, language: str) -> List[_Line]:
+    if language == "csharp":
+        return [_Line(n, t, language, csharp.test_at(text, n)) for n, t in numbered]
+    lines = text.splitlines()
+    return [_Line(n, t, language, _enclosing(lines, n, language)) for n, t in numbered]
+
+
 def _test_changes(changes: List[FileChange], root: Path):
     for change in changes:
         if change.status not in ("M", "R") or not is_test_file(change.path):
             continue
         language = language_of(change.path, root=root)
-        if language not in ("python", "javascript"):
+        if language not in ("python", "javascript", "csharp"):
             continue
-        old_lines, new_lines = (change.old_text or "").splitlines(), (change.new_text or "").splitlines()
-        removed = [_Line(n, t, language, _enclosing(old_lines, n, language)) for n, t in change.removed]
-        added = [_Line(n, t, language, _enclosing(new_lines, n, language)) for n, t in change.added]
+        removed = _lines_of(change.removed, change.old_text or "", language)
+        added = _lines_of(change.added, change.new_text or "", language)
         if removed and added:
             _pair_unchanged(removed, added)
             yield change, removed, added
@@ -300,6 +309,11 @@ def _tolerances(line: _Line) -> Tuple[Dict[str, float], str]:
 
     if not line.asserty:
         return found, line.norm
+    if line.language == "csharp":
+        pairs, core = csharp.tolerances(code)
+        for kind, value in pairs:
+            add(kind, value)
+        return found, core
     for match in _KEYWORD.finditer(code):
         call = _call_name(code, match.start())
         if call not in _TOLERANCE_CALLS:
@@ -371,6 +385,8 @@ def _loosened(old: Dict[str, float], new: Dict[str, float]) -> bool:
             before = old.get(key, _DIGIT_DEFAULTS.get(kind))
             after = new.get(key, _DIGIT_DEFAULTS.get(kind))
             if before is not None and after is not None and after < before:
+                return True
+            if kind == "precision" and before is None and after is not None and after <= _ADDED_LOOSE_DIGITS:
                 return True
         elif key in old and key in new:
             if new[key] > old[key]:
@@ -562,6 +578,8 @@ def _js_expectation(code: str) -> Optional[Tuple[str, str, str]]:
 
 def _expectation(line: _Line) -> Optional[Tuple[str, str, str]]:
     try:
+        if line.language == "csharp":
+            return csharp.expectation(line.code)
         return _py_expectation(line.code) if line.language == "python" else _js_expectation(line.code)
     except RecursionError:  # a line nested too deeply for ast: not compared
         return None
@@ -597,7 +615,8 @@ def _tests_with_input_change(lines: List[_Line]) -> List[Optional[str]]:
     return [
         line.test for line in lines
         if not line.used and line.test is not None and line.code.strip() and not line.asserty
-        and not _PY_DEF.match(line.code) and not _JS_TEST.search(line.code) and _expectation(line) is None
+        and not _PY_DEF.match(line.code) and not _JS_TEST.search(line.code)
+        and not (line.language == "csharp" and csharp.is_signature(line.code)) and _expectation(line) is None
     ]
 
 
