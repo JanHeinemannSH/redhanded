@@ -5,17 +5,22 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python: ["3.9", "3.13"]
     steps:
       - uses: actions/checkout@v5
       # uv installs any Python version, also ones the runner image no longer ships (3.9).
       - uses: astral-sh/setup-uv@v6
       - run: git config --global user.email ci@example.com && git config --global user.name ci
-      - run: uv run --no-project --python ${{ matrix.python }} --with pytest python -m pytest -q
+      - run: uv run --no-project --python ${{ matrix.python }} --with pytest --with pytest-xdist python -m pytest -q -n auto
       - run: uv run --no-project --python ${{ matrix.python }} python tools/bench.py

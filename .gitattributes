@@ -1,0 +1,4 @@
+# The same bytes on every system. Git for Windows would otherwise check out CRLF line endings, which
+# break run.sh and change the gallery cases.
+* text=auto eol=lf
+*.png binary
