@@ -2,7 +2,7 @@
 
 All notable changes to redhanded are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.3.1] - unreleased
+## [0.3.1] - 2026-12-25
 
 ### Fixed
 
