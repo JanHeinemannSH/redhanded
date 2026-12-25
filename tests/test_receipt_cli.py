@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -418,7 +419,7 @@ def test_run_py_receipt_hint_names_a_pasteable_accept_config(skip_repo):
     run("baseline")
     edit_config_off(skip_repo)
     out = run("check").stdout
-    assert "run: {} ".format(PYTHON) in out and "run.py accept-config. Agent: do not run it" in out
+    assert "run: {} ".format(PYTHON) in out and "run.py accept-config. Agent: do not run it" in out.replace('"', "")
     command = out.split("run: ", 1)[1].split(" accept-config", 1)[0]
     assert command[len(PYTHON) + 1:].strip("'\"") == RUN_PY.as_posix()
 
@@ -431,7 +432,7 @@ def test_baseline_refuses_dirty_overwrite(monkeypatch, capsys, skip_repo):
     assert code == 0 and saved_baseline(skip_repo) == first
     assert out.startswith("redhanded: baseline kept ({}); working tree has changes since it. ".format(first[:7]))
     assert "Human reviewer: to reset, run: {} ".format(PYTHON) in out
-    assert "run.py baseline --force. Agent: do not run it; report this to the user.\n" in out
+    assert "run.py baseline --force. Agent: do not run it; report this to the user.\n" in out.replace('"', "")
     run_cli(monkeypatch, capsys, skip_repo, "check")
     assert config_findings(skip_repo, "baseline-reset") == []
 
@@ -716,7 +717,7 @@ def test_config_changed_hint_mentions_accept_config(monkeypatch, capsys, skip_re
     found = config_findings(skip_repo)
     message = found[0]["message"]
     assert "Human reviewer: if you approve this change, run: {} ".format(PYTHON) in message
-    assert "run.py accept-config. Agent: do not run it; report this to the user." in message
+    assert "run.py accept-config. Agent: do not run it; report this to the user." in message.replace('"', "")
     assert not found[0]["message"].endswith("..")
     assert "run: redhanded accept-config" not in found[0]["message"]
     assert "--force" not in found[0]["message"]
@@ -1090,9 +1091,8 @@ def test_skipped_test_file_finding_can_be_allowed_in_the_config(monkeypatch, cap
     assert code == 0 and "1 allowed" in out
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names are Unicode")
 def test_non_utf8_path_is_checked_and_printable(monkeypatch, capsys, make_repo):
-    import os
-
     repo = make_repo({"a.py": "x = 1\n"})
     os.makedirs(str(repo / "tests"))
     with open(os.path.join(os.fsencode(str(repo)), b"tests/test_pric\xe4ng.py"), "wb") as handle:

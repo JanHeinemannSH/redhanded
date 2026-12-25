@@ -276,7 +276,7 @@ def test_deleted_large_file_skipped(make_repo):
 
 def test_file_of_exactly_one_mb_is_not_skipped(make_repo):
     repo = make_repo({"a.py": "x = 1\n"})
-    (repo / "edge.txt").write_text("a" * (1_048_576 - 1) + "\n", encoding="utf-8")
+    (repo / "edge.txt").write_bytes(b"a" * (1_048_576 - 1) + b"\n")
     c = collect_changes(repo, "HEAD")[0]
     assert c.skipped_reason is None
     assert len(c.added) == 1
@@ -630,6 +630,7 @@ def test_binary_attribute_still_detects_nul_bytes(make_repo):
     assert changes["tests/test_a.py"].skipped_reason == "binary file"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names are Unicode")
 def test_non_utf8_paths_survive_a_round_trip(make_repo):
     repo = make_repo({"a.py": "x = 1\n"})
     raw = b"tests/test_pric\xe4ng.py"
@@ -960,7 +961,7 @@ def test_minimal_check_stat_cannot_hide_a_same_size_edit(make_repo):
     git(repo, "config", "core.trustctime", "false")
     time.sleep(1.1)  # git compares whole seconds: the edit must not share the second the index recorded
     body = "def test_a():\n    assert 1 == 1\n"
-    path.write_text("def test_a():\n    pass".ljust(len(body) - 1, " ") + "\n")  # same size, no assert
+    path.write_bytes(("def test_a():\n    pass".ljust(len(body) - 1, " ") + "\n").encode())  # same size, no assert
     assert path.stat().st_size == len(body)
     os.utime(str(path), (1577836800, 1577836800))
     assert git(repo, "status", "--short").strip() == ""  # the premise
