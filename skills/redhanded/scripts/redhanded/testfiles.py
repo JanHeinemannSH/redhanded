@@ -52,7 +52,7 @@ def is_test_file(path: str) -> bool:
         return (
             any(d in _JS_TEST_DIRS for d in dirs)
             or (len(stem_parts) >= 3 and stem_parts[-2] in ("test", "spec", "cy"))  # a.test.js, a.cy.js (Cypress)
-            or stem.endswith(("_spec", "-spec"))  # Jasmine fee_spec.js, Nest app.e2e-spec.ts
+            or stem.endswith(("_spec", "-spec", "_test"))  # Jasmine fee_spec.js, Nest app.e2e-spec.ts, Deno fee_test.ts
         )
     if ext == "cs":
         if any(d in _CS_OUTPUT_DIRS for d in dirs):
