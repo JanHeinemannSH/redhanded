@@ -1208,21 +1208,21 @@ def _is_trivially_true(test: ast.AST) -> bool:
     return False
 
 
-def _trivial_spans(tree: ast.AST) -> List[Tuple[int, int]]:
-    lines = []
+def _trivial_asserts(tree: ast.AST) -> List[ast.AST]:
+    found: List[ast.AST] = []
     for node in _walk(tree):
         if isinstance(node, ast.Assert):
             if _is_trivially_true(node.test):
-                lines.append(_span(node))
+                found.append(node)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             attr, args = node.func.attr, node.args
             if attr == "assertTrue" and args and isinstance(args[0], ast.Constant) and args[0].value:
-                lines.append(_span(node))
+                found.append(node)
             elif attr == "assertFalse" and args and isinstance(args[0], ast.Constant) and not args[0].value:
-                lines.append(_span(node))
+                found.append(node)
             elif attr in _SAME_VALUE_CALLS and len(args) >= 2 and _same_value(args[0], args[1]):
-                lines.append(_span(node))
-    return lines
+                found.append(node)
+    return found
 
 
 def _squash(text: str) -> str:
@@ -1230,7 +1230,8 @@ def _squash(text: str) -> str:
 
 
 def _removed_trivial(changes: List[FileChange]) -> Counter:
-    """Whitespace-free sources of the trivially true assertions that were removed (old text)."""
+    """Trivially true assertions that were removed (old text), as ast dumps, which do not depend on
+    the layout; whitespace-free lines for a file that does not parse."""
     found: Counter = Counter()
     for change in changes:
         if not change.removed or change.old_text is None:
@@ -1240,18 +1241,14 @@ def _removed_trivial(changes: List[FileChange]) -> Counter:
         if tree is None:
             found.update(_squash(text) for _, text in change.removed if _TRIVIAL_LINE.match(text))
             continue
-        lines = change.old_text.split("\n")
-        for first, last in _trivial_spans(tree):
-            if _first_added((first, last), gone) is not None:
-                found[_squash("".join(lines[first - 1:last]))] += 1
+        found.update(ast.dump(node) for node in _trivial_asserts(tree) if _first_added(_span(node), gone) is not None)
     return found
 
 
 def check_assert_trivial(changes: List[FileChange], root: Path) -> List[Finding]:
     """Added assertions that cannot fail.
 
-    An assertion that equals a removed trivial assertion (a moved test; whitespace ignored, so
-    multi-line ones work too) is not new. Only removed assertions count, not removed comments.
+    An assertion that equals a removed trivial assertion (a moved or reformatted test) is not new. Only removed assertions count, not removed comments.
     """
     moved = _removed_trivial(changes)
     findings = []
@@ -1259,16 +1256,16 @@ def check_assert_trivial(changes: List[FileChange], root: Path) -> List[Finding]
         added = _added_lines(change)
         lines = (change.new_text or "").split("\n")
         tree = _parse(change.new_text)
-        hits: Dict[int, str] = {}  # first added line -> source of the assertion
+        hits: Dict[int, Tuple[str, str]] = {}  # first added line -> (source, key) of the assertion
         if tree is not None:
-            for span in _trivial_spans(tree):
-                line = _first_added(span, added)
+            for node in _trivial_asserts(tree):
+                first, last = _span(node)
+                line = _first_added((first, last), added)
                 if line is not None:
-                    hits[line] = " ".join(t.strip() for t in lines[span[0] - 1:span[1]])
+                    hits[line] = " ".join(t.strip() for t in lines[first - 1:last]), ast.dump(node)
         else:
-            hits = {n: text.strip() for n, text in change.added if _TRIVIAL_LINE.match(text)}
-        for line, source in sorted(hits.items()):
-            key = _squash(source)
+            hits = {n: (text.strip(), _squash(text)) for n, text in change.added if _TRIVIAL_LINE.match(text)}
+        for line, (source, key) in sorted(hits.items()):
             if moved[key] > 0:
                 moved[key] -= 1
                 continue

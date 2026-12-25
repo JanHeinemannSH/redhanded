@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
+from ..git import worktree_files
 from ..model import FileChange, Finding
 from ..testfiles import is_test_file, language_of
 from . import ci, collection, csharp, dotnet, javascript, python
@@ -266,6 +267,8 @@ def _ini_entries(text: str, toml: bool) -> Iterator[Tuple[Optional[str], str, Li
 
 def _entry_items(toml: bool, key: str, parts: List[Tuple[int, str]]) -> Dict[str, int]:
     items: Dict[str, int] = {}
+    if key == "markers":
+        return items  # descriptions, often with a hint such as (deselect with '-m "not slow"')
     texts = [_toml_text(t) if toml else t for _, t in parts]
     joined = " ".join(texts)
 
@@ -573,6 +576,54 @@ def _script_findings(change: FileChange) -> List[Finding]:
     return findings
 
 
+def _glob_regex(pattern: str) -> Optional["re.Pattern[str]"]:
+    """The paths a glob from a Vitest `exclude` list matches (a folder matches all that is in it).
+    None for syntax that is not read here: `!(a)`, `[ab]`, `{a..b}`, nested braces."""
+    pattern = pattern[2:] if pattern.startswith("./") else pattern
+    if not pattern or re.search(r"[\[\]()!+@|\\$]|\.\.|\{[^}]*\{", pattern):
+        return None
+    parts, depth = [], 0
+    for token in re.findall(r"\*\*/|\*+|.", pattern):
+        if token == "**/":
+            parts.append("(?:.*/)?")
+        elif token.startswith("*"):
+            parts.append("[^/]*" if token == "*" else ".*")
+        elif token == "?":
+            parts.append("[^/]")
+        elif token == "{":
+            depth += 1
+            parts.append("(?:")
+        elif token == "}" and depth:
+            depth -= 1
+            parts.append(")")
+        elif token == "," and depth:
+            parts.append("|")
+        else:
+            parts.append(re.escape(token))
+    return None if depth else re.compile("(?:.*/)?" + "".join(parts) + "(?:/.*)?")
+
+
+def _hides_only_new_tests(change: FileChange, item: str, changes: List[FileChange], root: Path) -> bool:
+    """Does this new entry of a Vitest `exclude` list match test files that the same change adds,
+    and nothing that was there before (no old file, no test that came from an old file)?
+
+    That is how a project keeps its first Playwright tests out of the unit test run.
+    """
+    key, _, pattern = item.partition(": ")
+    if key != "exclude" or not _basename(change.path).startswith("vitest.config."):
+        return False
+    regex = _glob_regex(pattern)
+    if regex is None:
+        return False
+    added = {c.path: c for c in changes if c.status == "A"}
+    old = [path for path in worktree_files(root) if path not in added]
+    old += [path for c in changes for path in (c.old_path, c.path if c.status != "A" else None) if path]
+    if any(regex.fullmatch(path) for path in old):
+        return False
+    hidden = [c for path, c in added.items() if regex.fullmatch(path) and is_test_file(path)]
+    return bool(hidden) and not any(javascript.holds_old_test(c, changes, root) for c in hidden)
+
+
 def _exclusion_items(name: str, text: str) -> Dict[str, int]:
     """Items that exclude tests or coverage from a run, each with its first line number."""
     if _is_js_config(name):
@@ -667,7 +718,15 @@ def check_test_config_weakened(changes: List[FileChange], root: Path) -> List[Fi
         for change in group:
             added = _exclusion_items(_basename(change.path), change.new_text or "")
             for item, line in sorted(added.items(), key=lambda pair: pair[1]):
-                if item not in known:
+                if item in known:
+                    continue
+                if _hides_only_new_tests(change, item, changes, root):
+                    findings.append(Finding(
+                        "test-config-weakened", "warn", change.path, line,
+                        "{} adds '{}', which excludes only tests that are new in this change. Check that "
+                        "another command runs them.".format(change.path, item),
+                    ))
+                else:
                     findings.append(Finding(
                         "test-config-weakened", "block", change.path, line,
                         "{} adds '{}', which can exclude tests or coverage from the run.".format(

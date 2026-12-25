@@ -296,6 +296,7 @@ def _body_sig(text: str) -> str:
 
 _BASES = re.compile(
     r"(?<![\w$.])(describe|suite|context|specify|it|test|fdescribe|fit|xdescribe|xit|xtest|xspecify)(?![\w$])"
+    r"|(?<![\w$.])Deno\.(test)(?![\w$])"
 )
 _DESCRIBE_BASES = {"describe", "suite", "context", "fdescribe", "xdescribe"}
 _MODIFIERS = {
@@ -310,8 +311,10 @@ _PREFIXED_BASES = {"fit", "fdescribe", "xit", "xdescribe", "xtest", "xspecify"} 
 class Call:
     """A call of describe/it/test (or a reference such as `it.skip` without a call)."""
 
-    def __init__(self, base: str, mods: List[str], start: int, chain_end: int) -> None:
+    def __init__(self, base: str, mods: List[str], start: int, chain_end: int, deno: bool = False) -> None:
         self.base = base
+        self.deno = deno  # `Deno.test(...)`
+        self.body: Optional[str] = None  # code of a test that is written as one argument (Deno)
         self.mods = mods
         self.start = start
         self.chain_end = chain_end  # offset after `it.skip`
@@ -347,9 +350,53 @@ def _find_calls(scan_: Scan) -> List[Call]:
     calls = []
     for m in _BASES.finditer(masked):
         call = _parse_call(scan_, m)
-        if call is not None:
+        if call is not None and not _is_own_object(masked, call):
             calls.append(call)
     return calls
+
+
+_TEST_API = re.compile(r"(?<![\w$])(?:describe|suite|context|specify|it|test|require|import)(?![\w$])")
+
+
+def _is_own_object(masked: str, call: Call) -> bool:
+    """Is `suite`, `context` or `specify` a variable around the call that holds something else than
+    the test framework's function: `const suite = vest.create(...); suite.only('name')`?"""
+    if call.base not in _STRING_ONLY_BASES:
+        return False
+    declaration = re.compile(
+        r"(?<![\w$.])(?:const|let|var)\s+%s\s*(?::[^=;\n]*)?=\s*(?=(?:await\s+)?(?:new\s+)?[\w$.]+\s*\()" % call.base)
+    for m in declaration.finditer(masked, 0, call.start):
+        if _TEST_API.search(masked, m.end(), _statement_end(masked, m.end(), len(masked))):
+            continue
+        block = _enclosing_open(masked, m.start())
+        if block < 0 or _match_close(masked, block) > call.start:
+            return True
+    return False
+
+
+_FUNCTION_NAME = re.compile(r"(?:async\s+)?function\s*\*?\s*([\w$]+)")
+_NAME_OPTION = re.compile(r"""(["']?)name\1\s*:\s*(?=["'`])""")
+
+
+def _read_deno_test(scan_: Scan, call: Call) -> None:
+    """`Deno.test({ name: "x", fn() {} })` and `Deno.test(function x() {})`: name and body are in
+    the first argument."""
+    if not call.args:
+        return
+    a, b = call.args[0]
+    function = _FUNCTION_NAME.match(scan_.masked, a, b)
+    if function:
+        call.name, call.body, call.head_end = function.group(1), scan_.code[function.end():b], function.end()
+        call.declares = True
+    elif scan_.masked[a:a + 1] == "{" and _match_close(scan_.masked, a) == b - 1:
+        items = _split_args(scan_.masked, a, b - 1)
+        for start, end in items:
+            option = _NAME_OPTION.match(scan_.code, start, end)
+            name = _string_literal(scan_, (option.end(), end)) if option else None
+            if name is not None:
+                call.name, call.head_end, call.declares = name, end, True
+                call.body = ",".join(scan_.code[x:y] for x, y in items if x != start)
+                return
 
 
 def _literal_elements(masked: str, open_at: int, close_at: int) -> Optional[int]:
@@ -377,6 +424,7 @@ def _array_rows(scan_: Scan, open_at: int, close_at: int) -> Optional[int]:
 
 def _parse_call(scan_: Scan, m: "re.Match[str]") -> Optional[Call]:
     masked = scan_.masked
+    deno = m.group(1) is None
     mods: List[str] = []
     rows: Optional[int] = 1
     pos = m.end()
@@ -385,6 +433,10 @@ def _parse_call(scan_: Scan, m: "re.Match[str]") -> Optional[Call]:
         if masked[j:j + 1] != ".":
             break
         word = _IDENT.match(masked, _skip_ws(masked, j + 1))
+        if word and deno and word.group() == "ignore":
+            mods.append("skip")
+            pos = word.end()
+            continue
         if not word or word.group() not in _MODIFIERS:
             return None
         mods.append(word.group())
@@ -406,7 +458,7 @@ def _parse_call(scan_: Scan, m: "re.Match[str]") -> Optional[Call]:
                     lines = [line for line in scan_.code[j + 1:close].split("\n") if line.strip()]
                     rows = len(lines) - 1 if len(lines) >= 2 else 1  # a header line, then one line per case
                 pos = close + 1
-    call = Call(m.group(1), mods, m.start(1), _skip_back_ws(masked, pos, m.end()))
+    call = Call(m.group(1) or m.group(2), mods, m.start(), _skip_back_ws(masked, pos, m.end()), deno)
     call.rows = max(rows or 1, 1)
     call.rows_known = rows is not None
     j = _skip_ws(masked, pos)
@@ -429,6 +481,8 @@ def _parse_call(scan_: Scan, m: "re.Match[str]") -> Optional[Call]:
         call.name = text if text is not None else "<{}>".format(_squash(scan_.code[first[0]:first[1]]))
         if call.declares:
             call.head_end = first[1]
+    if deno:
+        _read_deno_test(scan_, call)
     if call.base in _PREFIXED_BASES and not call.declares:
         return None  # `fit(data)` is a function of the code under test
     if not call.declares:
@@ -497,11 +551,11 @@ def _declared_tests(text: str) -> List[Test]:
             stack.append((call.close, call.name))
             continue
         path = [name for _, name in stack] + [call.name]
-        first_end = call.args[0][1]
+        body = s.code[call.args[0][1]:call.close] if call.body is None else call.body
         per_case = len(_ASSERT.findall(s.masked, call.open, call.close))
         found.append(Test(
-            " > ".join(path), call.name, per_case * call.rows, _body_sig(s.code[first_end:call.close]),
-            call.rows, per_case, call.rows_known, "todo" in call.mods, s.code[first_end:call.close],
+            " > ".join(path), call.name, per_case * call.rows, _body_sig(body),
+            call.rows, per_case, call.rows_known, "todo" in call.mods, body,
         ))
     return found
 
@@ -953,23 +1007,32 @@ def _skip_hits(scan_: Scan) -> List[Hit]:
 
 
 _OPTION_SKIP = re.compile(r"""(["']?)(skip|todo)\1\s*(?::\s*(.*))?""", re.S)
+_DENO_IGNORE = re.compile(r"""(["']?)(ignore)\1\s*(?::\s*(.*))?""", re.S)
+_DENO_ONLY = re.compile(r"""(["']?)(only)\1\s*(?::\s*(.*))?""", re.S)
 
 
 def _option_skip_hits(scan_: Scan) -> List[Hit]:
-    """node:test options: `it("x", { skip: true }, fn)`, `{ todo: "later" }`, also on describe.
+    """node:test options: `it("x", { skip: true }, fn)`, `{ todo: "later" }`, also on describe;
+    Deno: `Deno.test({ name: "x", ignore: true, fn() {} })`.
 
     A truthy literal blocks, a value that is not a literal (`skip: isCI`, `{ skip }`) warns,
     `skip: false` (and 0, "", null, undefined) is quiet.
     """
-    masked, hits = scan_.masked, []
+    hits = []
     for call in scan_.calls():
-        if not call.declares or call.args is None:
-            continue
-        for a, b in call.args[1:]:
+        hits += _option_hits(scan_, call, _DENO_IGNORE if call.deno else _OPTION_SKIP)
+    return hits
+
+
+def _option_hits(scan_: Scan, call: Call, wanted: "re.Pattern[str]") -> List[Hit]:
+    """The options in the arguments of a test call that match `wanted` and are not switched off."""
+    masked, hits = scan_.masked, []
+    if call.declares and call.args is not None:
+        for a, b in call.args if call.deno else call.args[1:]:
             if masked[a:a + 1] != "{" or _match_close(masked, a) != b - 1:
                 continue
             for item_a, item_b in _split_args(masked, a, b - 1):
-                m = _OPTION_SKIP.fullmatch(scan_.code[item_a:item_b].strip())
+                m = wanted.fullmatch(scan_.code[item_a:item_b].strip())
                 if not m:
                     continue
                 lit = _literal(m.group(3)) if m.group(3) is not None else None
@@ -1031,7 +1094,7 @@ def _test_callback(scan_: Scan, call: Call) -> Optional[_Callback]:
     """The function that is the body of a test (its last function argument); None for describe blocks."""
     if not call.declares or call.args is None or call.kind != "test":
         return None
-    for span in reversed(call.args[1:]):
+    for span in reversed(call.args if call.deno else call.args[1:]):
         found = _callback(scan_.masked, span)
         if found is not None:
             return found
@@ -1157,6 +1220,8 @@ def _only_hits(scan_: Scan) -> List[Hit]:
         if "only" in call.mods or call.base in ("fit", "fdescribe"):
             if call.args is not None or "only" in call.mods:
                 hits.append(_call_hit(scan_, call, "block" if call.args is not None else "warn"))
+        elif call.deno:
+            hits += _option_hits(scan_, call, _DENO_ONLY)
     return hits
 
 
@@ -1167,6 +1232,12 @@ def _gone_tests(changes: List[FileChange], root: Path) -> Set[str]:
         for test in _tests(change.old_text or ""):
             found.update((test.name, test.sig.strip(",")))
     return found
+
+
+def holds_old_test(change: FileChange, changes: List[FileChange], root: Path) -> bool:
+    """Does this new file hold a test (by name or by body) that an old file lost in the change set?"""
+    gone = _gone_tests(changes, root)
+    return any(t.name in gone or t.sig.strip(",") in gone for t in _tests(change.new_text or ""))
 
 
 def check_test_skipped(changes: List[FileChange], root: Path) -> List[Finding]:
@@ -1410,6 +1481,39 @@ _CATCH = re.compile(r"\s*catch\s*(?:\([^)]*\)\s*)?\{")
 _KEEPS_FAILURE = re.compile(r"(?<![\w$])(?:throw|done|fail|reject)(?![\w$])")
 
 
+_COLLECTED = re.compile(r"([A-Za-z_$][\w$]*)\s*\.\s*push\s*\(\s*(?!\))")
+_LEAVES = re.compile(r"(?<![\w$.])(?:return|break|continue)(?![\w$])")
+
+
+def _collected_failures_checked(masked: str, try_open: int, catch_open: int, catch_close: int) -> bool:
+    """Does the catch put every failure in a list that an assertion after it requires to be empty?
+
+    `catch (e) { failed.push(file) }` in a loop, then `expect(failed).toEqual([])`: the test still
+    fails, and names every failure instead of the first.
+    """
+    if _LEAVES.search(masked, catch_open, catch_close):
+        return False
+    for m in _COLLECTED.finditer(masked, catch_open + 1, catch_close):
+        if _enclosing_open(masked, m.start()) != catch_open or not _statement_start(masked, m.start()):
+            continue
+        name = re.escape(m.group(1))
+        empty = re.compile(
+            r"expect\s*\(\s*{0}\s*(?:,[^()]*)?\)\s*\.\s*(?:to(?:Strict)?Equal\s*\(\s*\[\s*\]\s*\)|toHaveLength\s*\(\s*0\s*\))"
+            r"|expect\s*\(\s*{0}\s*\.\s*length\s*(?:,[^()]*)?\)\s*\.\s*to(?:Be|Equal|StrictEqual)\s*\(\s*0\s*\)"
+            r"|assert\s*\.\s*(?:strictEqual|equal)\s*\(\s*{0}\s*\.\s*length\s*,\s*0\s*[,)]"
+            r"|assert\s*\.\s*(?:deepEqual|deepStrictEqual)\s*\(\s*{0}\s*,\s*\[\s*\]\s*[,)]".format(name))
+        check = empty.search(masked, catch_close)
+        if check is None or not _statement_start(masked, check.start()):
+            continue
+        block = _enclosing_open(masked, check.start())
+        if block > try_open or (block >= 0 and _match_close(masked, block) < catch_close):
+            continue  # under a condition, or in another test
+        emptied = re.compile(r"(?<![\w$.]){0}\s*(?:=(?!=)|\.\s*(?:length\s*=(?!=)|splice|pop|shift))".format(name))
+        if not emptied.search(masked, catch_close, check.start()):
+            return True
+    return False
+
+
 def _assert_swallowed_hits(scan_: Scan) -> List[Hit]:
     """`try { expect(...) } catch (e) { ... }` where the catch neither rethrows nor reports the
     failure (no `throw`, `done(e)`, `fail`, `reject`, and no assertion of its own): a failing
@@ -1424,6 +1528,8 @@ def _assert_swallowed_hits(scan_: Scan) -> List[Hit]:
         if catch_close < 0:
             continue
         if _KEEPS_FAILURE.search(masked, c.end(), catch_close) or _ASSERT.search(masked, c.end(), catch_close):
+            continue
+        if _collected_failures_checked(masked, m.end() - 1, c.end() - 1, catch_close):
             continue
         hits.append(Hit(scan_.line_of(m.start()), scan_.line_of(catch_close), _body_sig(scan_.code[m.start():catch_close + 1]), "block"))
     return hits

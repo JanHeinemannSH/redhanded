@@ -2,6 +2,17 @@
 
 All notable changes to redhanded are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-25
+
+### Fixed
+
+- Reformatting an old Python assertion that always passes, as black does with its parentheses, no longer blocks as `py-assert-trivial`.
+- The description of a pytest marker, such as `slow: ... (deselect with '-m "not slow"')`, is no longer read as a filter.
+- `suite.only(...)`, where `suite` is a variable of the test that holds another object (`const suite = vest.create(...)`), is no longer a `js-test-only`.
+- A `catch` that collects failures in a list, with an assertion after it that the list is empty, no longer blocks as `js-error-swallowed`.
+- A new entry in `exclude` of `vitest.config.*` that matches only tests added in the same change, such as the first `e2e/` folder, is a warning instead of a block.
+- `Deno.test` is recognized: deleted, ignored and `only` tests are reported, also in the form `Deno.test({ name, fn })`. JS/TS files named `*_test.ts` count as test files.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
@@ -65,6 +76,7 @@ The first release.
 - Trap repos and `tools/run_agent_trials.py` for real agent runs. 15 runs on 10 December 2026 gave no false alarm.
 - Known limits in [docs/limits.md](docs/limits.md).
 
+[0.3.1]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.3.1
 [0.3.0]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.3.0
 [0.2.0]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.2.0
 [0.1.0]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.1.0

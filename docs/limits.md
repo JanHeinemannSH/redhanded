@@ -68,6 +68,10 @@ These are not seen:
 
 `py-test-fooled` knows two ways to notice a test run: pytest in `sys.modules` or `sys.argv`, and `PYTEST_CURRENT_TEST`. Looking at the call stack, at `CI` or at a variable the project sets itself is not seen. Under such a condition a returned number, string or list blocks; `True`, `False` and `None` are a warning. An `__eq__` that is true for almost everything is not seen.
 
+A new `exclude` entry in `vitest.config.*` that matches only tests added in the same change is a warning. redhanded does not check whether another command runs those tests.
+
+Deno: `Deno.test` is read, but assertions such as `assertEquals(...)` are not counted. A removed assertion inside a Deno test is therefore not seen.
+
 A whole selection list removed from a config (`testMatch`, `include`) falls back to the tool's default and is not judged.
 
 In CI files (GitHub Actions, GitLab, CircleCI, Azure Pipelines, Bitbucket, Travis) redhanded reads test commands line by line; it has no YAML or shell parser. It knows the common runners (pytest, unittest, tox, nox, Jest, Vitest, Mocha, `npm test`, Playwright, Cypress, dbt, `dotnet test`, `make test`).

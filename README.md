@@ -188,7 +188,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: JanHeinemannSH/redhanded@v0.3.0
+      - uses: JanHeinemannSH/redhanded@v0.3.1
 ```
 
 It compares the pull request with its target branch, marks each finding on its line, puts the receipt into the job summary and fails on a blocking finding. It needs no token and also works for pull requests from forks. Inputs:
