@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Se
 from ..git import read_regular_file, worktree_files
 from ..model import FileChange, Finding
 from ..testfiles import is_test_file, language_of
+from .replaced import Body, finding as replaced_finding, replacements, severity
 
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -529,10 +530,16 @@ class _Renames:
         return all(same(getattr(old, f), getattr(new, f)) for f in ("args", "decorator_list", "body"))
 
 
-def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChange, str, bool]]:
-    """(change, qualified test name, absorbed) of test functions that left a test file and
-    arrived nowhere. `absorbed`: a case that a parametrized test gained stands in for it (tests
-    consolidated into `pytest.mark.parametrize`); it is not reported as deleted.
+class _Lost(NamedTuple):
+    change: FileChange
+    key: str  # qualified test name
+    absorbed: bool  # a case that a parametrized test gained stands in for it
+    new_key: str = ""  # the test that replaces it: renamed and adapted, see `replaced.py`
+
+
+def _deleted_tests(changes: List[FileChange], root: Path) -> List[_Lost]:
+    """Test functions that left a test file and arrived nowhere. An `absorbed` one (tests
+    consolidated into `pytest.mark.parametrize`) is not reported as deleted.
 
     A test is still there if its file still has it, if another changed test file gained a test of
     that qualified name (a move; counted by occurrences), or if a newly added test has the same
@@ -580,6 +587,7 @@ def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChan
                 bare_deficit[name] -= remaining
                 missing.append((change, key))
     renames = _Renames(changes, root) if missing else None
+    twins: List[Any] = []
     if renames is not None and renames.gone and renames.arrived:
         fresh = [n for tests in arrived.values() for arrival in tests.values() for n in arrival.fresh if n is not None]
         candidates_left, missing = missing, []
@@ -590,12 +598,38 @@ def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChan
                 missing.append((change, key))
             else:
                 fresh = [n for n in fresh if n is not twin]  # one new test replaces one old one
+                twins.append(twin)
     pool = _row_pool(changes, root).size if missing else 0
     result = []
     for change, key in missing:
-        result.append((change, key, pool > 0))
+        result.append(_Lost(change, key, pool > 0))
         pool -= 1
+    return _with_replacements(result, twins)
+
+
+def _with_replacements(lost: List[_Lost], taken: List[Any]) -> List[_Lost]:
+    """`lost` with the `new_key` of the tests that were renamed and adapted. The new tests in
+    `taken` and those with the body of an old test already stand in for another one."""
+    result = list(lost)
+    for change in {id(item.change): item.change for item in lost if not item.absorbed}.values():
+        old = _def_map(change.old_text or "", _parse(change.old_text), True)
+        new = _def_map(change.new_text or "", _parse(change.new_text), True)
+        old_bodies = {_body_signature(n) for nodes in old.values() for n in nodes if n is not None}
+        fresh = [
+            _replaced_body(key, node) for key, arrival in _arrived(change, True).items() for node in arrival.fresh
+            if node is not None and not any(node is n for n in taken) and _body_signature(node) not in old_bodies
+        ]
+        at = [i for i, item in enumerate(result)
+              if item.change is change and not item.absorbed and old[item.key][-1] is not None]
+        found = replacements(change, "python", [_replaced_body(result[i].key, old[result[i].key][-1]) for i in at],
+                             fresh, [key for key, nodes in new.items() for _ in nodes])
+        for position, new_key in found.items():
+            result[at[position]] = result[at[position]]._replace(new_key=new_key)
     return result
+
+
+def _replaced_body(key: str, node: Any) -> Body:
+    return Body(key, "\n".join(ast.unparse(statement) for statement in node.body), _count_asserts(node))
 
 
 def holds_tests(text: str) -> bool:
@@ -613,12 +647,16 @@ def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
     `pytest.mark.parametrize` cases (as many as the parametrized tests gained, with literal rows).
     An added `del test_x` at module or class level (the function stays defined, but nothing is
     collected) is reported too, unless it deletes a base class that another class inherits from.
+    A test that was renamed and adapted is reported as replaced (see `replaced.py`).
     """
+    lost = [item for item in _deleted_tests(changes, root) if not item.absorbed]
+    level = severity(changes) if any(item.new_key for item in lost) else "block"
     findings = [
-        Finding("py-test-deleted", "block", change.path, None,
+        replaced_finding("py-test-deleted", level, item.change.path, item.key, item.new_key) if item.new_key else
+        Finding("py-test-deleted", "block", item.change.path, None,
                 "Test {} was removed from {} and was not added to another test file.".format(
-                    name, change.path))
-        for change, name, absorbed in _deleted_tests(changes, root) if not absorbed
+                    item.key, item.change.path))
+        for item in lost
     ]
     for change, line, name in _added_statements(changes, root, _test_dels):
         findings.append(Finding(
@@ -1044,9 +1082,9 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
     test) is reported with its line, although the count is unchanged.
     """
     test_changes = _python_test_changes(changes, root)
-    cache: List[List[Tuple[FileChange, str, bool]]] = []
+    cache: List[List[_Lost]] = []
 
-    def deleted() -> List[Tuple[FileChange, str, bool]]:
+    def deleted() -> List[_Lost]:
         if not cache:
             cache.append(_deleted_tests(changes, root))
         return cache[0]
@@ -1078,8 +1116,8 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                 old_defs = _def_map(change.old_text, old_tree, False)
                 new_defs = _def_map(change.new_text or "", new_tree, False)
                 old_tests = _def_map(change.old_text, old_tree, True)
-                reported = {key for c, key, absorbed in deleted() if c is change and not absorbed}
-                absorbed_keys = {key for c, key, absorbed in deleted() if c is change and absorbed}
+                reported = {x.key for x in deleted() if x.change is change and not x.absorbed and not x.new_key}
+                absorbed_keys = {x.key for x in deleted() if x.change is change and x.absorbed}
                 case_pool = _row_pool(changes, root) if absorbed_keys else None
                 landed: Dict[str, int] = {}
                 landed_bare: Dict[str, int] = {}  # tests only

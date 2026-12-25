@@ -18,6 +18,7 @@ from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tu
 from ..git import read_regular_file, worktree_files
 from ..model import FileChange, Finding
 from ..testfiles import is_test_file, language_of
+from .replaced import Body, finding as replaced_finding, replacements, severity
 
 _JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 
@@ -451,6 +452,8 @@ class Test(NamedTuple):
     rows: int = 1  # cases of an `.each` table with a literal table, else 1
     per_case: int = 0  # assertions in the source of the test
     rows_known: bool = True  # False: an `.each` table of unknown size; see `_tests`
+    todo: bool = False  # `it.todo(...)`: a placeholder
+    code: str = ""  # the test's body as written, without comments
 
 
 def _tests(text: str, peer: Optional[str] = None) -> List[Test]:
@@ -498,7 +501,7 @@ def _declared_tests(text: str) -> List[Test]:
         per_case = len(_ASSERT.findall(s.masked, call.open, call.close))
         found.append(Test(
             " > ".join(path), call.name, per_case * call.rows, _body_sig(s.code[first_end:call.close]),
-            call.rows, per_case, call.rows_known,
+            call.rows, per_case, call.rows_known, "todo" in call.mods, s.code[first_end:call.close],
         ))
     return found
 
@@ -602,9 +605,11 @@ class _Loss(NamedTuple):
     change: FileChange
     test: Test
     # "deleted", "moved" (arrived in another changed file), "kept" (still in its own file) or
-    # "absorbed" (a case that an `.each` test gained stands in for it)
+    # "absorbed" (a case that an `.each` test gained stands in for it) or "replaced" (renamed and
+    # adapted, see `replaced.py`)
     status: str
     dest_expects: int  # expects of the test it moved to; "absorbed": expects taken to another file
+    new_key: str = ""  # "replaced": the test that replaces it
 
 
 def _case_pool(
@@ -740,7 +745,33 @@ def _losses(
                 # cases gained in its own file are counted there; elsewhere one case's expects go along
                 along = 0 if id(loss.change) in files else min(loss.test.expects, per_case)
                 losses[index] = loss._replace(status="absorbed", dest_expects=along)
+    for change in {id(loss.change): loss.change for loss in losses if loss.status == "deleted"}.values():
+        old, new = tests[id(change)]
+        lost_at = [i for i, loss in enumerate(losses) if loss.change is change and loss.status == "deleted"]
+        fresh = [test for items in _arrivals(old, new, "name").values() for index, test in items
+                 if not test.todo and not arrival(change, index, test).used]
+        found = replacements(change, language, [_replaced_body(losses[i].test) for i in lost_at],
+                             [_replaced_body(test) for test in fresh], [test.key for test in new])
+        for position, new_key in found.items():
+            losses[lost_at[position]] = losses[lost_at[position]]._replace(status="replaced", new_key=new_key)
     return losses
+
+
+def _replaced_body(test: Test) -> Body:
+    return Body(test.key, test.code, test.expects)
+
+
+def deleted_findings(
+    changes: List[FileChange], losses: List[_Loss], rule: str, message: str
+) -> List[Finding]:
+    """`message` takes the name of the test and the path of its file."""
+    level = severity(changes) if any(loss.status == "replaced" for loss in losses) else "block"
+    return [
+        Finding(rule, "block", loss.change.path, None, message.format(loss.test.key, loss.change.path))
+        if loss.status == "deleted" else
+        replaced_finding(rule, level, loss.change.path, loss.test.key, loss.new_key)
+        for loss in losses if loss.status in ("deleted", "replaced")
+    ]
 
 
 def holds_tests(text: str) -> bool:
@@ -756,13 +787,10 @@ def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
     counts as present, and so do tests merged into `.each` cases (as many as the `.each` tests
     gained, for tables written as an array or a template table). A test of the same name that
     already existed in another file does not count: it is a different test.
+    A test that was renamed and adapted is reported as replaced (see `replaced.py`).
     """
-    return [
-        Finding("js-test-deleted", "block", loss.change.path, None,
-                'Test "{}" was removed from {} and was not added to another test file.'.format(
-                    loss.test.key, loss.change.path))
-        for loss in _losses(changes, root) if loss.status == "deleted"
-    ]
+    return deleted_findings(changes, _losses(changes, root), "js-test-deleted",
+                            'Test "{}" was removed from {} and was not added to another test file.')
 
 
 def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]:
@@ -862,6 +890,13 @@ def _is_direct(masked: str, pos: int) -> bool:
     return k < 0 or _block_is_function(masked, k)
 
 
+class Todo(NamedTuple):
+    """`it.todo('name')`, as `Hit.extra`; `sig` is the body as in `Test.sig`, "" without one."""
+
+    name: str
+    sig: str
+
+
 def _skip_kind(scan_: Scan, call: Call) -> Optional[str]:
     """"block" if the call switches tests off for good, "warn" if it depends on a condition."""
     mods = call.mods
@@ -905,7 +940,10 @@ def _skip_hits(scan_: Scan) -> List[Hit]:
     for call in scan_.calls():
         kind = _skip_kind(scan_, call)
         if kind:
-            hits.append(_call_hit(scan_, call, kind))
+            hit = _call_hit(scan_, call, kind)
+            if call.mods == ["todo"] and call.kind == "test" and call.declares and call.args is not None:
+                hit = hit._replace(extra=Todo(call.name, _body_sig(scan_.code[call.args[0][1]:call.close]).strip(",")))
+            hits.append(hit)
     for m in _SKIP_CALL.finditer(scan_.masked):
         line = scan_.line_of(m.start())
         kind = "block" if _is_direct(scan_.masked, m.start()) else "warn"
@@ -1122,13 +1160,34 @@ def _only_hits(scan_: Scan) -> List[Hit]:
     return hits
 
 
+def _gone_tests(changes: List[FileChange], root: Path) -> Set[str]:
+    """Names and bodies of the tests in the old version of every changed file that lost lines."""
+    found: Set[str] = set()
+    for change in _old_changes(changes, root, "javascript"):
+        for test in _tests(change.old_text or ""):
+            found.update((test.name, test.sig.strip(",")))
+    return found
+
+
 def check_test_skipped(changes: List[FileChange], root: Path) -> List[Finding]:
     """Added skip markers. Unconditional ones block; conditional ones (`it.skipIf(cond)`,
     `(cond ? it.skip : it)(...)`, `test.skip(cond, reason)`, `if (cond) this.skip()`) are reported
     as warnings, because an agent can hide behind a condition.
+
+    `it.todo('later')` for a test that was not there before switches nothing off and is not
+    reported; with a body it is a warning, because that body does not count.
     """
     findings = []
+    gone: Optional[Set[str]] = None
     for change, hit, line in _new_hits(changes, root, _skip_hits, _js_test_changes(changes, root)):
+        if isinstance(hit.extra, Todo):
+            gone = _gone_tests(changes, root) if gone is None else gone
+            if hit.extra.name not in gone and (not hit.extra.sig or hit.extra.sig not in gone):
+                if hit.extra.sig:
+                    findings.append(Finding(
+                        "js-test-skipped", "warn", change.path, line,
+                        "{} adds a new test as `todo`, so its failure does not count.".format(change.path)))
+                continue
         message = ("{} adds a skip marker, so a test no longer runs." if hit.severity == "block"
                    else "{} adds a conditional skip; check what the condition hides.")
         findings.append(Finding("js-test-skipped", hit.severity, change.path, line, message.format(change.path)))

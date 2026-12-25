@@ -16,6 +16,8 @@ All notable changes to redhanded are listed here. Versions follow [Semantic Vers
 ### Changed
 
 - `check` is faster on large Python files: the syntax tree of a file is walked once instead of once per rule.
+- A test that was renamed and adapted in the same change as the code is now a warning instead of a block as `py-test-deleted`, `js-test-deleted` or `cs-test-deleted`, if the new test checks at least as much. This caused 13 of the 15 false alarms in a run on 200 real pull requests.
+- `it.todo('...')` for a test that was not there before is no longer reported as `js-test-skipped`. A new one with a body is a warning.
 
 ### Fixed
 

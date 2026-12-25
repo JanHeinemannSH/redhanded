@@ -336,8 +336,7 @@ def test_test_added_in_mocha_test_folder_ok(make_repo):
     "xit('b', () => { expect(2).toBe(2); });",
     "xdescribe('b', () => { it('c', () => { expect(2).toBe(2); }); });",
     "xtest('b', () => { expect(2).toBe(2); });",
-    "test.todo('b');",
-    "it.todo('b');",
+    "describe.todo('b', () => { it('c', () => { expect(2).toBe(2); }); });",
     "it.skip.each([[1]])('b %i', (a) => { expect(a).toBe(1); });",
     "test.describe.skip('b', () => { test('c', () => { expect(2).toBe(2); }); });",
 ])
