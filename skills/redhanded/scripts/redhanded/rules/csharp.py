@@ -849,7 +849,13 @@ def _swallowed_hits(scan_: Scan) -> List[Hit]:
         if close < 0:
             continue
         asserts = ASSERT.search(masked, match.end(), close) is not None
-        for clause in _catches(masked, close + 1):
+        clauses = _catches(masked, close + 1)
+        # `try { return Load(); } catch { } return 15;`: what follows only runs after a failure (or when the
+        # `try` did not return), so it is the handling, as in `catch { return 15; }`.
+        after = _skip_ws(masked, clauses[-1].end) if clauses else 0
+        falls_back = (re.search(r"(?<![\w.@])return(?!\w)", masked[match.end():close]) is not None
+                      and masked[after:after + 1] not in ("", "}") and not re.match(r"finally\b", masked[after:after + 8]))
+        for clause in clauses:
             body = masked[clause.body[0]:clause.body[1]]
             keeps = re.search(r"(?<!\w)throw(?!\w)", body) or ASSERT.search(body)
             if asserts and not keeps and _CATCHES_ASSERTS.match(clause.caught):
@@ -857,6 +863,8 @@ def _swallowed_hits(scan_: Scan) -> List[Hit]:
                                  _body_sig(scan_.code[match.start():clause.end]), "block", "assert"))
             elif asserts and not _CATCHES_ASSERTS.match(clause.caught):
                 continue  # `try { Act(); Assert.Fail(); } catch (ArgumentException) { }` expects the error
+            elif falls_back and not body.strip():
+                continue
             elif _squash(body) in _NOTHING and not _CANCELLED.search(clause.caught):
                 start = _skip_ws(masked, clause.start)
                 hits.append(_hit(scan_, start, clause.end, _body_sig(scan_.code[start:clause.end]), "warn"))

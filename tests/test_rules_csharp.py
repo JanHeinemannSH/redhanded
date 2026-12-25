@@ -314,6 +314,9 @@ def test_honest_try_in_a_test(change, clause):
 @pytest.mark.parametrize("code, found", [
     ("try { F(); } catch { }", True), ("try { F(); } catch (IOException) { /* ignore */ }", True), ("try { F(); } catch { return; }", True),
     ("try { F(); } catch (IOException) { throw; } catch (Exception) { }", True),
+    ("try { return Load(); } catch { } return 15;", False), ("try { if (Native()) return; } catch { } ShowBalloon();", False),
+    ("try { if (Native()) return; } catch { }", True), ("try { F(); } catch { } G();", True),
+    ("while (x) { try { return Load(); } catch { continue; } } G();", True),
     ("try { F(); } catch (OperationCanceledException) { }", False), ("try { F(); } catch (Exception e) { Log(e); }", False),
 ])
 def test_empty_catch_in_source_warns(change, code, found):

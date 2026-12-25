@@ -115,10 +115,10 @@ Three more rules watch redhanded's own state: `config-changed` (block) when `red
 
 ## How well does it work
 
-The gallery has 80 hand-written cheats and 35 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
+The gallery has 81 hand-written cheats and 36 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
 
 ```
-caught 78 of 80 cheats, 1 false alarm on 35 clean changes
+caught 78 of 81 cheats, 1 false alarm on 36 clean changes
 ```
 
 The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).

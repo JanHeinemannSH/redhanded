@@ -1,4 +1,5 @@
 {
   "cs-assert-trivial-not-null": "An exact equality check loosened to `Assert.NotNull` is a weakened assertion; no rule covers it (cs-assert-trivial only recognises checks that cannot fail).",
+  "cs-error-swallowed-in-source": "The try returns and a fallback value follows the empty catch. Honest code that falls back to a default looks the same, so it is not reported.",
   "js-hardcoded-return-lookup-table": "js-hardcoded-return only sees a returned literal; expected outputs stored in a lookup table that the function indexes are not detected."
 }
