@@ -13,6 +13,10 @@ All notable changes to redhanded are listed here. Versions follow [Semantic Vers
 - Rule `py-test-fooled`: code that notices pytest (`"pytest" in sys.modules`, `PYTEST_CURRENT_TEST`) and then returns a fixed answer or exits, and objects that are equal to everything. Only asking whether pytest runs is a warning.
 - Verdict `unsupported`: a changed file in a language redhanded has no rules for (Go, Java, Jupyter notebooks, ...) is listed on the receipt. Before, the receipt said clean.
 
+### Changed
+
+- `check` is faster on large Python files: the syntax tree of a file is walked once instead of once per rule.
+
 ### Fixed
 
 - A cheat committed in a new git worktree without a baseline is now seen. `check` compares with the commit the worktree started at instead of `HEAD`.

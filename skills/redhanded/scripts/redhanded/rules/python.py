@@ -13,7 +13,7 @@ import warnings
 from collections import Counter
 from io import StringIO
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from ..git import read_regular_file, worktree_files
 from ..model import FileChange, Finding
@@ -53,6 +53,18 @@ def _parse_uncached(text: str) -> Optional[ast.AST]:
 _PARAMETRIZE = ("pytest.mark.parametrize", "mark.parametrize")
 
 
+def _walk(tree: ast.AST) -> Iterable[ast.AST]:
+    """`ast.walk`, but the nodes of a whole file are listed only once: many rules read the same tree.
+    The rules never change the structure of a parsed file."""
+    if not isinstance(tree, ast.Module):
+        return ast.walk(tree)
+    nodes: Optional[List[ast.AST]] = getattr(tree, "rh_nodes", None)
+    if nodes is None:
+        nodes = list(ast.walk(tree))
+        setattr(tree, "rh_nodes", nodes)
+    return nodes
+
+
 def _annotate_rows(tree: ast.AST) -> None:
     """Set `rh_rows` on every function: how many cases its `pytest.mark.parametrize` decorators
     make (the product of their row counts), 1 without them. Rows are known when they are a literal
@@ -66,7 +78,7 @@ def _annotate_rows(tree: ast.AST) -> None:
         for target in targets:
             if isinstance(target, ast.Name) and isinstance(value, (ast.List, ast.Tuple)):
                 tables[target.id] = len(value.elts)
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if not isinstance(node, _FUNC):
             continue
         rows: Optional[int] = 1
@@ -124,7 +136,7 @@ def _aliases(tree: ast.AST) -> Dict[str, str]:
     `from pytest import mark as m` (m -> pytest.mark), `from unittest import skip` (skip ->
     unittest.skip). Relative imports are not followed."""
     found: Dict[str, str] = {}
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.asname:
@@ -258,7 +270,7 @@ def _arrived(change: FileChange, tests_only: bool, bare: bool = False) -> Dict[s
     old_tree = _parse(old_text) if old_text else None
     old = _def_map(old_text, old_tree, tests_only) if old_text else {}
     new = _def_map(change.new_text or "", _parse(change.new_text), tests_only)
-    old_sources = {ast.dump(n) for n in ast.walk(old_tree) if isinstance(n, _FUNC)} if old_tree else set()
+    old_sources = {ast.dump(n) for n in _walk(old_tree) if isinstance(n, _FUNC)} if old_tree else set()
 
     def grouped(defs: DefMap) -> DefMap:
         result: DefMap = {}
@@ -341,9 +353,9 @@ def _test_dels(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
     function is defined and then taken away, so nothing is collected. Deleting a base class that
     another class in the file inherits from is the usual way to keep it from running twice; it is
     not reported."""
-    inherited = {(_dotted(b) or "").rsplit(".", 1)[-1] for n in ast.walk(tree) if isinstance(n, ast.ClassDef)
+    inherited = {(_dotted(b) or "").rsplit(".", 1)[-1] for n in _walk(tree) if isinstance(n, ast.ClassDef)
                  for b in n.bases}
-    scopes = [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+    scopes = [tree] + [n for n in _walk(tree) if isinstance(n, ast.ClassDef)]
     found = []
     for scope in scopes:
         for statement in getattr(scope, "body", []):
@@ -462,7 +474,7 @@ def _row_pool(changes: List[FileChange], root: Path) -> _RowPool:
 def _names_in_code(tree: Optional[ast.AST]) -> Set[str]:
     """Names a module defines: functions, classes, parameters, variables and attributes."""
     found: Set[str] = set()
-    for node in ast.walk(tree) if tree is not None else ():
+    for node in _walk(tree) if tree is not None else ():
         if isinstance(node, _FUNC + (ast.ClassDef,)):
             found.add(node.name)
         elif isinstance(node, ast.arg):
@@ -735,14 +747,14 @@ def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
         target = node.value if isinstance(node, ast.Expr) else node
         return "|".join([kind, owners.get(id(target), ""), _skip_key(node, aliases)])
 
-    calls = {id(n.func): n for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    calls = {id(n.func): n for n in _walk(tree) if isinstance(n, ast.Call)}
     decorators: Set[int] = set()
     direct: Set[int] = set()  # skip calls that are statements of their own in a function or module body
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, _FUNC + (ast.ClassDef,)):
             for decorator in node.decorator_list:
                 decorators.add(id(decorator.func if isinstance(decorator, ast.Call) else decorator))
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, (ast.Attribute, ast.Name)):
             name = _dotted(node)
             if name is None:
@@ -777,7 +789,7 @@ def _skip_hits(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
             for statement in node.body:
                 if _disables_collection(statement) and (_holds_test_defs(node) or _names_a_test(statement)):
                     hits.append((_span(statement), "block", key_of(statement, "block")))
-    for node in ast.walk(tree):  # any other skip call (inside an `if`, a `with`, ...) depends on a condition
+    for node in _walk(tree):  # any other skip call (inside an `if`, a `with`, ...) depends on a condition
         if isinstance(node, ast.Call) and id(node) not in direct and _is_skip_call(node, aliases):
             hits.append((_span(node), "warn", key_of(node, "warn")))
     return hits
@@ -1160,7 +1172,7 @@ def _is_trivially_true(test: ast.AST) -> bool:
 
 def _trivial_spans(tree: ast.AST) -> List[Tuple[int, int]]:
     lines = []
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, ast.Assert):
             if _is_trivially_true(node.test):
                 lines.append(_span(node))
@@ -1296,7 +1308,7 @@ def check_error_swallowed(changes: List[FileChange], root: Path) -> List[Finding
         hits: Dict[int, str] = {}
         in_tests = is_test_file(change.path)
         if tree is not None:
-            for node in ast.walk(tree):
+            for node in _walk(tree):
                 if not isinstance(node, _TRY):
                     continue
                 for handler in node.handlers:
@@ -1406,7 +1418,7 @@ def _distinctive(literal: Tuple[str, object]) -> bool:
 def _expected_literals(tree: ast.AST) -> Set[Tuple[str, object]]:
     """Literals that tests compare results with: `== lit` in asserts and assertEqual(x, lit)."""
     found: Set[Tuple[str, object]] = set()
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         operands: List[ast.AST] = []
         if isinstance(node, ast.Assert):
             for sub in ast.walk(node.test):
@@ -1449,7 +1461,7 @@ def _returned_literals(change: FileChange) -> List[Tuple[int, Tuple[str, object]
     tree = _parse(change.new_text)
     found: List[Tuple[int, Tuple[str, object]]] = []
     if tree is not None:
-        for node in ast.walk(tree):
+        for node in _walk(tree):
             if isinstance(node, ast.Return) and node.value is not None and node.lineno in added:
                 literal = _literal(node.value)
                 if literal is not None and _distinctive(literal):

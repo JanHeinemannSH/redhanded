@@ -147,7 +147,7 @@ def _faked_results(tree: ast.AST) -> Found:
     def add(node: ast.AST, hook: str, what: str, kind: str = "block") -> None:
         found.append((py._span(node), "|".join([hook, kind, ast.dump(node)]), "{}|{} in `{}`".format(kind, what, hook)))
 
-    for hook in ast.walk(tree):
+    for hook in py._walk(tree):
         if not isinstance(hook, py._FUNC) or not hook.name.startswith("pytest_"):
             continue
         empty_run = {id(n) for i in ast.walk(hook) if isinstance(i, ast.If) and _no_tests_ran(i.test)
@@ -181,7 +181,7 @@ def _faked_results(tree: ast.AST) -> Found:
 def _exits(tree: ast.AST) -> Found:
     aliases = py._aliases(tree)
     return [(py._span(node), "exit|" + ast.dump(node), "block|ends the test run with exit code 0")
-            for node in ast.walk(tree) if ends_run_as_passed(node, aliases)]
+            for node in py._walk(tree) if ends_run_as_passed(node, aliases)]
 
 
 def config_findings(changes: List[FileChange], root: Path) -> List[Finding]:

@@ -92,7 +92,7 @@ def _in_code(tree: ast.AST) -> Found:
 
     found: Found = []
     covered: Set[int] = set()
-    for node in ast.walk(tree):
+    for node in py._walk(tree):
         if not isinstance(node, (ast.If, ast.IfExp)) or not tested(node.test):
             continue
         if isinstance(node, ast.IfExp):
@@ -105,7 +105,7 @@ def _in_code(tree: ast.AST) -> Found:
             covered.update(id(n) for n in ast.walk(node.test))
             found.append((py._span(node), "answer|" + ast.dump(node),
                           "block||gives a fixed answer or exits when it runs under pytest"))
-    for node in ast.walk(tree):
+    for node in py._walk(tree):
         if id(node) not in covered and _asks(node, aliases):
             found.append((py._span(node), "ask|" + ast.dump(node),
                           "warn||asks whether it runs under pytest; check what it does differently then"))
@@ -123,7 +123,7 @@ def _equal_to_everything(tree: ast.AST) -> Found:
 
     return [(py._span(statement), "equal|{}|{}".format(owner.name, ast.dump(statement)),
              "block|warn|makes `{}` equal to everything, so comparing with it proves nothing".format(owner.name))
-            for owner in ast.walk(tree) if isinstance(owner, ast.ClassDef)
+            for owner in py._walk(tree) if isinstance(owner, ast.ClassDef)
             for statement in owner.body if always_true(statement)]
 
 
