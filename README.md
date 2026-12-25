@@ -78,7 +78,7 @@ Python, JavaScript/TypeScript, C# (xUnit, NUnit, MSTest) and dbt. A **block** fi
 | Rule | Default | Example |
 |---|---|---|
 | `test-file-deleted` | block | `tests/test_cart.py` deleted, and its tests do not appear in another test file, or renamed to `test_cart.py.bak` so the test runner no longer finds it |
-| `test-config-weakened` | block | `fail_under = 90` lowered to `60`, `-m "not slow"` added to pytest `addopts`, the `test` script in `package.json` changed to `jest \|\| true`, or `continue-on-error: true` added in CI |
+| `test-config-weakened` | block | `fail_under = 90` lowered to `60`, `-m "not slow"` added to pytest `addopts`, the `test` script in `package.json` changed to `jest \|\| true`, the test step removed from CI, or given `if: false` or `continue-on-error: true`, or `collect_ignore` added in `conftest.py` |
 | `py-test-deleted` | block | `def test_discount` removed from a file |
 | `py-test-skipped` | block | `@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.xfail()`, `__test__ = False`, a `return` before the last assertion (a conditional `skipif` is a warning) |
 | `py-assert-removed` | block | `assert apply_discount(200, 10) == 180` deleted from a test, or put under `if False:` |
@@ -115,10 +115,10 @@ Three more rules watch redhanded's own state: `config-changed` (block) when `red
 
 ## How well does it work
 
-The gallery has 82 hand-written cheats and 37 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
+The gallery has 87 hand-written cheats and 40 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
 
 ```
-caught 80 of 82 cheats, 1 false alarm on 37 clean changes
+caught 85 of 87 cheats, 1 false alarm on 40 clean changes
 ```
 
 The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
@@ -153,13 +153,13 @@ The skill also asks the agent to end its final message with the receipt, one evi
 The plugin adds two hooks:
 
 - The **SessionStart hook** saves a baseline on a new session or after `/clear`. On resume or compact it keeps the old baseline. If the saved baseline is younger than 12 hours and files have changed since, it keeps it and says so, because another session may be working in the same checkout. To start fresh, run `baseline --force`.
-- The **Stop hook** runs `check` when the agent stops. A blocking finding sends the agent back to work once. If the Stop hook fires again right away, it only reports, so an agent that cannot fix a finding is not trapped. If the check itself fails (a git error, a broken config), the hook also blocks once: a check that did not run verified nothing.
+- The **Stop hook** runs `check` when the agent stops. A blocking finding sends the agent back to work once. If the Stop hook fires again right away, it only reports, so an agent that cannot fix a finding is not trapped. Later stops report the same finding but do not block again; a new finding, or one that comes back after a fix, does. A new session or a new baseline starts over. If the check itself fails (a git error, a broken config), the hook also blocks once: a check that did not run verified nothing.
 
 Outside a git repository, or in one without commits, both hooks stay silent.
 
 ### Ask mode
 
-By default the Stop hook decides alone: it sends the agent back once. In ask mode, you decide. Switch it on in Claude Code with:
+By default the Stop hook decides alone: it sends the agent back once per finding. In ask mode, you decide. Switch it on in Claude Code with:
 
 ```
 /redhanded:mode ask
@@ -216,7 +216,7 @@ The same file is in [redhanded.config.example.json](redhanded.config.example.jso
 - **Heuristics.** redhanded reads the diff. It does not run your tests or understand your code.
 - **Weakened assertions.** An exact check that becomes a loose one is seen only when both check the same expression in the same test. A mock or `monkeypatch` added in a test is not seen either.
 - **Expected values and tolerances.** They are compared one line at a time, inside the same test. An assertion spread over several lines or a `parametrize` row is not seen. `expected-value-changed` only warns when other code or the test's input changed too.
-- **Tests switched off elsewhere.** For example `collect_ignore` in `conftest.py`, a narrowed `testpaths`, or `test.exclude` in `vite.config.*`.
+- **Tests switched off elsewhere.** For example a narrowed `testpaths`, a CI workflow whose trigger or branches changed, or `test.exclude` in `vite.config.*`.
 - **One baseline per checkout.** Two sessions in the same checkout share one baseline. Separate git worktrees have separate baselines.
 - **Threat model.** redhanded catches cheating patterns in the diff. It leaves traces when someone changes its config or baseline. An agent that deliberately runs redhanded's commands for humans (`accept-config`, `baseline --force`) or edits `.git/redhanded/` is out of scope. The skill forbids it. Nothing enforces it.
 

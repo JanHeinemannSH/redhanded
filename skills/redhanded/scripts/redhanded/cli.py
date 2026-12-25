@@ -13,6 +13,7 @@ import shlex
 import shutil
 import stat
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
@@ -38,11 +39,14 @@ from .git import (
     load_ignored,
     load_mode,
     load_recent_accepted,
+    load_reported,
     merge_base,
     open_resets,
+    read_regular_file,
     reset_ask_state,
     save_mode,
     save_last_json,
+    save_reported,
     load_recent_resets,
     repo_root,
     resolve_base,
@@ -297,6 +301,49 @@ def _hook_answer(
     return {}
 
 
+KNOWN_NOTE = ("These blocking findings were already reported at an earlier stop, so the agent was not sent back "
+              "again. They stay on the receipt until they are fixed, allowed or part of a new baseline.")
+
+
+def _finding_key(root: Path, finding: Finding) -> str:
+    """What makes a finding "the same" at the next stop: rule, file, message and the code it points at.
+
+    Line numbers are left out, so an edit above it does not make it new. The two lines below the
+    flagged one are part of it: a skip that moved to another test is a new finding.
+    """
+    code: List[str] = []
+    if finding.line is not None:
+        text = read_regular_file(root / finding.path) or ""
+        code = [line.strip() for line in text.split("\n")[finding.line - 1:finding.line + 2]]
+    message = finding.message.replace("{}:{}".format(finding.path, finding.line), finding.path)
+    return json.dumps([finding.rule_id, finding.path, message, code])
+
+
+def _auto_answer(
+    root: Path, verdict: str, markdown: str, findings: List[Any], stop_hook_active: bool, has_notes: bool
+) -> Dict[str, str]:
+    """The Stop hook in auto mode: each blocking finding sends the agent back once.
+
+    When the agent then stops with the finding still there, it is reported and remembered. Later
+    stops report it, but only a finding that is new (or came back) blocks. A block the user
+    interrupted is not remembered, because nobody has seen the report yet.
+    """
+    current = Counter(_finding_key(root, f) for f in findings if f.severity == "block" and not f.allowed)
+    known = Counter(load_reported(root))
+    all_known = verdict == "blocked" and bool(current) and not current - known
+    if stop_hook_active:
+        known = current
+    answer = _hook_answer(verdict, markdown, findings, stop_hook_active or all_known, has_notes)
+    remember = list((known & current).elements())
+    try:
+        save_reported(root, remember)
+    except OSError:
+        pass  # not remembered: the next stop blocks again
+    if all_known and not stop_hook_active:
+        answer["systemMessage"] += "\n" + KNOWN_NOTE + "\n"
+    return answer
+
+
 def _ask_answer(
     root: Path, verdict: str, markdown: str, findings: List[Any], stop_hook_active: bool, has_notes: bool
 ) -> Dict[str, str]:
@@ -443,6 +490,7 @@ def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any
         message = _baseline(args, cwd)
         if hook:  # a new session: no block count, fallback or ignore carries over
             reset_ask_state(repo_root(cwd))
+            save_reported(repo_root(cwd), [])  # also when the old baseline was kept
         print(json.dumps({"systemMessage": message}) if hook else message)
         return 0
     ask = bool(hook) and load_mode(repo_root(cwd)) == "ask"
@@ -458,7 +506,7 @@ def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any
         if ask:
             answer = _ask_answer(repo_root(cwd), verdict, _printable(markdown), findings, active, has_notes)
         else:
-            answer = _hook_answer(verdict, _printable(markdown), findings, active, has_notes)
+            answer = _auto_answer(repo_root(cwd), verdict, _printable(markdown), findings, active, has_notes)
         print(json.dumps(answer))
         return 0
     if not args.quiet:

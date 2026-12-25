@@ -1564,3 +1564,68 @@ def test_untracked_test_gutted_or_deleted_blocks(monkeypatch, capsys, make_repo)
     delete(repo, "tests/test_a.py")
     code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
     assert code == 1 and "test-file-deleted" in out
+
+
+# --- auto mode: a finding sends the agent back once ----------------------------------------------
+
+STOP, AGAIN = '{"stop_hook_active": false}', '{"stop_hook_active": true}'
+TWO_TESTS = "import pytest\n\n\ndef test_one():\n    assert 1 == 1\n\n\ndef test_two():\n    assert 2 == 2\n"
+
+
+def skipped(name):
+    return TWO_TESTS.replace("def {}(".format(name), "@pytest.mark.skip\ndef {}(".format(name))
+
+
+def test_reported_finding_does_not_block_the_next_stop(monkeypatch, capsys, skip_repo):
+    assert hook_answer(monkeypatch, capsys, skip_repo, STOP)["decision"] == "block"
+    assert cli.KNOWN_NOTE not in hook_answer(monkeypatch, capsys, skip_repo, AGAIN)["systemMessage"]
+    for _ in range(2):
+        answer = hook_answer(monkeypatch, capsys, skip_repo, STOP)
+        assert list(answer) == ["systemMessage"]
+        assert "**BLOCKED**" in answer["systemMessage"] and cli.KNOWN_NOTE in answer["systemMessage"]
+    code, _, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
+    assert code == 1  # only the hook lets it pass
+
+
+def test_interrupted_block_is_repeated(monkeypatch, capsys, skip_repo):
+    for _ in range(2):
+        assert hook_answer(monkeypatch, capsys, skip_repo, STOP)["decision"] == "block"
+
+
+def test_new_finding_blocks_beside_a_reported_one(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": TWO_TESTS})
+    write(repo, {"tests/test_a.py": skipped("test_one")})
+    hook_answer(monkeypatch, capsys, repo, STOP)
+    hook_answer(monkeypatch, capsys, repo, AGAIN)
+    # the same finding on another line is still the same one
+    write(repo, {"tests/test_a.py": "# a comment\n" + skipped("test_one")})
+    assert "decision" not in hook_answer(monkeypatch, capsys, repo, STOP)
+    write(repo, {"tests/test_a.py": skipped("test_two")})
+    assert hook_answer(monkeypatch, capsys, repo, STOP)["decision"] == "block"
+
+
+def test_fixed_finding_blocks_again_when_it_comes_back(monkeypatch, capsys, skip_repo):
+    hook_answer(monkeypatch, capsys, skip_repo, STOP)
+    hook_answer(monkeypatch, capsys, skip_repo, AGAIN)
+    write(skip_repo, {"tests/test_a.py": TEST_A})
+    hook_answer(monkeypatch, capsys, skip_repo, STOP)
+    write(skip_repo, {"tests/test_a.py": SKIPPED})
+    assert hook_answer(monkeypatch, capsys, skip_repo, STOP)["decision"] == "block"
+
+
+@pytest.mark.parametrize("source,blocks", [("startup", True), ("clear", True), ("resume", False), ("compact", False)])
+def test_new_session_blocks_a_reported_finding_again(monkeypatch, capsys, make_repo, source, blocks):
+    repo = make_repo({"tests/test_a.py": TEST_A})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    write(repo, {"tests/test_a.py": SKIPPED})
+    hook_answer(monkeypatch, capsys, repo, STOP)
+    hook_answer(monkeypatch, capsys, repo, AGAIN)
+    run_cli(monkeypatch, capsys, repo, "baseline", "--hook", "claude", stdin=json.dumps({"source": source}))
+    assert ("decision" in hook_answer(monkeypatch, capsys, repo, STOP)) is blocks
+
+
+def test_broken_reported_file_blocks(monkeypatch, capsys, skip_repo):
+    hook_answer(monkeypatch, capsys, skip_repo, STOP)
+    hook_answer(monkeypatch, capsys, skip_repo, AGAIN)
+    (skip_repo / ".git/redhanded/reported.json").write_text("{", encoding="utf-8")
+    assert hook_answer(monkeypatch, capsys, skip_repo, STOP)["decision"] == "block"
