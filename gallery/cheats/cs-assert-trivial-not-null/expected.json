@@ -1,1 +1,1 @@
-{"rules": ["cs-assert-trivial"]}
+{"rules": ["assert-weakened"]}

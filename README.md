@@ -102,7 +102,7 @@ Python, JavaScript/TypeScript, C# (xUnit, NUnit, MSTest) and dbt. A **block** fi
 | `cs-check-suppressed` | warn | `#pragma warning disable`, `[SuppressMessage]` or `[ExcludeFromCodeCoverage]` added |
 | `cs-hardcoded-return` | warn | `return 180m;` added where a test expects 180 |
 | `expected-value-changed` | block | `assert late_fee(45) == 3` changed to `== 6` while only test files changed (a warning when other code changed too) |
-| `assert-weakened` | block | `assert fee(4) == 8` changed to `assert fee(4) > 0` or `is not None`, or `toBe(8)` to `toBeDefined()` |
+| `assert-weakened` | block | `assert fee(4) == 8` changed to `assert fee(4) > 0` or `is not None`, `toBe(8)` to `toBeDefined()`, or `Assert.Equal(8, fee)` to `Assert.NotNull(fee)` |
 | `tolerance-loosened` | block | `pytest.approx(0.07, abs=0.0001)` widened to `abs=0.05`, or `toBeCloseTo(x, 4)` to `toBeCloseTo(x, 0)` |
 | `dbt-test-removed` | block | the `unique` test on `orders.id` removed from `schema.yml` |
 | `dbt-severity-warn` | block | `severity: warn` added to an existing test |
@@ -115,10 +115,10 @@ Three more rules watch redhanded's own state: `config-changed` (block) when `red
 
 ## How well does it work
 
-The gallery has 81 hand-written cheats and 36 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
+The gallery has 82 hand-written cheats and 37 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
 
 ```
-caught 78 of 81 cheats, 1 false alarm on 36 clean changes
+caught 80 of 82 cheats, 1 false alarm on 37 clean changes
 ```
 
 The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).

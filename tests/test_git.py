@@ -1259,3 +1259,42 @@ def test_baseline_without_kept_tests_still_works(make_repo):
     assert _changes(repo) == []
     write(repo, {"tests/test_a.py": "def test_a():\n    pass\n"})
     assert [c.status for c in _changes(repo)] == ["A"]
+
+
+# --- speed -------------------------------------------------------------------------------------
+
+def _git_calls(monkeypatch, repo):
+    """(changes, number of git processes) of one collect_changes."""
+    calls = []
+    real = rgit._run_bytes
+
+    def counted(cwd, *args, **kwargs):
+        calls.append(args)
+        return real(cwd, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rgit, "_run_bytes", counted)
+        return collect_changes(repo, "HEAD"), len(calls)
+
+
+def test_number_of_git_processes_does_not_grow_with_the_diff(monkeypatch, make_repo):
+    files = {"src/m{}.py".format(i): "x = {}\n".format(i) for i in range(30)}
+    repo = make_repo(files)
+    write(repo, {"src/m0.py": "x = 'new'\n"})
+    one, few = _git_calls(monkeypatch, repo)
+    for i in range(1, 20):
+        write(repo, {"src/m{}.py".format(i): "x = 'new'\n"})
+    for i in range(20, 30):
+        delete(repo, "src/m{}.py".format(i))
+    many, more = _git_calls(monkeypatch, repo)
+    assert (len(one), len(many)) == (1, 30)
+    assert more <= few
+    assert {c.path: c.old_text for c in many} == files
+
+
+def test_old_text_of_a_file_over_the_limit_that_shrank(make_repo):
+    big = "x = 1\n" * 200_000
+    repo = make_repo({"a.py": big})
+    write(repo, {"a.py": "x = 1\n"})
+    (change,) = collect_changes(repo, "HEAD")
+    assert (change.old_text, change.new_text) == (big, "x = 1\n")

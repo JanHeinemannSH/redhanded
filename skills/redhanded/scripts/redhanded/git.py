@@ -11,6 +11,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -158,7 +159,9 @@ def repo_root(cwd: Path) -> Path:
                    "elsewhere or an untrusted owner?){}".format(marker, cwd, ": " + detail[0] if detail else ""))
 
 
+@lru_cache(maxsize=64)
 def _baseline_path(root: Path) -> Path:
+    """Where the saved baseline lives. Asked for many times per check, so git is asked once."""
     out = _run(root, "rev-parse", "--git-path", "redhanded/baseline").stdout.strip()
     path = Path(out)
     return path if path.is_absolute() else root / path
@@ -932,7 +935,28 @@ def _diff_sections(root: Path, base: str, pins: Tuple[str, ...] = ()) -> List[Li
     return sections
 
 
-def _type_change(root: Path, base: str, path: str, sections: List[List[str]]) -> FileChange:
+class _OldFiles:
+    """Files at the base commit, read together: a process per file is what makes a large diff slow."""
+
+    def __init__(self, root: Path, base: str, paths: List[str]) -> None:
+        self.root, self.base = root, base
+        tree = _tree_blobs(root, base) if paths else {}
+        self._ids = {path: tree[path] for path in paths if path in tree}
+        self._blobs = _read_blobs(root, list(self._ids.values()))
+
+    def size(self, path: str) -> int:
+        known = self._blobs.get(self._ids.get(path, ""))
+        return known[0] if known else _old_size(self.root, self.base, path)
+
+    def text(self, path: str) -> Optional[str]:
+        """The content with its line endings as they are, None if the file did not exist."""
+        known = self._blobs.get(self._ids.get(path, ""))
+        if known is None or known[1] is None:  # not in the batch, or over MAX_FILE_BYTES
+            return _show(self.root, self.base, path, raw=True)
+        return known[1].decode("utf-8", errors="replace")
+
+
+def _type_change(root: Path, old: _OldFiles, path: str, sections: List[List[str]]) -> FileChange:
     """A type change (file <-> symlink) is one name-status entry but two patch sections.
 
     If the path is a regular file now, the old content is gone and the file is new
@@ -949,8 +973,8 @@ def _type_change(root: Path, base: str, path: str, sections: List[List[str]]) ->
     except OSError:
         is_regular = False
     if is_regular:
-        return _tracked_change(root, base, "A", None, path, new_sec)
-    return _tracked_change(root, base, "D", None, path, old_sec)
+        return _tracked_change(root, old, "A", None, path, new_sec)
+    return _tracked_change(root, old, "D", None, path, old_sec)
 
 
 def _show(root: Path, base: str, path: str, raw: bool = False) -> Optional[str]:
@@ -1044,7 +1068,7 @@ def _linked_file(path: str, old_path: Optional[str], status: str, text: str) -> 
 
 def _tracked_change(
     root: Path,
-    base: str,
+    old: _OldFiles,
     status: str,
     old_path: Optional[str],
     path: str,
@@ -1054,9 +1078,9 @@ def _tracked_change(
     if binary:
         return _skipped(path, old_path, status, _BINARY_REASON)
     if status == "D":
-        if _old_size(root, base, path) > MAX_FILE_BYTES:
+        if old.size(path) > MAX_FILE_BYTES:
             return _skipped(path, old_path, status, _LARGE_REASON)
-        old_raw = _show(root, base, path, raw=True)
+        old_raw = old.text(path)
         old_text = _normalize(old_raw) if old_raw is not None else None
         if old_raw is not None and _LONE_CR.search(old_raw):  # git sees one long line
             added, removed = _line_diff(old_text or "", "")
@@ -1069,7 +1093,7 @@ def _tracked_change(
     if reason:
         return _skipped(path, old_path, status, reason)
     new_text = _normalize(raw)
-    old_raw = _show(root, base, old_path or path, raw=True) if status != "A" else None
+    old_raw = old.text(old_path or path) if status != "A" else None
     old_text = _normalize(old_raw) if old_raw is not None else None
     if _LONE_CR.search(raw) or (old_raw is not None and _LONE_CR.search(old_raw)):
         # CR-only line endings: git's hunks do not match the lines the rules see
@@ -1277,6 +1301,7 @@ def collect_changes(root: Path, base: str, explicit: bool = False) -> List[FileC
     pins = _filter_pins(root)
     entries = _name_status(root, base, pins)
     sections = _diff_sections(root, base, pins)
+    old = _OldFiles(root, base, [old_path or path for status, old_path, path in entries if status != "A"])
     changes = []
     i = 0
     for status, old_path, path in entries:
@@ -1286,10 +1311,10 @@ def collect_changes(root: Path, base: str, explicit: bool = False) -> List[FileC
             width = 2 if i + 1 < len(sections) and any(
                 line.startswith(("deleted file mode", "new file mode")) for line in sections[i]
             ) else 1
-            changes.append(_type_change(root, base, path, sections[i : i + width]))
+            changes.append(_type_change(root, old, path, sections[i : i + width]))
             i += width
         else:
-            changes.append(_tracked_change(root, base, status, old_path, path, sections[i]))
+            changes.append(_tracked_change(root, old, status, old_path, path, sections[i]))
             i += 1
     if i != len(sections):
         raise GitError("unexpected git diff output")

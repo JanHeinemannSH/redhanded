@@ -6,12 +6,15 @@ All notable changes to redhanded are listed here. Versions follow [Semantic Vers
 
 ### Added
 
-- C# support: seven `cs-*` rules for xUnit, NUnit, MSTest and TUnit, with the assertions of FluentAssertions, Shouldly, Moq and NSubstitute. `test-file-deleted`, `expected-value-changed` and `tolerance-loosened` read C# too. `test-config-weakened` checks `*.csproj`, `*.props`, `*.targets`, `*.runsettings` and solution files, and `dotnet test` in CI. The gallery has 20 C# cheats and 7 honest C# changes.
+- C# support: seven `cs-*` rules for xUnit, NUnit, MSTest and TUnit, with the assertions of FluentAssertions, Shouldly, Moq and NSubstitute. `test-file-deleted`, `expected-value-changed` and `tolerance-loosened` read C# too. `test-config-weakened` checks `*.csproj`, `*.props`, `*.targets`, `*.runsettings` and solution files, and `dotnet test` in CI. The gallery has 21 C# cheats and 8 honest C# changes.
 - Ask mode, switched on with `/redhanded:mode ask` (or `redhanded mode ask`). On a block, Claude Code shows the user a form with one click per finding: a real error (the agent fixes it), not an error (redhanded adds an allow entry to `redhanded.config.json`), or ignore it this time. It runs through a small MCP server in the plugin (`run.py mcp`, tool `decide`). Without a form it falls back to the old behavior.
 - `IGNORED` findings on the receipt and `"ignored"` in the JSON receipt.
 - The receipt marks a config accepted from the form with "(dialog)".
+- Rule `assert-weakened` (block, Python, JavaScript/TypeScript and C#): an exact check replaced by a looser one, such as `== 8` by `> 0` or `is not None`, `toBe(8)` by `toBeDefined()`, or `Assert.Equal(8, x)` by `Assert.NotNull(x)`. Three gallery cheats that were known misses are now caught.
 
-- Rule `assert-weakened` (block, Python and JavaScript/TypeScript): an exact check replaced by a looser one, such as `== 8` by `> 0` or `is not None`, or `toBe(8)` by `toBeDefined()`. Two gallery cheats that were known misses are now caught.
+### Changed
+
+- `check` is much faster on large diffs: it reads all old file contents with a fixed number of git processes instead of one per changed file.
 
 ### Fixed
 
