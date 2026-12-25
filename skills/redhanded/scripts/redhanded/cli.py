@@ -410,7 +410,22 @@ def _wants_hook(argv: List[str]) -> bool:
     return any(len(name) >= 4 and "--hook".startswith(name) for name in names)
 
 
+def _use_utf8() -> None:
+    """Read and write UTF-8 also where the default is another code page (Windows pipes: cp1252).
+
+    Printing a test name with a character outside the code page would otherwise end the check.
+    """
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:  # None for a missing stream or a StringIO
+            try:
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _use_utf8()
     argv = list(sys.argv[1:] if argv is None else argv)
     hook_requested = _wants_hook(argv)  # in hook mode nothing may exit non-zero
     parser = _parser()
