@@ -55,7 +55,6 @@ from .git import (
     save_baseline,
     verify_base,
 )
-from .goal import GoalError, drop_goal, evaluate as evaluate_goal, load_goal, merge_answers, report, stop_answer, unmet
 from .model import Finding
 from .moves import Start, after_switch, worktree_start
 from .receipt import render_markdown, to_json
@@ -121,7 +120,7 @@ class _Parser(argparse.ArgumentParser):
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="redhanded", description="Catch your coding agent red-handed.", allow_abbrev=False)
     parser.add_argument("--version", action="version", version="redhanded " + __version__)
-    commands = parser.add_subparsers(dest="command", metavar="{baseline,check,accept-config,mode,goal,mcp}")
+    commands = parser.add_subparsers(dest="command", metavar="{baseline,check,accept-config,mode,mcp}")
     commands.required = True
     baseline = commands.add_parser(
         "baseline", allow_abbrev=False, help="remember the current state as the point to compare against")
@@ -141,10 +140,6 @@ def _parser() -> argparse.ArgumentParser:
         description="auto: the Stop hook sends the agent back once, as before. ask: on a block, Claude Code "
                     "shows you a form (fix / allow / ignore). Stored per clone in .git/redhanded/mode.")
     mode.add_argument("mode", nargs="?", choices=["ask", "auto"], help="the mode to switch to")
-    goal = commands.add_parser(
-        "goal", allow_abbrev=False, help="run the checks of the goal you confirmed and show the result",
-        description="Run the checks of the confirmed goal. Exit code 1 if a point is not reached.")
-    goal.add_argument("--drop", action="store_true", help="for humans: give the goal up, nothing is checked any more")
     commands.add_parser(
         "mcp", allow_abbrev=False,
         help="for Claude Code: serve the decide tool over MCP (the plugin starts it)")
@@ -475,7 +470,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
         print("redhanded: {}".format(exc), file=sys.stderr)
         return 2
-    except (GitError, ConfigError, GoalError, OSError) as exc:
+    except (GitError, ConfigError, OSError) as exc:
         message = "redhanded: {}".format(exc)
         if hook:  # fail closed once: an unchecked diff is not a clean one
             print(json.dumps(_failure_answer(message, args.command, active)))
@@ -526,28 +521,6 @@ def _config_error_answer(exc: ConfigError, stop_hook_active: bool) -> Dict[str, 
     return {"systemMessage": reason} if stop_hook_active else {"decision": "block", "reason": reason}
 
 
-def _goal(root: Path, drop: bool) -> int:
-    if drop:
-        drop_goal(root)
-        print("redhanded: no goal is checked any more")
-        return 0
-    goal = load_goal(root)
-    if goal is None:
-        print("redhanded: no goal is set")
-        return 0
-    results = evaluate_goal(root, goal)
-    print(_printable(report(goal, results)))
-    return 1 if unmet(results) else 0
-
-
-def _goal_answer(root: Path, stop_hook_active: bool, may_close: bool) -> Dict[str, str]:
-    """The goal's part of the Stop hook. A goal that could not be checked is said, not passed over."""
-    try:
-        return stop_answer(root, stop_hook_active, may_close)
-    except (GoalError, OSError) as exc:
-        return _failure_answer("redhanded: {}".format(exc), "check", stop_hook_active)
-
-
 def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any]] = None) -> int:
     hook = getattr(args, "hook", None)
     if hook_input is None:
@@ -567,8 +540,6 @@ def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any
         else:
             print("redhanded: mode is {}".format(load_mode(root)))
         return 0
-    if args.command == "goal":
-        return _goal(repo_root(cwd), args.drop)
     if args.command == "baseline":
         source = hook_input.get("source")
         if hook and source not in (None, "startup", "clear"):  # resume and compact keep the baseline
@@ -595,7 +566,6 @@ def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any
             answer = _ask_answer(repo_root(cwd), verdict, _printable(markdown), findings, active, has_notes)
         else:
             answer = _auto_answer(repo_root(cwd), verdict, _printable(markdown), findings, active, has_notes)
-        answer = merge_answers(answer, _goal_answer(repo_root(cwd), active, verdict != "blocked"))
         print(json.dumps(answer))
         return 0
     if not args.quiet:

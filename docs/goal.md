@@ -1,37 +1,24 @@
-# From a clear goal to a checked result
+# Why the goal comes first
 
-The goal check is a prototype. This page says why it exists and what it cannot do.
+redhanded catches a bent test after the work. The skill `goal` deals with what comes before it: the agent and the user do not mean the same thing.
 
-## The problem, end to end
+## What we measured
 
-Weakened tests are the last link of a chain: a wish is vague, the agent guesses, the guess does not work out, and "done" is the only way to end the task.
+On 25 December 2026 Claude Code 2.1.346 (claude-opus-5-5) solved five small, vague Python tasks in three ways, twice each. Hidden checks, written beforehand, judged the results.
 
-| Link | What goes wrong | What redhanded does |
-|---|---|---|
-| Goal | The wish is vague and the agent guesses | Asks, writes down its assumptions, the user confirms |
-| Measure | "Tests pass" stands in for "it works" | Points the user recognizes, each with its own check |
-| Work | The check gets bent | The check is fixed at the yes; the rules for weakened tests still run |
-| Way out | "Done" is the only accepted ending | `report_obstacle`: stopping honestly is allowed |
-| Result | The agent judges itself | redhanded runs the checks and writes the report |
+| | only `/goal` | goal agreed first, then `/goal` | prototype with a form and its own check at the end |
+|---|---|---|---|
+| Passed | 6 of 10 | 10 of 10 | 10 of 10 |
+| Minutes on average | 0.9 | 2.0 | 2.1 |
 
-## Why agents bend tests
+- All four failures had one cause: a wrong assumption about something that was not in the project, such as a payment term of 14 instead of 21 days. `/goal` reported success each time.
+- The check at the end did not improve a single program, neither ours nor the one in `/goal`. Agreeing on the goal did.
+- So the prototype was dropped before release. What is left is the skill: plain instructions, no code.
 
-Both explanations have support: the goal and the training.
+## What this does not show
 
-- [ImpossibleBench](https://arxiv.org/abs/2510.20270) gave models tests that contradict the task. With permission to stop and ask for a human, GPT-5 went from cheating in 54 % of the tasks to 9 %, and o3 from 49 % to 12 %. Stricter wording mattered too. This is the reason for `report_obstacle`. A secondary source reports no such effect for Claude Opus 4.1, so it does not help every model.
-- The benchmark is built to provoke cheating. These are not rates for everyday work, where cheating is rare.
-- Models are trained with rewards for passing tests, and a passing test is not the same as a solved task. A clear goal does not remove that, so the checks still run outside the agent.
-
-We found no study that measures whether agreeing on the goal first gives better results. That is a guess to be tested.
-
-These numbers were taken from search excerpts of the paper, not from reading it in full.
-
-## Limits
-
-- **A weak check stays weak.** The agent writes the checks. redhanded notices when one passes before the work, but not when it tests the wrong thing.
-- **Only named files are fixed.** redhanded watches the files in the command and in `files`. A helper that a check imports is not watched unless it is named.
-- **Commands run with the user's rights**, outside Claude Code's permission prompts. That is why the form shows every one of them. Nothing runs before the yes.
-- **Time.** A check has 120 seconds, all checks of one stop 300. A longer one counts as not proven.
-- **A reached goal is closed.** Later changes in the same session are not checked against it.
-- **Threat model.** As everywhere in redhanded, an agent that edits `.git/redhanded/` is out of scope.
-- **Only with a form.** Without one (`claude -p`, other agents) nothing is saved or checked.
+- Ten small runs per way are a hint, not proof.
+- The whole difference comes from the two tasks where the agent had to ask. Nobody answered questions in the `/goal` runs.
+- A second model played the user. It knew the answers and gave them only when asked.
+- Tasks, checks and prototype were written by the same AI.
+- The skill's text is based on the instructions of the second way, but it was reworded afterwards. It has not been measured in this form.

@@ -174,16 +174,9 @@ On a block, the Stop hook asks the agent to call the `decide` tool of redhanded'
 
 The agent never answers the form. Without a screen (`claude -p`, CI), or when you close the form, redhanded falls back to auto mode for that stop. After 3 blocks in a row without a decision it only reports. The mode is stored per clone in `.git/redhanded/mode`; `/redhanded:mode auto` switches back. Tested with Claude Code 2.1.341 and 2.1.345.
 
-### Agree on the goal first (experimental)
+### Agree on the goal first
 
-Not yet released, and not yet tried in a live Claude Code session. `/redhanded:goal <what you want>` starts before the work instead of after it:
-
-1. The agent asks what is unclear and writes down, in plain words, what will be true at the end.
-2. You confirm that in a form. It also shows the assumptions and the command behind each check. redhanded runs these commands itself, with your rights, so confirm only what you would run.
-3. When the agent stops, redhanded runs the checks. A point that is not reached sends the agent back, at most 3 times in a row. A check that was changed after your yes counts as not proven.
-4. If a point cannot be reached, the agent says so and may stop. The report then says "Goal NOT reached", with the reason.
-
-`redhanded goal` runs the checks by hand, `redhanded goal --drop` gives the goal up. Why it works this way, and what it cannot do: [docs/goal.md](https://github.com/JanHeinemannSH/redhanded/blob/main/docs/goal.md).
+`/redhanded:goal <what you want>` makes the agent ask what only you can know, show its assumptions and wait for your yes before it changes code. It is plain instructions: nothing is enforced. In a small test, agreeing on the goal first solved 10 of 10 vague tasks and Claude Code's `/goal` alone 6 of 10. The numbers and their limits are in [docs/goal.md](https://github.com/JanHeinemannSH/redhanded/blob/main/docs/goal.md).
 
 ### In CI
 
