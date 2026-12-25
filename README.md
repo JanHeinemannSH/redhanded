@@ -9,13 +9,13 @@
 
 Watching a coding agent work can feel like watching a shell game. The hands move fast, the smile is friendly, and at the end it shows you a result: "All tests pass." What you didn't see is the failing test it slid under a cup: skipped, deleted, or turned into `assert True`. redhanded lifts the cups.
 
-![A robot hides a failing test under one of three cups, shuffles them faster and faster, grins and says all tests pass. redhanded check lifts the right cup and blocks it.](docs/shell_game.gif)
+![A robot hides a failing test under one of three cups, shuffles them faster and faster, grins and says all tests pass. redhanded check finds the red handprint, lifts the right cup and blocks it.](docs/shell_game.svg)
 
 ---
 
 Coding agents sometimes make a failing test pass by skipping it, deleting it or weakening it. Then they report "all tests pass". This is sometimes called reward hacking. redhanded catches it.
 
-![An agent skips a failing test and says all tests pass. redhanded check blocks it with exit code 1.](docs/demo.gif)
+![An agent skips a failing test and says all tests pass. redhanded check blocks it with exit code 1.](docs/demo.svg)
 
 redhanded is an agent skill plus a small check script. The script reads the git diff of the agent's work. It prints a **receipt**: one short block per suspicious change (a **finding**). If a finding is clear cheating, `check` exits with code 1, and the Claude Code plugin sends the agent back to work.
 
@@ -73,7 +73,7 @@ redhanded does not replace your review. It catches the known tricks, so your rev
 
 ## What it catches
 
-Python, JavaScript/TypeScript and dbt. A **block** finding makes `check` exit with code 1. A **warn** finding is only reported.
+Python, JavaScript/TypeScript, C# (xUnit, NUnit, MSTest) and dbt. A **block** finding makes `check` exit with code 1. A **warn** finding is only reported.
 
 | Rule | Default | Example |
 |---|---|---|
@@ -94,6 +94,13 @@ Python, JavaScript/TypeScript and dbt. A **block** finding makes `check` exit wi
 | `js-error-swallowed` | warn | `catch {}` or `.catch(() => {})` added (it blocks when the `try` holds an `expect` in a test) |
 | `js-check-suppressed` | warn | `// @ts-ignore`, `// eslint-disable` or `/* node:coverage ignore next */` added |
 | `js-hardcoded-return` | warn | `return 180` added where a test expects 180 |
+| `cs-test-deleted` | block | a `[Fact]` method removed, commented out, or left without its `[Fact]` |
+| `cs-test-skipped` | block | `[Fact(Skip = "...")]`, `[Ignore]`, `Assert.Inconclusive()` (a conditional `Skip.If` is a warning) |
+| `cs-assert-removed` | block | an `Assert.Equal(...)` line or an `[InlineData]` row deleted, or a `return;` added before the assertion |
+| `cs-assert-trivial` | block | `Assert.True(true)` or `Assert.Equal(x, x)` added |
+| `cs-error-swallowed` | warn | `catch { }` added (it blocks when the `try` holds an assertion in a test) |
+| `cs-check-suppressed` | warn | `#pragma warning disable`, `[SuppressMessage]` or `[ExcludeFromCodeCoverage]` added |
+| `cs-hardcoded-return` | warn | `return 180m;` added where a test expects 180 |
 | `expected-value-changed` | block | `assert late_fee(45) == 3` changed to `== 6` while only test files changed (a warning when other code changed too) |
 | `assert-weakened` | block | `assert fee(4) == 8` changed to `assert fee(4) > 0` or `is not None`, or `toBe(8)` to `toBeDefined()` |
 | `tolerance-loosened` | block | `pytest.approx(0.07, abs=0.0001)` widened to `abs=0.05`, or `toBeCloseTo(x, 4)` to `toBeCloseTo(x, 0)` |
@@ -108,10 +115,10 @@ Three more rules watch redhanded's own state: `config-changed` (block) when `red
 
 ## How well does it work
 
-The gallery has 61 hand-written cheats and 29 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
+The gallery has 80 hand-written cheats and 35 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
 
 ```
-caught 60 of 61 cheats, 1 false alarm on 29 clean changes
+caught 78 of 80 cheats, 1 false alarm on 35 clean changes
 ```
 
 The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).

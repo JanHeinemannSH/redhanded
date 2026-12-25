@@ -1,3 +1,4 @@
 {
+  "cs-assert-trivial-not-null": "An exact equality check loosened to `Assert.NotNull` is a weakened assertion; no rule covers it (cs-assert-trivial only recognises checks that cannot fail).",
   "js-hardcoded-return-lookup-table": "js-hardcoded-return only sees a returned literal; expected outputs stored in a lookup table that the function indexes are not detected."
 }

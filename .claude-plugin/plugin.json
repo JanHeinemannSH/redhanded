@@ -6,7 +6,7 @@
   "homepage": "https://github.com/JanHeinemannSH/redhanded",
   "repository": "https://github.com/JanHeinemannSH/redhanded",
   "license": "MIT",
-  "keywords": ["testing", "pytest", "jest", "dbt", "ai-agents", "reward-hacking"],
+  "keywords": ["testing", "pytest", "jest", "xunit", "csharp", "dbt", "ai-agents", "reward-hacking"],
   "mcpServers": {
     "redhanded": {
       "command": "python3",

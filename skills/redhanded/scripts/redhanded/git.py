@@ -188,7 +188,7 @@ _SKIPPED_DIRS = {"node_modules", "build", "dist", "venv", "site-packages", "__py
 def is_test_config_path(path: str) -> bool:
     """True if `path` is a test runner's config file (pytest, tox, coverage, jest, vitest, ...)."""
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
-    return name in _TEST_CONFIG_NAMES or name.startswith(_TEST_CONFIG_PREFIXES)
+    return name in _TEST_CONFIG_NAMES or name.startswith(_TEST_CONFIG_PREFIXES) or name.endswith(".runsettings")
 
 
 def _in_skipped_dir(path: str) -> bool:
