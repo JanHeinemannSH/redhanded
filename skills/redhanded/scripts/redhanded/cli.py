@@ -54,6 +54,7 @@ from .git import (
     verify_base,
 )
 from .model import Finding
+from .moves import Start, after_switch, worktree_start
 from .receipt import render_markdown, to_json
 from .rules import run_rules
 
@@ -195,14 +196,19 @@ def _write_receipt(target: Path, text: str) -> Optional[str]:
     return None
 
 
-def _meta_findings(root: Path, base: str, label: str, args: argparse.Namespace, config: Dict[str, Any]) -> List[Finding]:
+def _meta_findings(
+    root: Path, base: str, label: str, args: argparse.Namespace, config: Dict[str, Any], switched: bool = False
+) -> List[Finding]:
     """Findings about redhanded's own inputs: a changed config, forced baseline resets."""
     found = []
-    at_baseline = not args.base and base == load_baseline(root)
+    at_baseline = switched or (not args.base and base == load_baseline(root))
     resets = load_recent_resets(root) if at_baseline else []
     snapshot = load_baseline_config(root) if at_baseline else None
     still_open = open_resets(resets, load_recent_accepted(root))
-    if still_open:  # compare with the config from before the earliest forced reset not accepted since
+    if switched:  # the config of this branch counts, or the one from the baseline if it was not committed
+        same = (read_regular_file(root / CONFIG_NAME) or "") == (snapshot or "")
+        snapshot = snapshot if same else None
+    elif still_open:  # compare with the config from before the earliest forced reset not accepted since
         snapshot = still_open[0].old_config or ""
     changed = config_changed_finding(root, base, label, config, snapshot, at_baseline)
     if changed:
@@ -244,7 +250,7 @@ ASK_INSTRUCTION = (
 def evaluate(cwd: Path, use_ignored: bool) -> Tuple[Path, List[Finding], bool]:
     """Check like the Stop hook does: (repo root, findings after allows and ignores, baseline saved?)."""
     args = argparse.Namespace(base=None, json=None)
-    root, _, _, _, _, _, findings = _gather(args, cwd, use_ignored)
+    root, _, _, _, _, _, findings, _ = _gather(args, cwd, use_ignored)
     return root, findings, load_baseline(root) is not None
 
 
@@ -261,42 +267,51 @@ def _branch_point(root: Path, ref: str) -> Tuple[str, str]:
 
 
 def _gather(args: argparse.Namespace, cwd: Path, use_ignored: bool) -> Tuple[Any, ...]:
-    """(root, config, label, target, relative, changes, findings) for a check."""
+    """(root, config, label, target, relative, changes, findings, note) for a check."""
     root = repo_root(cwd)
     base = resolve_base(root, args.base)
     _verify(root, base, args.base)
     label = args.base or "HEAD"
+    start: Optional[Start] = None
+    switched = False
     if args.base:
         base, label = _branch_point(root, args.base)
     elif base != "HEAD":
         label = "baseline " + base[:7]
+        start = after_switch(root)
+        switched = start is not None
+    else:
+        start = worktree_start(root)
+    if start:
+        base, label = start.commit, start.label
     config = load_config(root)
     target, relative = _json_target(root, cwd, args.json)
     if args.json and relative and is_tracked(root, relative):
         raise _UsageError("{} is tracked by git; write the receipt to another path".format(relative))
-    changes = collect_changes(root, base, explicit=bool(args.base))
+    changes = collect_changes(root, base, explicit=bool(args.base), moved=switched)
     if relative and not (os.path.lexists(str(target)) and not is_plain_file(target)):
         changes = [c for c in changes if c.path != relative]  # never check redhanded's own output
     # Only the user's own severities are passed on: a rule may report an uncertain case as "warn".
     findings = run_rules(changes, config["rules"], root)
-    findings += _meta_findings(root, base, args.base or label, args, config)
+    findings += _meta_findings(root, base, args.base or label, args, config, switched)
     apply_allows(findings, changes, config["allow"])
     findings += added_allow_findings(findings, changes,
                                      config["rules"].get("allow-added", META_RULES["allow-added"]))
     if use_ignored:
         apply_ignores(findings, load_ignored(root))
-    return root, config, label, target, relative, changes, findings
+    note = start.note if start else None
+    return root, config, label, target, relative, changes, findings, note
 
 
 def _check(args: argparse.Namespace, cwd: Path, use_ignored: bool = False) -> Tuple[int, str, str, List[Any], bool]:
     """Run a check. Returns (exit code, verdict, markdown receipt, findings, whether it has more to tell)."""
-    root, config, label, target, relative, changes, findings = _gather(args, cwd, use_ignored)
+    root, config, label, target, relative, changes, findings, note = _gather(args, cwd, use_ignored)
     skipped = [c for c in changes if c.skipped_reason]
     checked = len(changes) - len(skipped)
     rules_off = sorted(rule for rule, severity in config["rules"].items() if severity == "off")
     accepted = [{"time": a.time.isoformat() if a.time else "unknown time", "sha1": a.sha1, "source": a.source}
                 for a in load_recent_accepted(root)]
-    notes: List[str] = []
+    notes: List[str] = [note] if note else []
     if args.base and commit_exists(root, "HEAD") and merge_base(root, args.base) is None:
         notes.append("no common commit of {} and HEAD (a shallow clone?), so the tip of {} was compared".format(
             args.base, args.base))

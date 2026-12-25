@@ -330,36 +330,36 @@ class Accepted:
     source: str = "accept-config"  # "dialog": allows the user added in the ask-mode dialog
 
 
-def _state_dir(root: Path) -> Path:
+def state_dir(root: Path) -> Path:
     return _baseline_path(root).parent
 
 
 def _log_path(root: Path) -> Path:
-    return _state_dir(root) / "baseline.log"
+    return state_dir(root) / "baseline.log"
 
 
 def _resets_path(root: Path) -> Path:
-    return _state_dir(root) / "resets.log"
+    return state_dir(root) / "resets.log"
 
 
 def _reset_config_path(root: Path, index: int) -> Path:
-    return _state_dir(root) / "reset-{}-config.json".format(index)
+    return state_dir(root) / "reset-{}-config.json".format(index)
 
 
 def _accepted_path(root: Path) -> Path:
-    return _state_dir(root) / "config-accepted.log"
+    return state_dir(root) / "config-accepted.log"
 
 
 def _session_path(root: Path) -> Path:
-    return _state_dir(root) / "session-start"
+    return state_dir(root) / "session-start"
 
 
 def _last_json_path(root: Path) -> Path:
-    return _state_dir(root) / "last-json"
+    return state_dir(root) / "last-json"
 
 
 def _config_snapshot_path(root: Path) -> Path:
-    return _state_dir(root) / "config-at-baseline.json"
+    return state_dir(root) / "config-at-baseline.json"
 
 
 def _parse_time(text: str) -> Optional[datetime]:
@@ -461,19 +461,28 @@ def worktree_files(root: Path) -> List[str]:
 def baseline_refusal(root: Path) -> Optional[str]:
     """The saved baseline's sha if `redhanded baseline` must keep it, else None.
 
+    After a switch to another branch, that branch as it was at the baseline takes its place.
+
     It is kept while it is less than 12 hours old and the working tree differs from it: tracked or
     untracked changes (`collect_changes`) or a different `redhanded.config.json` than the one
     saved with it. Replacing it then is `save_baseline(force=True)`.
     """
+    from .moves import after_switch  # late import: moves imports this module
+
     previous = load_baseline(root)
     if not previous or not _saved_recently(root, previous, datetime.now(timezone.utc)):
         return None
     ignored = load_last_json(root)  # redhanded's own output is not a change of the agent's
     try:
-        if [c for c in collect_changes(root, previous) if c.path != ignored]:
+        moved = after_switch(root)
+        if [c for c in collect_changes(root, moved.commit if moved else previous, moved=bool(moved))
+                if c.path != ignored]:
             return previous
     except GitError:  # the baseline commit is gone: nothing to compare with
         return None
+    if moved:  # another branch may have another config
+        return None if (_read_config(root) or "") in (
+            load_baseline_config(root) or "", read_at(root, moved.commit, CONFIG_NAME) or "") else previous
     return previous if (_read_config(root) or "") != (load_baseline_config(root) or "") else None
 
 
@@ -494,6 +503,8 @@ def save_baseline(root: Path, force: bool = False, new_session: bool = False) ->
     baseline is `baseline_refusal`, applied by the caller. `new_session=True` (the SessionStart
     hook) starts a fresh window: resets and accepted configs from before it are ignored.
     """
+    from .moves import save_head  # late import: moves imports this module
+
     head = _run(root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
     if head.returncode != 0:
         raise NothingToCheck("repository has no commits yet")
@@ -532,6 +543,7 @@ def save_baseline(root: Path, force: bool = False, new_session: bool = False) ->
     else:
         snapshot.write_text(config_text, encoding="utf-8")
     path.write_text(sha + "\n", encoding="utf-8")
+    save_head(root, sha)
     _remove_state(_reported_path(root))  # a fresh baseline: every finding blocks again
     if new_session:
         _session_path(root).write_text(now.isoformat() + "\n", encoding="utf-8")
@@ -675,19 +687,19 @@ MODES = ("ask", "auto")
 
 
 def _mode_path(root: Path) -> Path:
-    return _state_dir(root) / "mode"
+    return state_dir(root) / "mode"
 
 
 def _ignored_path(root: Path) -> Path:
-    return _state_dir(root) / "ignored.json"
+    return state_dir(root) / "ignored.json"
 
 
 def _ask_blocks_path(root: Path) -> Path:
-    return _state_dir(root) / "ask-blocks"
+    return state_dir(root) / "ask-blocks"
 
 
 def _ask_unavailable_path(root: Path) -> Path:
-    return _state_dir(root) / "ask-unavailable"
+    return state_dir(root) / "ask-unavailable"
 
 
 def _write_state(path: Path, text: str) -> None:
@@ -768,7 +780,7 @@ def ask_unavailable(root: Path) -> bool:
 
 
 def _reported_path(root: Path) -> Path:
-    return _state_dir(root) / "reported.json"
+    return state_dir(root) / "reported.json"
 
 
 def load_reported(root: Path) -> List[str]:
@@ -925,9 +937,10 @@ def _diff(root: Path, *args: str, pins: Tuple[str, ...] = (), errors: str = "rep
     return _run(root, *pins, *_DIFF_PIN, "diff", *_DIFF_FLAGS, *args, errors=errors, raw=True).stdout
 
 
-def _name_status(root: Path, base: str, pins: Tuple[str, ...] = ()) -> List[Tuple[str, Optional[str], str]]:
-    """Tracked changes as (status, old_path, path), in `git diff` order."""
-    out = _diff(root, "--name-status", "-z", base, pins=pins, errors=_PATHS)
+def _name_status(root: Path, base: str, pins: Tuple[str, ...] = (), extra: Tuple[str, ...] = ()) -> List[Tuple[str, Optional[str], str]]:
+    """Tracked changes as (status, old_path, path), in `git diff` order. `extra`: a commit to compare
+    with instead of the working tree."""
+    out = _diff(root, "--name-status", "-z", base, *extra, pins=pins, errors=_PATHS)
     fields = out.split("\0")
     entries: List[Tuple[str, Optional[str], str]] = []
     i = 0
@@ -1313,11 +1326,30 @@ def _kept_test_change(root: Path, path: str, old_text: str) -> Optional[FileChan
     return FileChange(path, None, "M", added, removed, old_text, new_text, None)
 
 
-def collect_changes(root: Path, base: str, explicit: bool = False) -> List[FileChange]:
+def _carried_over(root: Path, baseline: str) -> set:
+    """Paths of uncommitted edits from before the baseline that still look the same.
+
+    `git checkout` takes uncommitted edits along to the other branch. They are the user's."""
+    parent = commit_id(root, baseline + "^1")
+    stash = _run(root, "rev-list", "--parents", "-n", "1", baseline, check=False).stdout.split()
+    if parent is None or len(stash) < 3 or commit_id(root, "HEAD") is None:
+        return set()  # not a stash commit: there were no uncommitted edits
+    carried = set()
+    for status, _, path in _name_status(root, parent, extra=(baseline,)):
+        old = read_at(root, baseline, path)
+        now, reason = _read_disk(root, path)
+        if (old is None and not os.path.lexists(str(root / path))) or (old is not None and reason is None and now == old):
+            carried.add(path)
+    return carried
+
+
+def collect_changes(root: Path, base: str, explicit: bool = False, moved: bool = False) -> List[FileChange]:
     """Changes of the working tree versus `base`, including untracked files.
 
     `explicit`: the user named the base (`--base REF`), so the records of the saved baseline do not
     apply, even if both are the same commit.
+    `moved`: `base` stands in for the saved baseline after a switch of the branch (`moves.after_switch`),
+    so the baseline's records apply.
     """
     pins = _filter_pins(root)
     entries = _name_status(root, base, pins)
@@ -1339,7 +1371,10 @@ def collect_changes(root: Path, base: str, explicit: bool = False) -> List[FileC
             i += 1
     if i != len(sections):
         raise GitError("unexpected git diff output")
-    at_baseline = not explicit and base == load_baseline(root)
+    at_baseline = moved or (not explicit and base == load_baseline(root))
+    if moved:
+        carried = _carried_over(root, load_baseline(root) or base)
+        changes = [c for c in changes if c.path not in carried]
     record = _load_untracked_record(root) if at_baseline else {}
     flagged = _flagged_entries(root)
     if flagged:

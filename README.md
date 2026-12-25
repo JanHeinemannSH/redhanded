@@ -138,7 +138,7 @@ python3 <skill-dir>/scripts/run.py check      # before saying "done"
 ```
 
 - `baseline` saves the current working tree in `.git/redhanded/`.
-- `check` compares the working tree with the baseline, or with `HEAD` if there is no baseline.
+- `check` compares the working tree with the baseline, or with `HEAD` if there is no baseline. In a git worktree without a baseline it compares with the commit the worktree started at. After a switch to another branch it compares with that branch as it was at the baseline.
   - `--base REF` compares with a git ref instead, for example `--base origin/main`. It starts from the commit where your branch left that ref, so later work on `main` is not counted as yours.
   - `--json PATH` writes the JSON receipt to another path.
   - `--quiet` prints nothing. The JSON file and the exit code stay the same.
@@ -218,7 +218,7 @@ The same file is in [redhanded.config.example.json](redhanded.config.example.jso
 - **Weakened assertions.** An exact check that becomes a loose one is seen only when both check the same expression in the same test. A mock or `monkeypatch` added in a test is not seen either.
 - **Expected values and tolerances.** They are compared one line at a time, inside the same test. An assertion spread over several lines or a `parametrize` row is not seen. `expected-value-changed` only warns when other code or the test's input changed too.
 - **Tests switched off elsewhere.** For example a narrowed `testpaths`, a CI workflow whose trigger or branches changed, or `test.exclude` in `vite.config.*`.
-- **One baseline per checkout.** Two sessions in the same checkout share one baseline. Separate git worktrees have separate baselines.
+- **One baseline per checkout.** Two sessions in the same checkout share one baseline. Separate git worktrees have separate baselines. After a switch to another branch, new commits on the branch you left are not checked; the receipt names it.
 - **Threat model.** redhanded catches cheating patterns in the diff. It leaves traces when someone changes its config or baseline. An agent that deliberately runs redhanded's commands for humans (`accept-config`, `baseline --force`) or edits `.git/redhanded/` is out of scope. The skill forbids it. Nothing enforces it.
 
 All known misses are listed in [docs/limits.md](docs/limits.md).

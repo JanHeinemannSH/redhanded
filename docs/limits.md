@@ -134,7 +134,9 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 ## Sessions
 
 - **One baseline per checkout.** Two sessions in the same checkout share one baseline. The second session keeps a young baseline of a changed tree, so its check also covers the first session's changes. This also covers commits made since then, including your own: a test you deleted and committed between two sessions blocks the next session once. Run `baseline --force` to start fresh. Separate git worktrees have separate baselines. A baseline never moves between checkouts or clones.
-- **No baseline.** Without a saved baseline, `check` compares with `HEAD`. A cheat the agent has already committed is then not seen. A `baseline` run after the agent changed files takes those changes in, so they are not seen either.
+- **Another branch.** After a switch to a branch that existed when the baseline was saved, `check` compares with that branch as it was then. New commits on the branch you left are not checked, and the receipt says so. A new branch keeps the baseline, unless it starts at the tip of another branch. After a `git pull` or a rebase on the same branch, the changes of others still count: a test they deleted blocks once.
+- **A worktree without a baseline.** `check` compares with the commit the worktree was created at, or with the merge base of the main branch (`origin/HEAD`, `main` or `master`) if that is later. Git keeps the creation commit in the reflog, by default for 90 days.
+- **No baseline.** Without a saved baseline, `check` compares with `HEAD` in the main checkout. A cheat the agent has already committed is then not seen. A `baseline` run after the agent changed files takes those changes in, so they are not seen either.
 
 ## Scope
 
