@@ -174,6 +174,10 @@ On a block, the Stop hook asks the agent to call the `decide` tool of redhanded'
 
 The agent never answers the form. Without a screen (`claude -p`, CI), or when you close the form, redhanded falls back to auto mode for that stop. After 3 blocks in a row without a decision it only reports. The mode is stored per clone in `.git/redhanded/mode`; `/redhanded:mode auto` switches back. Tested with Claude Code 2.1.341 and 2.1.345.
 
+### Agree on the goal first
+
+`/redhanded:goal <what you want>` makes the agent ask what only you can know, show its assumptions and wait for your yes before it changes code. It is plain instructions: nothing is enforced. In a small test, agreeing on the goal first solved 10 of 10 vague tasks and Claude Code's `/goal` alone 6 of 10. The numbers and their limits are in [docs/goal.md](https://github.com/JanHeinemannSH/redhanded/blob/main/docs/goal.md).
+
 ### In CI
 
 On GitHub, add a workflow with the action:
