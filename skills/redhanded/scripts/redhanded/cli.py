@@ -41,6 +41,8 @@ from .git import (
     load_recent_accepted,
     load_reported,
     merge_base,
+    note_languages,
+    forget_languages,
     open_resets,
     read_regular_file,
     reset_ask_state,
@@ -57,6 +59,7 @@ from .model import Finding
 from .moves import Start, after_switch, worktree_start
 from .receipt import render_markdown, to_json
 from .rules import run_rules
+from .testfiles import unsupported_language
 
 DEFAULT_JSON = "redhanded.json"
 
@@ -306,8 +309,9 @@ def _gather(args: argparse.Namespace, cwd: Path, use_ignored: bool) -> Tuple[Any
 def _check(args: argparse.Namespace, cwd: Path, use_ignored: bool = False) -> Tuple[int, str, str, List[Any], bool]:
     """Run a check. Returns (exit code, verdict, markdown receipt, findings, whether it has more to tell)."""
     root, config, label, target, relative, changes, findings, note = _gather(args, cwd, use_ignored)
-    skipped = [c for c in changes if c.skipped_reason]
-    checked = len(changes) - len(skipped)
+    unsupported = [c for c in changes if unsupported_language(c.path)]
+    skipped = [c for c in changes if c.skipped_reason and not unsupported_language(c.path)]
+    checked = len(changes) - len(skipped) - len(unsupported)
     rules_off = sorted(rule for rule, severity in config["rules"].items() if severity == "off")
     accepted = [{"time": a.time.isoformat() if a.time else "unknown time", "sha1": a.sha1, "source": a.source}
                 for a in load_recent_accepted(root)]
@@ -315,17 +319,19 @@ def _check(args: argparse.Namespace, cwd: Path, use_ignored: bool = False) -> Tu
     if args.base and commit_exists(root, "HEAD") and merge_base(root, args.base) is None:
         notes.append("no common commit of {} and HEAD (a shallow clone?), so the tip of {} was compared".format(
             args.base, args.base))
-    receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes)
+    receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes, unsupported)
     # The verdict and the answer are settled; writing the receipt file is best effort.
     problem = _write_receipt(target, json.dumps(receipt, indent=2) + "\n")
     if problem:
         notes.append(problem)
-        receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes)
+        receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes, unsupported)
     elif relative and relative != DEFAULT_JSON:
         save_last_json(root, relative)  # `redhanded baseline` must not count it as a change
     code = 1 if receipt["verdict"] == "blocked" else 0
-    markdown = render_markdown(findings, label, checked, skipped, rules_off, accepted, notes)
-    return code, receipt["verdict"], markdown, findings, bool(skipped or notes)
+    # The hook runs after every turn: in a Go repository it says once per session that it checks nothing.
+    news = bool(args.hook) and note_languages(root, {str(unsupported_language(c.path)) for c in unsupported})
+    markdown = render_markdown(findings, label, checked, skipped, rules_off, accepted, notes, unsupported)
+    return code, receipt["verdict"], markdown, findings, bool(skipped or notes or news)
 
 
 def _hook_answer(
@@ -543,6 +549,7 @@ def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any
         if hook:  # a new session: no block count, fallback or ignore carries over
             reset_ask_state(repo_root(cwd))
             save_reported(repo_root(cwd), [])  # also when the old baseline was kept
+            forget_languages(repo_root(cwd))
         print(json.dumps({"systemMessage": message}) if hook else message)
         return 0
     ask = bool(hook) and load_mode(repo_root(cwd)) == "ask"

@@ -34,7 +34,7 @@ redhanded is an agent skill plus a small check script. The script reads the git 
 npx skills add JanHeinemannSH/redhanded
 ```
 
-You need only one of the two. The check script needs `python3` (3.9 or newer) and `git`, nothing else. It uses only the Python standard library. Tested on Linux with Claude Code. Other agents and Windows are untested.
+You need only one of the two. The check script needs `python3` (3.9 or newer) and `git`, nothing else. It uses only the Python standard library. The tests run on Linux and Windows. On Windows a normal Python install is enough (`python` or `py` instead of `python3`), and Git for Windows brings the shell that the hooks need. Tested with Claude Code on Linux. Other agents are untested.
 
 ## How it works
 
@@ -73,7 +73,7 @@ redhanded does not replace your review. It catches the known tricks, so your rev
 
 ## What it catches
 
-Python, JavaScript/TypeScript, C# (xUnit, NUnit, MSTest) and dbt. A **block** finding makes `check` exit with code 1. A **warn** finding is only reported.
+Python, JavaScript/TypeScript, C# (xUnit, NUnit, MSTest) and dbt. A **block** finding makes `check` exit with code 1. A **warn** finding is only reported. A change in another language (Go, Java, Ruby, a Jupyter notebook, ...) is listed on the receipt as not checked, and the verdict is `UNSUPPORTED` instead of `CLEAN`.
 
 | Rule | Default | Example |
 |---|---|---|
@@ -143,7 +143,7 @@ python3 <skill-dir>/scripts/run.py check      # before saying "done"
   - `--json PATH` writes the JSON receipt to another path.
   - `--quiet` prints nothing. The JSON file and the exit code stay the same.
 - Exit codes:
-  - `0`: no blocking finding.
+  - `0`: no blocking finding (verdict `clean`, `warn` or `unsupported`).
   - `1`: at least one blocking finding that is not allowed.
   - `2`: a usage, git or config error, for example not a git repo, no commits yet, an unknown ref, or an invalid `redhanded.config.json`.
 

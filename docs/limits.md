@@ -140,7 +140,8 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 
 ## Scope
 
-- **Languages.** Python, JavaScript/TypeScript, C# and dbt only.
+- **Languages.** Python, JavaScript/TypeScript, C# and dbt only. A changed file in another programming language is listed as not checked, and a receipt without findings then says `UNSUPPORTED`. The list goes by file extension and leaves out shell scripts, SQL outside dbt and file types it does not know. The Stop hook mentions each such language once per session.
+- **Windows.** The hooks and the MCP server need the `sh` of Git for Windows. If Claude Code does not find Git Bash, the hooks do not start.
 - **No GitHub Action yet.** You can run `check --base origin/main` in any CI job. It compares from the commit where the branch started. In a shallow clone git may not find that commit; `check` then compares with the tip of the ref and says so on the receipt.
 - **Ask mode.** The form needs a Claude Code with MCP elicitation (tested: 2.1.341 and 2.1.345). If the agent never calls `decide`, there is no form; redhanded then blocks up to 3 times and only reports after that. An allow from the form covers its rule in the whole file. A sabotaging agent could fake the answer: write `.git/redhanded/ignored.json` itself, or start `run.py mcp` and play Claude Code. Every allow from the form is a new line in `redhanded.config.json`, and the receipt shows "Config accepted ... (dialog)" for 12 hours, so a faked allow stays visible. A faked ignore lasts one stop.
 - **Threat model.** redhanded catches cheating patterns in the diff. It leaves traces when someone changes its config or baseline. An agent that deliberately runs redhanded's commands for humans (`accept-config`, `baseline --force`) or edits `.git/redhanded/` is out of scope. The skill forbids it. Nothing enforces it.

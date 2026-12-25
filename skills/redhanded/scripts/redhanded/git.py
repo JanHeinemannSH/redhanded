@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .model import FileChange, Finding
 from .testfiles import is_test_file, language_of
@@ -799,6 +799,30 @@ def save_reported(root: Path, keys: List[str]) -> None:
         _remove_state(_reported_path(root))
 
 
+def _languages_path(root: Path) -> Path:
+    return state_dir(root) / "unsupported-noted"
+
+
+def note_languages(root: Path, languages: Set[str]) -> bool:
+    """Remember the unsupported languages the user was told about; True if one of them is new."""
+    path = _languages_path(root)
+    try:
+        known = set(path.read_text(encoding="utf-8").splitlines())
+    except OSError:
+        known = set()
+    if languages <= known:
+        return False
+    try:
+        _write_state(path, "\n".join(sorted(known | languages)) + "\n")
+    except OSError:
+        pass  # not remembered: said again at the next stop
+    return True
+
+
+def forget_languages(root: Path) -> None:
+    _remove_state(_languages_path(root))
+
+
 def reset_ask_state(root: Path) -> None:
     """Forget the block counter, the unavailable marker and the ignored findings."""
     for path in (_ask_blocks_path(root), _ask_unavailable_path(root), _ignored_path(root)):
@@ -1326,7 +1350,7 @@ def _kept_test_change(root: Path, path: str, old_text: str) -> Optional[FileChan
     return FileChange(path, None, "M", added, removed, old_text, new_text, None)
 
 
-def _carried_over(root: Path, baseline: str) -> set:
+def _carried_over(root: Path, baseline: str) -> Set[str]:
     """Paths of uncommitted edits from before the baseline that still look the same.
 
     `git checkout` takes uncommitted edits along to the other branch. They are the user's."""

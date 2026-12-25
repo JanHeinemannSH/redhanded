@@ -12,6 +12,14 @@ _JS_TEST_DIRS = ("__tests__", "test", "tests", "spec", "e2e", "cypress")  # moch
 _CS_TEST_DIR = re.compile(r"^[Tt]ests?$|(?:[._-][Tt]|T)ests?$|^[Ss]pecs$|(?:[._-][Ss]|S)pecs$")
 _CS_TEST_STEM = re.compile(r"(?:Tests?|TestFixture|TestCases?|Specs)$")  # CartTests.cs; not `CustomerSpec.cs`
 _CS_OUTPUT_DIRS = ("bin", "obj")  # MSBuild output: generated, and not compiled as source
+# Languages with tests that redhanded has no rules for. A change in them is listed on the receipt as not checked.
+_UNSUPPORTED = {
+    "go": "Go", "java": "Java", "kt": "Kotlin", "kts": "Kotlin", "scala": "Scala", "groovy": "Groovy", "rb": "Ruby",
+    "rs": "Rust", "php": "PHP", "swift": "Swift", "m": "Objective-C or MATLAB", "mm": "Objective-C", "dart": "Dart",
+    "c": "C", "h": "C or C++", "cc": "C++", "cpp": "C++", "cxx": "C++", "hpp": "C++", "ex": "Elixir", "exs": "Elixir",
+    "erl": "Erlang", "clj": "Clojure", "hs": "Haskell", "lua": "Lua", "pl": "Perl", "t": "Perl", "r": "R", "jl": "Julia",
+    "fs": "F#", "vb": "Visual Basic", "zig": "Zig", "vue": "Vue", "svelte": "Svelte", "ipynb": "Jupyter notebook",
+}
 _DBT_EXTS = ("yml", "yaml", "sql")
 _MODELS_KEY = re.compile(r"^models\s*:", re.MULTILINE)
 
@@ -54,6 +62,11 @@ def is_test_file(path: str) -> bool:
     if ext == "sql":
         return "tests" in dirs
     return False
+
+
+def unsupported_language(path: str) -> Optional[str]:
+    """The language of a source file redhanded has no rules for, None for every other file."""
+    return _UNSUPPORTED.get(_split(path)[2])
 
 
 def _has_dbt_project(directory: Path) -> bool:

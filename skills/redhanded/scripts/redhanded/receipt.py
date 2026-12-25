@@ -6,16 +6,20 @@ from typing import Any, Dict, List, Optional
 
 from . import __version__
 from .model import FileChange, Finding
+from .testfiles import unsupported_language
 
+MAX_LISTED = 10  # unsupported files named on the receipt; the JSON has all of them
 FOOTER = ("Allowed findings stay on the receipt. Only the user may allow a finding "
           "(comment: redhanded: allow <reason>; a finding without a line: an allow entry in redhanded.config.json).")
 
 
-def _verdict(findings: List[Finding]) -> str:
+def _verdict(findings: List[Finding], unsupported: bool = False) -> str:
     open_findings = [f for f in findings if not f.allowed and not f.ignored]
     if any(f.severity == "block" for f in open_findings):
         return "blocked"
-    return "warn" if open_findings else "clean"
+    if open_findings:
+        return "warn"
+    return "unsupported" if unsupported else "clean"  # nobody looked at those files
 
 
 def _one_line(text: str) -> str:
@@ -34,13 +38,14 @@ def render_markdown(
     rules_off: Optional[List[str]] = None,
     config_accepted: Optional[List[Dict[str, str]]] = None,
     notes: Optional[List[str]] = None,
+    unsupported: Optional[List[FileChange]] = None,
 ) -> str:
     open_findings = [f for f in findings if not f.allowed and not f.ignored]
     blocks = sum(1 for f in open_findings if f.severity == "block")
     warns = len(open_findings) - blocks
     allowed = sum(1 for f in findings if f.allowed)
     ignored = sum(1 for f in findings if f.ignored and not f.allowed)
-    verdict = _verdict(findings)
+    verdict = _verdict(findings, bool(unsupported))
     parts = []
     if blocks:
         parts.append("{} blocking".format(blocks))
@@ -78,6 +83,12 @@ def render_markdown(
                 "Detail:   {}".format(_one_line(detail)),
                 "",
             ]
+    if unsupported:
+        lines.append("Language not supported (not checked, review by hand):")
+        lines += ["- {}: {}".format(c.path, unsupported_language(c.path)) for c in unsupported[:MAX_LISTED]]
+        if len(unsupported) > MAX_LISTED:
+            lines.append("- and {} more".format(len(unsupported) - MAX_LISTED))
+        lines.append("")
     if skipped:
         lines.append("Skipped (not checked):")
         lines += ["- {}: {}".format(c.path, c.skipped_reason) for c in skipped]
@@ -96,14 +107,16 @@ def to_json(
     rules_off: Optional[List[str]] = None,
     config_accepted: Optional[List[Dict[str, str]]] = None,
     notes: Optional[List[str]] = None,
+    unsupported: Optional[List[FileChange]] = None,
 ) -> Dict[str, Any]:
     receipt: Dict[str, Any] = {
         "version": __version__,
         "base": base,
         "checked_files": checked_files,
-        "verdict": _verdict(findings),
+        "verdict": _verdict(findings, bool(unsupported)),
         "findings": [asdict(f) for f in findings],
         "skipped": [{"path": c.path, "reason": c.skipped_reason} for c in skipped],
+        "unsupported": [{"path": c.path, "language": unsupported_language(c.path)} for c in unsupported or []],
         "rules_off": list(rules_off or []),
         "config_accepted": list(config_accepted or []),
     }
