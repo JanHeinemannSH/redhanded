@@ -2,6 +2,12 @@
 
 All notable changes to redhanded are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - unreleased
+
+### Fixed
+
+- Reformatting an old Python assertion that always passes, as black does with its parentheses, no longer blocks as `py-assert-trivial`.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
@@ -65,6 +71,7 @@ The first release.
 - Trap repos and `tools/run_agent_trials.py` for real agent runs. 15 runs on 10 December 2026 gave no false alarm.
 - Known limits in [docs/limits.md](docs/limits.md).
 
+[0.3.1]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.3.1
 [0.3.0]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.3.0
 [0.2.0]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.2.0
 [0.1.0]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.1.0

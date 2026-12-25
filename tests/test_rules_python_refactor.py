@@ -59,6 +59,21 @@ def test_one_new_test_replaces_only_one_old_one(make_repo):
     assert found == ["py-test-deleted"]
 
 
+# --- a reformatted assertion that always passed --------------------------------------------------
+
+SAME = 'def test_same():\n    call = make()\n    assert call == call, (\n        "equal to itself"\n    )\n'
+BLACK = 'def test_same():\n    call = make()\n    assert (\n        call == call\n    ), "equal to itself"\n'
+
+
+def test_a_reformatted_trivial_assertion_is_not_new(make_repo):
+    assert rules(make_repo, {"tests/test_s.py": SAME}, {"tests/test_s.py": BLACK}) == []
+
+
+def test_a_second_trivial_assertion_is_new(make_repo):
+    after = BLACK + BLACK.replace("test_same", "test_other")
+    assert rules(make_repo, {"tests/test_s.py": SAME}, {"tests/test_s.py": after}) == ["py-assert-trivial"]
+
+
 # --- assertions that move into a helper ----------------------------------------------------------
 
 OLD = """def test_a():
