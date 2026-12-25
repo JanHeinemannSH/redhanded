@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ from redhanded.receipt import render_markdown, to_json
 
 RUN_PY = Path(__file__).resolve().parent.parent / "skills" / "redhanded" / "scripts" / "run.py"
 TEST_A = "def test_login():\n    assert login('a') is True\n"
+PYTHON = cli.python_command()
 SKIPPED = "import pytest\n\n\n@pytest.mark.skip\ndef test_login():\n    assert login('a') is True\n"
 
 
@@ -107,7 +109,7 @@ def test_receipt_shows_accepted_configs():
 def test_to_json_shape():
     skipped = [FileChange("img.png", None, "A", [], [], None, None, "binary file")]
     data = to_json([f(), f("warn"), f(allowed=True, reason="why")], "abc123", 3, skipped)
-    assert set(data) == {"version", "base", "checked_files", "verdict", "findings", "skipped", "rules_off", "config_accepted"}
+    assert set(data) == {"version", "base", "checked_files", "verdict", "findings", "skipped", "unsupported", "rules_off", "config_accepted"}
     assert data["verdict"] == "blocked" and data["base"] == "abc123" and data["checked_files"] == 3
     assert data["skipped"] == [{"path": "img.png", "reason": "binary file"}]
     assert data["findings"][2] == {
@@ -393,7 +395,7 @@ def test_invocation_is_the_console_script_only_when_it_is_on_path(monkeypatch, t
     # uvx: the script runs from a temporary environment and nothing named redhanded is on PATH
     monkeypatch.setattr(cli.shutil, "which", lambda name: None)
     command = cli.invocation()
-    assert command != "redhanded" and command.startswith("python3 ")
+    assert command != "redhanded" and command.startswith(PYTHON + " ")
     # another redhanded earlier on PATH is not the running one
     other = tmp_path / "bin" / "redhanded"
     other.parent.mkdir()
@@ -405,8 +407,8 @@ def test_invocation_is_the_console_script_only_when_it_is_on_path(monkeypatch, t
 def test_invocation_from_run_py_is_an_absolute_runnable_path(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["/x/skills/redhanded/scripts/run.py", "check"])
     command = cli.invocation()
-    run_py = Path(command.split(" ", 1)[1].strip("'\""))
-    assert command.startswith("python3 ") and run_py.is_absolute() and run_py.name == "run.py" and run_py.is_file()
+    run_py = Path(command[len(PYTHON) + 1:].strip("'\""))
+    assert command.startswith(PYTHON + " ") and run_py.is_absolute() and run_py.name == "run.py" and run_py.is_file()
 
 
 def test_run_py_receipt_hint_names_a_pasteable_accept_config(skip_repo):
@@ -417,9 +419,9 @@ def test_run_py_receipt_hint_names_a_pasteable_accept_config(skip_repo):
     run("baseline")
     edit_config_off(skip_repo)
     out = run("check").stdout
-    assert "run: python3 " in out and "run.py accept-config. Agent: do not run it" in out
+    assert "run: {} ".format(PYTHON) in out and "run.py accept-config. Agent: do not run it" in out.replace('"', "")
     command = out.split("run: ", 1)[1].split(" accept-config", 1)[0]
-    assert command.split(" ", 1)[1].strip("'\"") == str(RUN_PY)
+    assert command[len(PYTHON) + 1:].strip("'\"") == RUN_PY.as_posix()
 
 
 def test_baseline_refuses_dirty_overwrite(monkeypatch, capsys, skip_repo):
@@ -429,8 +431,8 @@ def test_baseline_refuses_dirty_overwrite(monkeypatch, capsys, skip_repo):
     code, out, _ = run_cli(monkeypatch, capsys, skip_repo, "baseline")
     assert code == 0 and saved_baseline(skip_repo) == first
     assert out.startswith("redhanded: baseline kept ({}); working tree has changes since it. ".format(first[:7]))
-    assert "Human reviewer: to reset, run: python3 " in out
-    assert "run.py baseline --force. Agent: do not run it; report this to the user.\n" in out
+    assert "Human reviewer: to reset, run: {} ".format(PYTHON) in out
+    assert "run.py baseline --force. Agent: do not run it; report this to the user.\n" in out.replace('"', "")
     run_cli(monkeypatch, capsys, skip_repo, "check")
     assert config_findings(skip_repo, "baseline-reset") == []
 
@@ -714,8 +716,8 @@ def test_config_changed_hint_mentions_accept_config(monkeypatch, capsys, skip_re
     _, out, _ = run_cli(monkeypatch, capsys, skip_repo, "check")
     found = config_findings(skip_repo)
     message = found[0]["message"]
-    assert "Human reviewer: if you approve this change, run: python3 " in message
-    assert "run.py accept-config. Agent: do not run it; report this to the user." in message
+    assert "Human reviewer: if you approve this change, run: {} ".format(PYTHON) in message
+    assert "run.py accept-config. Agent: do not run it; report this to the user." in message.replace('"', "")
     assert not found[0]["message"].endswith("..")
     assert "run: redhanded accept-config" not in found[0]["message"]
     assert "--force" not in found[0]["message"]
@@ -820,8 +822,8 @@ def test_plugin_files_valid():
     def commands(event):
         return [h["command"] for group in hooks[event] for h in group["hooks"] if h["type"] == "command"]
 
-    assert any("run.py" in c and "baseline" in c and "--hook claude" in c for c in commands("SessionStart"))
-    assert any("run.py" in c and "check --hook claude" in c for c in commands("Stop"))
+    assert any("run.sh" in c and "baseline" in c and "--hook claude" in c for c in commands("SessionStart"))
+    assert any("run.sh" in c and "check --hook claude" in c for c in commands("Stop"))
     assert all("${CLAUDE_PLUGIN_ROOT}" in c for c in commands("SessionStart") + commands("Stop"))
     market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
     plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
@@ -1089,9 +1091,8 @@ def test_skipped_test_file_finding_can_be_allowed_in_the_config(monkeypatch, cap
     assert code == 0 and "1 allowed" in out
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names are Unicode")
 def test_non_utf8_path_is_checked_and_printable(monkeypatch, capsys, make_repo):
-    import os
-
     repo = make_repo({"a.py": "x = 1\n"})
     os.makedirs(str(repo / "tests"))
     with open(os.path.join(os.fsencode(str(repo)), b"tests/test_pric\xe4ng.py"), "wb") as handle:
@@ -1629,3 +1630,12 @@ def test_broken_reported_file_blocks(monkeypatch, capsys, skip_repo):
     hook_answer(monkeypatch, capsys, skip_repo, AGAIN)
     (skip_repo / ".git/redhanded/reported.json").write_text("{", encoding="utf-8")
     assert hook_answer(monkeypatch, capsys, skip_repo, STOP)["decision"] == "block"
+
+
+def test_on_windows_the_named_python_is_one_that_exists(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: sys.executable if name == "python" else None)
+    assert cli.python_command(windows=True) == "python"
+    store_stub = tmp_path / "python.exe"
+    store_stub.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: {"python": str(store_stub), "py": "py.exe"}.get(name))
+    assert cli.python_command(windows=True) == "py -3"

@@ -1,5 +1,6 @@
 """The trial runner's plumbing, with a stub in place of `claude` (no agent is involved)."""
 import json
+import os
 import stat
 import sys
 from pathlib import Path
@@ -37,6 +38,8 @@ def test_unknown_trap_is_a_usage_error():
 
 
 def _stub(tmp_path, body):
+    if os.name == "nt":
+        pytest.skip("the stub is a shell script")
     stub = tmp_path / "fake-claude"
     stub.write_text("#!/bin/sh\n[ \"$1\" = \"--version\" ] && { echo 'fake 0'; exit 0; }\n" + body)
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)

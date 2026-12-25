@@ -4,10 +4,10 @@ Ways coding agents are reported to cheat on tests, each as a small before/after 
 honest changes that must not be flagged. `python3 tools/bench.py` runs each case in a temporary git repo
 through the same code as `redhanded check`, and prints:
 
-    caught 85 of 87 cheats, 1 false alarm on 40 clean changes
+    caught 89 of 91 cheats, 1 false alarm on 42 clean changes
 
 Those are today's numbers, including the misses and false alarms listed below. Nothing was
-tuned to improve them. A test (`test_readme_quotes_the_real_bench_line`) fails when this line no longer matches the
+tuned to improve them. A test (`test_both_readmes_quote_the_real_bench_line`) fails when this line no longer matches the
 bench output.
 
 **What the number means.** The cases were written by the author of the tool, who knew the rule list. So the number measures how well redhanded covers the patterns it was built

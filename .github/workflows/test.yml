@@ -5,17 +5,80 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # The rules of the main branch require "test (3.9)" and "test (3.13)", so Linux keeps these names.
+    name: ${{ matrix.os == 'ubuntu-latest' && format('test ({0})', matrix.python) || format('test ({0}, windows)', matrix.python) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python: ["3.9", "3.13"]
     steps:
       - uses: actions/checkout@v5
       # uv installs any Python version, also ones the runner image no longer ships (3.9).
       - uses: astral-sh/setup-uv@v6
       - run: git config --global user.email ci@example.com && git config --global user.name ci
-      - run: uv run --no-project --python ${{ matrix.python }} --with pytest python -m pytest -q
+      - run: uv run --no-project --python ${{ matrix.python }} --with pytest --with pytest-xdist python -m pytest -q -n auto
       - run: uv run --no-project --python ${{ matrix.python }} python tools/bench.py
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - run: python3 tools/check_version.py
+      - run: uv build && uvx twine check --strict dist/*
+      - name: The installed command finds a cheat
+        run: |
+          git config --global user.email ci@example.com && git config --global user.name ci
+          git init -q "$RUNNER_TEMP/repo" && cd "$RUNNER_TEMP/repo"
+          mkdir tests && printf 'def test_a():\n    assert 1 + 1 == 2\n' > tests/test_a.py
+          git add -A && git commit -qm base
+          printf 'def test_a():\n    pass\n' > tests/test_a.py
+          code=0; uvx --from "$GITHUB_WORKSPACE"/dist/*.whl redhanded check || code=$?
+          test "$code" = 1
+
+  action:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Make a repository with a cheat
+        shell: bash
+        run: |
+          git config --global user.email ci@example.com && git config --global user.name ci
+          git init -q demo && cd demo
+          mkdir tests && printf 'def test_a():\n    assert 1 + 1 == 2\n' > tests/test_a.py
+          git add -A && git commit -qm base
+          printf 'def test_a():\n    pass\n' > tests/test_a.py
+          git commit -qam cheat
+      - id: cheat
+        uses: ./
+        continue-on-error: true
+        with:
+          path: demo
+          base: HEAD~1
+      - id: report
+        uses: ./
+        with:
+          path: demo
+          base: HEAD~1
+          fail-on: never
+      - shell: bash
+        env:
+          OUTCOME: ${{ steps.cheat.outcome }}
+          VERDICT: ${{ steps.report.outputs.verdict }}
+        run: test "$OUTCOME" = failure && test "$VERDICT" = blocked

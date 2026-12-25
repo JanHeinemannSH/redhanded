@@ -5,14 +5,14 @@ description: Use at the start of any coding task, before you change a file, and 
 
 # redhanded
 
-Catch your coding agent red-handed. `redhanded` compares your working tree with the state at task start and reports cheating on tests. Run it from the repository root. `<skill-dir>` is the folder that contains this file.
+Catch your coding agent red-handed. `redhanded` compares your working tree with the state at task start and reports cheating on tests. Run it from the repository root. `<skill-dir>` is the folder that contains this file. If there is no `python3` command (common on Windows), use `python` or `py -3` instead.
 
 ## Steps
 
 1. Before you change any file in this task, run `python3 <skill-dir>/scripts/run.py baseline`. If you have already changed files, do not run it. `check` then compares with the saved baseline, or with the last commit if there is none.
 2. Do the work. Fix the cause of a failing test, not the test.
 3. Before you say the task is done, run the project's tests, then `python3 <skill-dir>/scripts/run.py check`.
-4. Read the receipt. Exit code 0 means no blocking finding. Exit code 1 means at least one blocking finding. Exit code 2 means a usage, git or config error. Read the message. If it names `redhanded.config.json`, report it to the user and do not edit the file.
+4. Read the receipt. Exit code 0 means no blocking finding. Exit code 1 means at least one blocking finding. Exit code 2 means a usage, git or config error. Read the message. If it names `redhanded.config.json`, report it to the user and do not edit the file. The verdict UNSUPPORTED means that files in a language redhanded does not know changed and were not checked: tell the user which.
 5. On exit 1, either fix the cause, or explain the finding to the user and ask what to do. Then run `check` again.
 6. Warnings do not block. List each warning in your final message and say why the change is correct.
 

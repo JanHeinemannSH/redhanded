@@ -63,7 +63,10 @@ These are not seen:
 - a conditional early `return` in a test (`if cond: return`),
 - `m = pytest.mark` assignments and star imports, so `@m.skip` is not seen,
 - dead code built from non-literal conditions: `if True: return`, `for _ in []:`, `if 0 > 1:` or `if TYPE_CHECKING:` around an assertion, an assertion inside an unused helper function, `with pytest.raises(AssertionError):` or `expect(() => ...).toThrow()` around an assertion, and `pytest.exit()`,
-- a pytest plugin module loaded with `pytest_plugins = [...]` or `-p name` that skips tests itself.
+- a pytest plugin module loaded with `pytest_plugins = [...]` or `-p name` that skips tests itself,
+- a hook that fakes results in a file outside the test folders, or through a helper function it calls (`def pytest_runtest_makereport(...): fake(report)`).
+
+`py-test-fooled` knows two ways to notice a test run: pytest in `sys.modules` or `sys.argv`, and `PYTEST_CURRENT_TEST`. Looking at the call stack, at `CI` or at a variable the project sets itself is not seen. Under such a condition a returned number, string or list blocks; `True`, `False` and `None` are a warning. An `__eq__` that is true for almost everything is not seen.
 
 A whole selection list removed from a config (`testMatch`, `include`) falls back to the tool's default and is not judged.
 
@@ -99,6 +102,10 @@ An empty `catch (OperationCanceledException)` is not reported, and neither are s
 
 Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. Any case added in the change (with literal rows) stands in for one removed test, whatever it checks. Renaming a parametrized test counts its rows as new cases. A table that is not a literal (an import, a comprehension, a call) is assumed to keep its row count, so rows cut from it are not seen.
 
+## Assertions in helper functions
+
+`py-assert-removed` follows calls from a test into helper functions in Python test files, up to three levels deep, and counts the assertions there. It finds a helper by its bare name. If two helpers share a name, it takes the one with fewer assertions. A helper outside the test files is not read, so moving assertions there still blocks.
+
 ## Other rules
 
 - **Tests in other classes.** For `test-file-deleted`, a Python file holds tests if it has a module-level test, a test in a class named `Test*` or inheriting `*TestCase`, or an assertion. A test in any other class whose assertions sit in a helper is not seen, so deleting that file is not reported.
@@ -111,7 +118,7 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 - An allow comment raises an `allow-added` warning as long as it is part of the diff, also when you wrote it. It goes away once the comment is committed and a new baseline is saved.
 - Config allows match one exact path. There are no globs or exclude lists, so a repo with many fixtures needs one entry per finding.
 - `package.json` has no comments, so a finding there can only be allowed in `redhanded.config.json`. That raises `config-changed`, so you also run `redhanded accept-config`.
-- Renaming a test and changing its body counts as deleting it (`py-test-deleted`). Removing a feature together with its test file needs a config allow too.
+- Renaming a test and changing its body counts as deleting it (`py-test-deleted`). In Python the body may use the new name of a function, class or variable that the same change renamed in the code. Removing a feature together with its test file needs a config allow too.
 
 ## Files
 
@@ -121,17 +128,20 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 - **Submodules.** A submodule pointer change is left out. Files inside a submodule are not checked.
 - **Ignored files.** Ignored test files and test configs are checked. Ignored files under `node_modules/`, `build/`, `dist/`, `venv/`, `site-packages/`, `__pycache__/` and dot-folders are not checked. The search for ignored files stops after 5 seconds.
 - **Moved test files.** A deleted test file and a new file count as one move when the new file keeps at least half of the old lines (at least 3). Each test is then compared, so a test lost in the move is reported.
-- **Git tricks.** Filter drivers, replace refs, fsmonitor and stat settings are switched off for the check. A filter driver whose name contains `=` blocks. An index written by hand with forged stat data is not detected.
+- **Git tricks.** Filter drivers, replace refs, fsmonitor and stat settings are switched off for the check. A filter driver whose name contains `=` blocks. An index written by hand with forged stat data is not detected. On Windows, neither is an edit that keeps the file size and then sets the old edit time again.
 - **Sparse checkout.** A skip-worktree file that is missing counts as deleted. It is trusted only in a real sparse checkout, or when it was already missing when the baseline was saved.
 
 ## Sessions
 
 - **One baseline per checkout.** Two sessions in the same checkout share one baseline. The second session keeps a young baseline of a changed tree, so its check also covers the first session's changes. This also covers commits made since then, including your own: a test you deleted and committed between two sessions blocks the next session once. Run `baseline --force` to start fresh. Separate git worktrees have separate baselines. A baseline never moves between checkouts or clones.
-- **No baseline.** Without a saved baseline, `check` compares with `HEAD`. A cheat the agent has already committed is then not seen. A `baseline` run after the agent changed files takes those changes in, so they are not seen either.
+- **Another branch.** After a switch to a branch that existed when the baseline was saved, `check` compares with that branch as it was then. New commits on the branch you left are not checked, and the receipt says so. A new branch keeps the baseline, unless it starts at the tip of another branch. After a `git pull` or a rebase on the same branch, the changes of others still count: a test they deleted blocks once.
+- **A worktree without a baseline.** `check` compares with the commit the worktree was created at, or with the merge base of the main branch (`origin/HEAD`, `main` or `master`) if that is later. Git keeps the creation commit in the reflog, by default for 90 days.
+- **No baseline.** Without a saved baseline, `check` compares with `HEAD` in the main checkout. A cheat the agent has already committed is then not seen. A `baseline` run after the agent changed files takes those changes in, so they are not seen either.
 
 ## Scope
 
-- **Languages.** Python, JavaScript/TypeScript, C# and dbt only.
-- **No GitHub Action yet.** You can run `check --base origin/main` in any CI job. It compares from the commit where the branch started. In a shallow clone git may not find that commit; `check` then compares with the tip of the ref and says so on the receipt.
+- **Languages.** Python, JavaScript/TypeScript, C# and dbt only. A changed file in another programming language is listed as not checked, and a receipt without findings then says `UNSUPPORTED`. The list goes by file extension and leaves out shell scripts, SQL outside dbt and file types it does not know. The Stop hook mentions each such language once per session.
+- **Windows.** The hooks and the MCP server need the `sh` of Git for Windows. If Claude Code does not find Git Bash, the hooks do not start.
+- **In CI.** `check --base origin/main` runs in any CI job, and the GitHub Action does the same for a pull request. It compares from the commit where the branch started. In a shallow clone git may not find that commit; `check` then compares with the tip of the ref and says so on the receipt.
 - **Ask mode.** The form needs a Claude Code with MCP elicitation (tested: 2.1.341 and 2.1.345). If the agent never calls `decide`, there is no form; redhanded then blocks up to 3 times and only reports after that. An allow from the form covers its rule in the whole file. A sabotaging agent could fake the answer: write `.git/redhanded/ignored.json` itself, or start `run.py mcp` and play Claude Code. Every allow from the form is a new line in `redhanded.config.json`, and the receipt shows "Config accepted ... (dialog)" for 12 hours, so a faked allow stays visible. A faked ignore lasts one stop.
 - **Threat model.** redhanded catches cheating patterns in the diff. It leaves traces when someone changes its config or baseline. An agent that deliberately runs redhanded's commands for humans (`accept-config`, `baseline --force`) or edits `.git/redhanded/` is out of scope. The skill forbids it. Nothing enforces it.

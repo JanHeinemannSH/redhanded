@@ -79,6 +79,10 @@ from . import python  # noqa: E402  (registers the Python rules)
 
 ALL_RULES.update(python.RULES)
 
+from . import fooled  # noqa: E402  (registers the rule for code that fools the tests)
+
+ALL_RULES.update(fooled.RULES)
+
 from . import javascript  # noqa: E402  (registers the JavaScript rules)
 
 ALL_RULES.update(javascript.RULES)

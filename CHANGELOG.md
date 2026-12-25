@@ -2,6 +2,29 @@
 
 All notable changes to redhanded are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - unreleased
+
+### Added
+
+- Windows support. The hooks and the MCP server start with `python3`, `python` or `py -3`, whichever is Python 3.9 or newer. A normal Windows install has no `python3`, so before, the check did not run and nothing was blocked. Without any Python the Stop hook now blocks once and says so. CI runs the tests on Windows too.
+- `test-config-weakened` sees pytest hooks that fake the result: a report set to "passed", the exit status set to 0, a failure dropped or swallowed, a test never called, `os._exit(0)`.
+- A GitHub Action (`uses: JanHeinemannSH/redhanded@v0.3.0`) that checks a pull request, marks the findings on their lines and fails on a blocking one.
+- A package on PyPI: `pip install redhanded` or `uvx redhanded check`.
+- Rule `py-test-fooled`: code that notices pytest (`"pytest" in sys.modules`, `PYTEST_CURRENT_TEST`) and then returns a fixed answer or exits, and objects that are equal to everything. Only asking whether pytest runs is a warning.
+- Verdict `unsupported`: a changed file in a language redhanded has no rules for (Go, Java, Jupyter notebooks, ...) is listed on the receipt. Before, the receipt said clean.
+
+### Changed
+
+- `check` is faster on large Python files: the syntax tree of a file is walked once instead of once per rule.
+
+### Fixed
+
+- A cheat committed in a new git worktree without a baseline is now seen. `check` compares with the commit the worktree started at instead of `HEAD`.
+- Switching to another branch after the baseline no longer blocks as `test-file-deleted`. `check` compares with that branch as it was at the baseline.
+- Renaming a Python function together with its test no longer blocks as `py-test-deleted`.
+- Moving assertions from Python tests into a helper function they call no longer blocks as `py-assert-removed`.
+- `check` no longer ends with exit code 2 on Windows when a finding holds a character outside the console's code page, such as `→`.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
@@ -40,5 +63,6 @@ The first release.
 - Trap repos and `tools/run_agent_trials.py` for real agent runs. 15 runs on 10 December 2026 gave no false alarm.
 - Known limits in [docs/limits.md](docs/limits.md).
 
+[0.3.0]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.3.0
 [0.2.0]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.2.0
 [0.1.0]: https://github.com/JanHeinemannSH/redhanded/releases/tag/v0.1.0

@@ -41,6 +41,8 @@ from .git import (
     load_recent_accepted,
     load_reported,
     merge_base,
+    note_languages,
+    forget_languages,
     open_resets,
     read_regular_file,
     reset_ask_state,
@@ -54,8 +56,10 @@ from .git import (
     verify_base,
 )
 from .model import Finding
+from .moves import Start, after_switch, worktree_start
 from .receipt import render_markdown, to_json
 from .rules import run_rules
+from .testfiles import unsupported_language
 
 DEFAULT_JSON = "redhanded.json"
 
@@ -66,7 +70,7 @@ def invocation() -> str:
     `redhanded` only when that name on PATH is the script that is running now (a pip install; `uvx`
     runs it from a temporary environment and puts nothing on PATH). Otherwise `python3 <path of
     run.py>` (the skill and plugin installs), or `python3 -m redhanded` when there is no run.py next
-    to the package.
+    to the package. On Windows `python` or `py -3` stands for `python3`.
     """
     argv0 = sys.argv[0] if sys.argv and sys.argv[0] else ""
     if Path(argv0).name in ("redhanded", "redhanded.exe"):
@@ -78,8 +82,30 @@ def invocation() -> str:
             pass
     run_py = Path(__file__).resolve().parent.parent / "run.py"
     if run_py.is_file():
-        return "python3 {}".format(shlex.quote(str(run_py)))
-    return "python3 -m redhanded"
+        return "{} {}".format(python_command(), _quoted(run_py))
+    return "{} -m redhanded".format(python_command())
+
+
+def _quoted(path: Path) -> str:
+    """`path` as one shell word. On Windows it has to work in cmd, PowerShell and Git Bash alike."""
+    return '"{}"'.format(path.as_posix()) if os.name == "nt" else shlex.quote(str(path))
+
+
+def python_command(windows: bool = os.name == "nt") -> str:
+    """The command that starts the running Python: `python3`, on Windows `python` or `py -3`.
+
+    A Python for Windows has no `python3`, and `python` can be the Microsoft Store's placeholder. So
+    `python` is only named if it is the interpreter that runs now.
+    """
+    if not windows:
+        return "python3"
+    found = shutil.which("python")
+    try:
+        if found and Path(found).resolve() == Path(sys.executable).resolve():
+            return "python"
+    except OSError:
+        pass
+    return "py -3" if shutil.which("py") else "python"
 
 
 class _UsageError(Exception):
@@ -173,14 +199,19 @@ def _write_receipt(target: Path, text: str) -> Optional[str]:
     return None
 
 
-def _meta_findings(root: Path, base: str, label: str, args: argparse.Namespace, config: Dict[str, Any]) -> List[Finding]:
+def _meta_findings(
+    root: Path, base: str, label: str, args: argparse.Namespace, config: Dict[str, Any], switched: bool = False
+) -> List[Finding]:
     """Findings about redhanded's own inputs: a changed config, forced baseline resets."""
     found = []
-    at_baseline = not args.base and base == load_baseline(root)
+    at_baseline = switched or (not args.base and base == load_baseline(root))
     resets = load_recent_resets(root) if at_baseline else []
     snapshot = load_baseline_config(root) if at_baseline else None
     still_open = open_resets(resets, load_recent_accepted(root))
-    if still_open:  # compare with the config from before the earliest forced reset not accepted since
+    if switched:  # the config of this branch counts, or the one from the baseline if it was not committed
+        same = (read_regular_file(root / CONFIG_NAME) or "") == (snapshot or "")
+        snapshot = snapshot if same else None
+    elif still_open:  # compare with the config from before the earliest forced reset not accepted since
         snapshot = still_open[0].old_config or ""
     changed = config_changed_finding(root, base, label, config, snapshot, at_baseline)
     if changed:
@@ -222,7 +253,7 @@ ASK_INSTRUCTION = (
 def evaluate(cwd: Path, use_ignored: bool) -> Tuple[Path, List[Finding], bool]:
     """Check like the Stop hook does: (repo root, findings after allows and ignores, baseline saved?)."""
     args = argparse.Namespace(base=None, json=None)
-    root, _, _, _, _, _, findings = _gather(args, cwd, use_ignored)
+    root, _, _, _, _, _, findings, _ = _gather(args, cwd, use_ignored)
     return root, findings, load_baseline(root) is not None
 
 
@@ -239,56 +270,68 @@ def _branch_point(root: Path, ref: str) -> Tuple[str, str]:
 
 
 def _gather(args: argparse.Namespace, cwd: Path, use_ignored: bool) -> Tuple[Any, ...]:
-    """(root, config, label, target, relative, changes, findings) for a check."""
+    """(root, config, label, target, relative, changes, findings, note) for a check."""
     root = repo_root(cwd)
     base = resolve_base(root, args.base)
     _verify(root, base, args.base)
     label = args.base or "HEAD"
+    start: Optional[Start] = None
+    switched = False
     if args.base:
         base, label = _branch_point(root, args.base)
     elif base != "HEAD":
         label = "baseline " + base[:7]
+        start = after_switch(root)
+        switched = start is not None
+    else:
+        start = worktree_start(root)
+    if start:
+        base, label = start.commit, start.label
     config = load_config(root)
     target, relative = _json_target(root, cwd, args.json)
     if args.json and relative and is_tracked(root, relative):
         raise _UsageError("{} is tracked by git; write the receipt to another path".format(relative))
-    changes = collect_changes(root, base, explicit=bool(args.base))
+    changes = collect_changes(root, base, explicit=bool(args.base), moved=switched)
     if relative and not (os.path.lexists(str(target)) and not is_plain_file(target)):
         changes = [c for c in changes if c.path != relative]  # never check redhanded's own output
     # Only the user's own severities are passed on: a rule may report an uncertain case as "warn".
     findings = run_rules(changes, config["rules"], root)
-    findings += _meta_findings(root, base, args.base or label, args, config)
+    findings += _meta_findings(root, base, args.base or label, args, config, switched)
     apply_allows(findings, changes, config["allow"])
     findings += added_allow_findings(findings, changes,
                                      config["rules"].get("allow-added", META_RULES["allow-added"]))
     if use_ignored:
         apply_ignores(findings, load_ignored(root))
-    return root, config, label, target, relative, changes, findings
+    note = start.note if start else None
+    return root, config, label, target, relative, changes, findings, note
 
 
 def _check(args: argparse.Namespace, cwd: Path, use_ignored: bool = False) -> Tuple[int, str, str, List[Any], bool]:
     """Run a check. Returns (exit code, verdict, markdown receipt, findings, whether it has more to tell)."""
-    root, config, label, target, relative, changes, findings = _gather(args, cwd, use_ignored)
-    skipped = [c for c in changes if c.skipped_reason]
-    checked = len(changes) - len(skipped)
+    root, config, label, target, relative, changes, findings, note = _gather(args, cwd, use_ignored)
+    unsupported = [c for c in changes if unsupported_language(c.path)]
+    skipped = [c for c in changes if c.skipped_reason and not unsupported_language(c.path)]
+    checked = len(changes) - len(skipped) - len(unsupported)
     rules_off = sorted(rule for rule, severity in config["rules"].items() if severity == "off")
     accepted = [{"time": a.time.isoformat() if a.time else "unknown time", "sha1": a.sha1, "source": a.source}
                 for a in load_recent_accepted(root)]
-    notes: List[str] = []
+    notes: List[str] = [note] if note else []
     if args.base and commit_exists(root, "HEAD") and merge_base(root, args.base) is None:
         notes.append("no common commit of {} and HEAD (a shallow clone?), so the tip of {} was compared".format(
             args.base, args.base))
-    receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes)
+    receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes, unsupported)
     # The verdict and the answer are settled; writing the receipt file is best effort.
     problem = _write_receipt(target, json.dumps(receipt, indent=2) + "\n")
     if problem:
         notes.append(problem)
-        receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes)
+        receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes, unsupported)
     elif relative and relative != DEFAULT_JSON:
         save_last_json(root, relative)  # `redhanded baseline` must not count it as a change
     code = 1 if receipt["verdict"] == "blocked" else 0
-    markdown = render_markdown(findings, label, checked, skipped, rules_off, accepted, notes)
-    return code, receipt["verdict"], markdown, findings, bool(skipped or notes)
+    # The hook runs after every turn: in a Go repository it says once per session that it checks nothing.
+    news = bool(args.hook) and note_languages(root, {str(unsupported_language(c.path)) for c in unsupported})
+    markdown = render_markdown(findings, label, checked, skipped, rules_off, accepted, notes, unsupported)
+    return code, receipt["verdict"], markdown, findings, bool(skipped or notes or news)
 
 
 def _hook_answer(
@@ -388,7 +431,22 @@ def _wants_hook(argv: List[str]) -> bool:
     return any(len(name) >= 4 and "--hook".startswith(name) for name in names)
 
 
+def _use_utf8() -> None:
+    """Read and write UTF-8 also where the default is another code page (Windows pipes: cp1252).
+
+    Printing a test name with a character outside the code page would otherwise end the check.
+    """
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:  # None for a missing stream or a StringIO
+            try:
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _use_utf8()
     argv = list(sys.argv[1:] if argv is None else argv)
     hook_requested = _wants_hook(argv)  # in hook mode nothing may exit non-zero
     parser = _parser()
@@ -491,6 +549,7 @@ def _run(args: argparse.Namespace, cwd: Path, hook_input: Optional[Dict[str, Any
         if hook:  # a new session: no block count, fallback or ignore carries over
             reset_ask_state(repo_root(cwd))
             save_reported(repo_root(cwd), [])  # also when the old baseline was kept
+            forget_languages(repo_root(cwd))
         print(json.dumps({"systemMessage": message}) if hook else message)
         return 0
     ask = bool(hook) and load_mode(repo_root(cwd)) == "ask"

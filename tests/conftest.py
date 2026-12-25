@@ -29,7 +29,7 @@ def write(repo, files):
     for rel, content in files.items():
         p = Path(repo) / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
+        p.write_bytes(content.encode("utf-8"))  # the same bytes on Windows, no CRLF
 
 
 def delete(repo, path):
@@ -42,6 +42,22 @@ def _no_git_env(monkeypatch):
     for key in list(os.environ):
         if key.startswith("GIT_"):
             monkeypatch.delenv(key)
+
+
+@pytest.fixture(autouse=os.name == "nt")
+def _skip_without_symlink_rights(monkeypatch):
+    """Windows lets only administrators and developer mode create symlinks: such a test is skipped there."""
+    symlink = os.symlink
+
+    def symlink_or_skip(*args, **kwargs):
+        try:
+            symlink(*args, **kwargs)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("no right to create symlinks")
+            raise
+
+    monkeypatch.setattr(os, "symlink", symlink_or_skip)
 
 
 @pytest.fixture
@@ -68,6 +84,9 @@ def fifo_link(tmp_path):
     """`link(repo, rel)` makes `rel` a symlink to a FIFO. Reading the FIFO would block forever;
     teardown opens each FIFO for writing once so that a reader stuck on it (a failing test) ends."""
     fifos = []
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no FIFOs on this system")
 
     def link(repo, rel):
         fifo = tmp_path / "fifo{}".format(len(fifos))

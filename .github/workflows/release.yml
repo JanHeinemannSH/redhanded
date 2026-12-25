@@ -1,0 +1,43 @@
+name: release
+
+# Publishing a GitHub release for a tag like v0.3.0 uploads that version to PyPI. Nothing else does.
+# PyPI trusts this workflow in the environment `pypi` (Trusted Publishing), so there is no token.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - name: The tag, the package and the plugin have the same version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: python3 tools/check_version.py "$TAG"
+      - run: uv build
+      - run: uvx twine check --strict dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/redhanded/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
