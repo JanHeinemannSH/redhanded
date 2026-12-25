@@ -53,7 +53,7 @@ def test_handshake_and_tools_list(tmp_path):
     assert first["protocolVersion"] == "2025-11-25" and first["capabilities"] == {"tools": {}}
     assert first["serverInfo"]["name"] == "redhanded"
     tools = by_id(replies, 3)["result"]["tools"]
-    assert [t["name"] for t in tools] == ["decide"]
+    assert [t["name"] for t in tools] == ["decide", "propose_goal", "report_obstacle"]
     assert tools[0]["inputSchema"] == {"type": "object", "properties": {}}
     assert "Stop hook" in tools[0]["description"]
     assert by_id(replies, 4)["result"] == {}

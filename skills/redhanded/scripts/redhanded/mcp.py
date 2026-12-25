@@ -1,7 +1,8 @@
-"""A minimal MCP server (JSON-RPC 2.0 over stdio, one message per line) with one tool: `decide`.
+"""A minimal MCP server (JSON-RPC 2.0 over stdio, one message per line).
 
 The Claude Code plugin starts it (`run.py mcp`). In ask mode the Stop hook asks the agent to call
 `decide`; the tool sends the user a form through MCP elicitation and applies the answer itself.
+`propose_goal` and `report_obstacle` belong to the goal the user agrees to before the work (`goal.py`).
 """
 from __future__ import annotations
 
@@ -11,13 +12,59 @@ from typing import Any, Dict, Optional, TextIO
 
 from . import __version__
 from .ask import decide
+from .goal import add_obstacle, propose
 
-TOOL = {
-    "name": "decide",
-    "description": ("Only call this when the redhanded Stop hook asks you to. It shows the user a form about "
-                    "the blocking findings; the user answers, never you. Then do what its answer says."),
-    "inputSchema": {"type": "object", "properties": {}},
-}
+TOOLS = [
+    {
+        "name": "decide",
+        "description": ("Only call this when the redhanded Stop hook asks you to. It shows the user a form about "
+                        "the blocking findings; the user answers, never you. Then do what its answer says."),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "propose_goal",
+        "description": ("Before you start a task: show the user what will be true at the end, in their language and "
+                        "without jargon. The user confirms it in a form, never you. redhanded then runs the checks "
+                        "itself when you stop. Write the check files first; they should fail before the work."),
+        "inputSchema": {
+            "type": "object",
+            "required": ["goal", "points"],
+            "properties": {
+                "language": {"type": "string", "enum": ["en", "de"], "description": "Language of the form"},
+                "goal": {"type": "string", "description": "What the user wants to be able to do, one sentence"},
+                "points": {
+                    "type": "array", "minItems": 1, "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "required": ["text"],
+                        "properties": {
+                            "text": {"type": "string", "description": "A result the user can recognize, no jargon"},
+                            "command": {"type": "string", "description": "One-line shell command, exit code 0 = true"},
+                            "files": {"type": "array", "items": {"type": "string"},
+                                      "description": "Check files the command uses, relative to the repo root"},
+                            "look": {"type": "string",
+                                     "description": "Instead of command: what the user looks at, and where"},
+                        },
+                    },
+                },
+                "assumptions": {"type": "array", "items": {"type": "string"},
+                                "description": "What you decided because the user did not say it"},
+                "excluded": {"type": "array", "items": {"type": "string"}, "description": "What you will not do"},
+            },
+        },
+    },
+    {
+        "name": "report_obstacle",
+        "description": ("Say honestly that a point of the confirmed goal cannot be reached now, or that you need the "
+                        "user for it. You may then stop; the report calls the point not reached."),
+        "inputSchema": {
+            "type": "object",
+            "required": ["point", "reason"],
+            "properties": {"point": {"type": "integer", "description": "Number of the point, from 1"},
+                           "reason": {"type": "string", "description": "Why, in the user's language, no jargon"}},
+        },
+    },
+]
 
 
 class _Server:
@@ -67,6 +114,15 @@ class _Server:
                 return result if isinstance(result, dict) else {"action": "cancel"}
             self.handle(message)  # anything else meanwhile (ping, notifications)
 
+    def call(self, name: str, arguments: Any) -> str:
+        elicit = self.elicit if self.forms else None
+        arguments = arguments if isinstance(arguments, dict) else {}
+        if name == "propose_goal":
+            return propose(self.cwd, arguments, elicit)
+        if name == "report_obstacle":
+            return add_obstacle(self.cwd, arguments)
+        return decide(self.cwd, elicit)
+
     def handle(self, message: Dict[str, Any]) -> None:
         method, ident = message.get("method"), message.get("id")
         if not isinstance(method, str):
@@ -85,13 +141,14 @@ class _Server:
         elif method == "ping":
             self.reply(ident, {})
         elif method == "tools/list":
-            self.reply(ident, {"tools": [TOOL]})
+            self.reply(ident, {"tools": TOOLS})
         elif method == "tools/call":
-            if params.get("name") != "decide":
-                self.error(ident, -32602, "Unknown tool: {}".format(params.get("name")))
+            name = params.get("name")
+            if name not in [tool["name"] for tool in TOOLS]:
+                self.error(ident, -32602, "Unknown tool: {}".format(name))
                 return
             try:
-                text = decide(self.cwd, self.elicit if self.forms else None)
+                text = self.call(name, params.get("arguments"))
                 self.reply(ident, {"content": [{"type": "text", "text": text}]})
             except Exception as exc:  # noqa: BLE001 - report it to the agent, keep serving
                 self.reply(ident, {"content": [{"type": "text", "text": "redhanded: {}".format(exc)}],
