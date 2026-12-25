@@ -1,0 +1,41 @@
+name: redhanded
+description: Catch your coding agent red-handed. Fails a pull request that deletes, skips or weakens tests to get green.
+author: Jan Heinemann
+branding:
+  icon: eye
+  color: red
+
+inputs:
+  base:
+    description: >
+      Git ref to compare with, from the commit where the branch left it. Default: the target branch of a
+      pull request, or the commit before a push.
+    default: ""
+  path:
+    description: Folder of the repository, relative to the workspace.
+    default: "."
+  fail-on:
+    description: "`block` fails the job on a blocking finding. `never` only reports."
+    default: block
+
+outputs:
+  verdict:
+    description: "clean, warn, blocked or unsupported"
+    value: ${{ steps.check.outputs.verdict }}
+  json:
+    description: Path of the receipt as JSON.
+    value: ${{ steps.check.outputs.json }}
+
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      # Inputs go through the environment, never into the script text.
+      env:
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        python=$(command -v python3 || command -v python) || { echo "::error::redhanded needs Python 3.9 or newer (actions/setup-python)"; exit 2; }
+        "$python" "$GITHUB_ACTION_PATH/action/check.py"

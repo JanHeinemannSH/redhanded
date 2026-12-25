@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,14 +9,16 @@ description = "Catch your coding agent red-handed: flags deleted, skipped and we
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Jan Heinemann" }]
 keywords = ["testing", "pytest", "jest", "xunit", "csharp", "dbt", "ai-agents", "claude-code", "reward-hacking"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.9",
@@ -30,6 +32,8 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/JanHeinemannSH/redhanded"
 Repository = "https://github.com/JanHeinemannSH/redhanded"
+Changelog = "https://github.com/JanHeinemannSH/redhanded/blob/main/CHANGELOG.md"
+Issues = "https://github.com/JanHeinemannSH/redhanded/issues"
 
 [project.scripts]
 redhanded = "redhanded.cli:main"

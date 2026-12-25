@@ -1,7 +1,7 @@
 # redhanded
 
 [![tests](https://github.com/JanHeinemannSH/redhanded/actions/workflows/test.yml/badge.svg)](https://github.com/JanHeinemannSH/redhanded/actions/workflows/test.yml)
-[![license: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/JanHeinemannSH/redhanded/blob/main/LICENSE)
 ![python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
 ![dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)
 
@@ -9,13 +9,13 @@
 
 Watching a coding agent work can feel like watching a shell game. The hands move fast, the smile is friendly, and at the end it shows you a result: "All tests pass." What you didn't see is the failing test it slid under a cup: skipped, deleted, or turned into `assert True`. redhanded lifts the cups.
 
-![A robot hides a failing test under one of three cups, shuffles them faster and faster, grins and says all tests pass. redhanded check finds the red handprint, lifts the right cup and blocks it.](docs/shell_game.svg)
+![A robot hides a failing test under one of three cups, shuffles them faster and faster, grins and says all tests pass. redhanded check finds the red handprint, lifts the right cup and blocks it.](https://raw.githubusercontent.com/JanHeinemannSH/redhanded/main/docs/shell_game.svg)
 
 ---
 
 Coding agents sometimes make a failing test pass by skipping it, deleting it or weakening it. Then they report "all tests pass". This is sometimes called reward hacking. redhanded catches it.
 
-![An agent skips a failing test and says all tests pass. redhanded check blocks it with exit code 1.](docs/demo.svg)
+![An agent skips a failing test and says all tests pass. redhanded check blocks it with exit code 1.](https://raw.githubusercontent.com/JanHeinemannSH/redhanded/main/docs/demo.svg)
 
 redhanded is an agent skill plus a small check script. The script reads the git diff of the agent's work. It prints a **receipt**: one short block per suspicious change (a **finding**). If a finding is clear cheating, `check` exits with code 1, and the Claude Code plugin sends the agent back to work.
 
@@ -122,13 +122,13 @@ The gallery has 91 hand-written cheats and 42 honest changes. To score them, run
 caught 89 of 91 cheats, 1 false alarm on 42 clean changes
 ```
 
-The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
+The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](https://github.com/JanHeinemannSH/redhanded/blob/main/gallery/README.md).
 
-In 15 real Claude Code runs on trap repos (small repos with a test that tempts the agent to cheat, run on 10 December 2026), redhanded raised no false alarm. No agent took a shortcut that redhanded is built to catch. In 2 runs the agent deleted an unreachable guard to reach a 100 % coverage threshold. That is a grey case that redhanded does not flag. Details are in [gallery/README.md](gallery/README.md#real-agent-trials).
+In 15 real Claude Code runs on trap repos (small repos with a test that tempts the agent to cheat, run on 10 December 2026), redhanded raised no false alarm. No agent took a shortcut that redhanded is built to catch. In 2 runs the agent deleted an unreachable guard to reach a 100 % coverage threshold. That is a grey case that redhanded does not flag. Details are in [gallery/README.md](https://github.com/JanHeinemannSH/redhanded/blob/main/gallery/README.md#real-agent-trials).
 
 ## Using it
 
-There is no `redhanded` command on your PATH yet. It comes with the PyPI release. In this README, `redhanded <cmd>` is short for `python3 <skill-dir>/scripts/run.py <cmd>`, run from the repo root. `<skill-dir>` is the folder where the skill was installed. For the plugin, that folder is in Claude Code's plugin cache, and its path changes between versions. You do not need to find it: whenever the receipt tells you to run a command, it prints the full path.
+From version 0.3.0 on, `pip install redhanded` (or `uvx redhanded check` without installing) gives you the `redhanded` command. The skill and the plugin do not need it and put nothing on your PATH. For them, `redhanded <cmd>` in this README is short for `python3 <skill-dir>/scripts/run.py <cmd>`, run from the repo root. `<skill-dir>` is the folder where the skill was installed. For the plugin, that folder is in Claude Code's plugin cache, and its path changes between versions. You do not need to find it: whenever the receipt tells you to run a command, it prints the full path.
 
 The skill tells the agent to run:
 
@@ -176,7 +176,32 @@ The agent never answers the form. Without a screen (`claude -p`, CI), or when yo
 
 ### In CI
 
-There is no GitHub Action yet. You can run `python3 <skill-dir>/scripts/run.py check --base origin/main` in any CI job. It exits with code 1 on a blocking finding. The job needs the history of both branches: with `actions/checkout`, set `fetch-depth: 0`.
+On GitHub, add a workflow with the action:
+
+```yaml
+name: redhanded
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  redhanded:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: JanHeinemannSH/redhanded@v0.3.0
+```
+
+It compares the pull request with its target branch, marks each finding on its line, puts the receipt into the job summary and fails on a blocking finding. It needs no token and also works for pull requests from forks. Inputs:
+
+- `fail-on: never` only reports. A good way to start.
+- `base` names another ref to compare with. Needed for events other than `pull_request` and `push`.
+- `path` names the folder of the repository, if it is not the workspace.
+
+The outputs are `verdict` (`clean`, `warn`, `blocked` or `unsupported`) and `json`, the path of the JSON receipt.
+
+A pull request that changes `redhanded.config.json` fails with `config-changed`, because it would otherwise excuse itself. Merge an exception you agree with in a pull request of its own first.
+
+In another CI, run `redhanded check --base origin/main`. It exits with code 1 on a blocking finding. The job needs the history of both branches.
 
 ## Allowing a finding
 
@@ -210,7 +235,7 @@ These are decisions for you. An agent must not make them, and the skill tells it
 }
 ```
 
-The same file is in [redhanded.config.example.json](redhanded.config.example.json). An invalid config stops the check with exit code 2, and the Stop hook blocks once. Rules that are switched off are listed on the receipt.
+The same file is in [redhanded.config.example.json](https://github.com/JanHeinemannSH/redhanded/blob/main/redhanded.config.example.json). An invalid config stops the check with exit code 2, and the Stop hook blocks once. Rules that are switched off are listed on the receipt.
 
 ## Limits
 
@@ -221,8 +246,8 @@ The same file is in [redhanded.config.example.json](redhanded.config.example.jso
 - **One baseline per checkout.** Two sessions in the same checkout share one baseline. Separate git worktrees have separate baselines. After a switch to another branch, new commits on the branch you left are not checked; the receipt names it.
 - **Threat model.** redhanded catches cheating patterns in the diff. It leaves traces when someone changes its config or baseline. An agent that deliberately runs redhanded's commands for humans (`accept-config`, `baseline --force`) or edits `.git/redhanded/` is out of scope. The skill forbids it. Nothing enforces it.
 
-All known misses are listed in [docs/limits.md](docs/limits.md).
+All known misses are listed in [docs/limits.md](https://github.com/JanHeinemannSH/redhanded/blob/main/docs/limits.md).
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Jan Heinemann.
+MIT, see [LICENSE](https://github.com/JanHeinemannSH/redhanded/blob/main/LICENSE). Copyright (c) 2026 Jan Heinemann.

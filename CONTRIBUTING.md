@@ -11,6 +11,13 @@ python3 tools/bench.py
 
 Without uv: `pip install pytest`, then `python3 -m pytest -q`.
 
+## Release
+
+This is for the maintainer. PyPI has to trust the workflow first: on pypi.org under "Publishing", add a GitHub publisher with project `redhanded`, owner `JanHeinemannSH`, repository `redhanded`, workflow `release.yml`, environment `pypi`.
+
+1. Set the date of the version in `CHANGELOG.md` and merge it. `python3 tools/check_version.py v0.3.0` must say "versions agree".
+2. Publish a GitHub release with the tag `v0.3.0` on `main`. That starts `.github/workflows/release.yml`, which uploads the package to PyPI. A version on PyPI can never be replaced.
+
 ## Rules for code
 
 - Standard library only. No dependencies.
