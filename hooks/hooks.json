@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/redhanded/scripts/run.py\" baseline --hook claude"
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/skills/redhanded/scripts/run.sh\" baseline --hook claude"
           }
         ]
       }
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/redhanded/scripts/run.py\" check --hook claude"
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/skills/redhanded/scripts/run.sh\" check --hook claude"
           }
         ]
       }

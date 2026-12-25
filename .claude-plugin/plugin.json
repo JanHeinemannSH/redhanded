@@ -9,8 +9,9 @@
   "keywords": ["testing", "pytest", "jest", "xunit", "csharp", "dbt", "ai-agents", "reward-hacking"],
   "mcpServers": {
     "redhanded": {
-      "command": "python3",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/skills/redhanded/scripts/run.py", "mcp"]
+      "command": "git",
+      "args": ["-c", "alias.redhanded-mcp=!sh \"$REDHANDED_RUN\"", "redhanded-mcp", "mcp"],
+      "env": { "REDHANDED_RUN": "${CLAUDE_PLUGIN_ROOT}/skills/redhanded/scripts/run.sh" }
     }
   }
 }

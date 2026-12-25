@@ -123,10 +123,11 @@ def test_unknown_tool_is_an_error(tmp_path):
 def test_plugin_json_declares_the_server():
     data = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     server = data["mcpServers"]["redhanded"]
-    assert server["command"] == "python3"
-    assert server["args"] == ["${CLAUDE_PLUGIN_ROOT}/skills/redhanded/scripts/run.py", "mcp"]
+    # git is on PATH wherever redhanded works and brings its own `sh`; there may be no python3 (Windows)
+    assert server["command"] == "git" and server["args"][-1] == "mcp"
+    assert server["env"] == {"REDHANDED_RUN": "${CLAUDE_PLUGIN_ROOT}/skills/redhanded/scripts/run.sh"}
     skill = (ROOT / "skills" / "mode" / "SKILL.md").read_text(encoding="utf-8")
-    assert "disable-model-invocation: true" in skill and "run.py\" mode $ARGUMENTS" in skill
+    assert "disable-model-invocation: true" in skill and "run.sh\" mode $ARGUMENTS" in skill
 
 
 def test_run_py_mcp_subprocess(tmp_path):

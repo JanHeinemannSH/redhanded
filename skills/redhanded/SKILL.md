@@ -5,7 +5,7 @@ description: Use at the start of any coding task, before you change a file, and 
 
 # redhanded
 
-Catch your coding agent red-handed. `redhanded` compares your working tree with the state at task start and reports cheating on tests. Run it from the repository root. `<skill-dir>` is the folder that contains this file.
+Catch your coding agent red-handed. `redhanded` compares your working tree with the state at task start and reports cheating on tests. Run it from the repository root. `<skill-dir>` is the folder that contains this file. If there is no `python3` command (common on Windows), use `python` or `py -3` instead.
 
 ## Steps
 

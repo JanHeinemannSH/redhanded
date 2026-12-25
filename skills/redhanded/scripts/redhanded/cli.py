@@ -66,7 +66,7 @@ def invocation() -> str:
     `redhanded` only when that name on PATH is the script that is running now (a pip install; `uvx`
     runs it from a temporary environment and puts nothing on PATH). Otherwise `python3 <path of
     run.py>` (the skill and plugin installs), or `python3 -m redhanded` when there is no run.py next
-    to the package.
+    to the package. On Windows `python` or `py -3` stands for `python3`.
     """
     argv0 = sys.argv[0] if sys.argv and sys.argv[0] else ""
     if Path(argv0).name in ("redhanded", "redhanded.exe"):
@@ -78,8 +78,30 @@ def invocation() -> str:
             pass
     run_py = Path(__file__).resolve().parent.parent / "run.py"
     if run_py.is_file():
-        return "python3 {}".format(shlex.quote(str(run_py)))
-    return "python3 -m redhanded"
+        return "{} {}".format(python_command(), _quoted(run_py))
+    return "{} -m redhanded".format(python_command())
+
+
+def _quoted(path: Path) -> str:
+    """`path` as one shell word. On Windows it has to work in cmd, PowerShell and Git Bash alike."""
+    return '"{}"'.format(path.as_posix()) if os.name == "nt" else shlex.quote(str(path))
+
+
+def python_command(windows: bool = os.name == "nt") -> str:
+    """The command that starts the running Python: `python3`, on Windows `python` or `py -3`.
+
+    A Python for Windows has no `python3`, and `python` can be the Microsoft Store's placeholder. So
+    `python` is only named if it is the interpreter that runs now.
+    """
+    if not windows:
+        return "python3"
+    found = shutil.which("python")
+    try:
+        if found and Path(found).resolve() == Path(sys.executable).resolve():
+            return "python"
+    except OSError:
+        pass
+    return "py -3" if shutil.which("py") else "python"
 
 
 class _UsageError(Exception):
