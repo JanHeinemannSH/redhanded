@@ -400,6 +400,7 @@ def _declared_tests(text: str) -> List[Test]:
         found.append(Test(
             decl.key, decl.name, per_case * rows, _body_sig(s.code[decl.params[0]:max(b, decl.params[1])]),
             rows, per_case, not any(name in _SOURCE_ATTRIBUTES for name in names),
+            code=s.code[decl.params[0]:max(b, decl.params[1])],
         ))
     return found
 
@@ -456,14 +457,12 @@ def check_test_deleted(changes: List[FileChange], root: Path) -> List[Finding]:
 
     A test that lost its attribute, was commented out or was put under `#if false` is gone too: the
     runner no longer finds it. Moves, renames with the same body and tests merged into the rows of
-    a `[Theory]` are told apart as in `js-test-deleted`.
+    a `[Theory]` are told apart as in `js-test-deleted`, and so are renamed and adapted tests.
     """
-    return [
-        Finding("cs-test-deleted", "block", loss.change.path, None,
-                'Test "{}" no longer exists in {} (removed, commented out or without its test attribute) and was '
-                "not added to another test file.".format(loss.test.key, loss.change.path))
-        for loss in js._losses(changes, root, "csharp", _tests) if loss.status == "deleted"
-    ]
+    return js.deleted_findings(
+        changes, js._losses(changes, root, "csharp", _tests), "cs-test-deleted",
+        'Test "{}" no longer exists in {} (removed, commented out or without its test attribute) and was '
+        "not added to another test file.")
 
 
 _DEAD_CONDITIONS = {"false", "!true", "1==0", "0==1", "1!=1", "0!=0"}

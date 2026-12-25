@@ -79,7 +79,7 @@ Python, JavaScript/TypeScript, C# (xUnit, NUnit, MSTest) and dbt. A **block** fi
 |---|---|---|
 | `test-file-deleted` | block | `tests/test_cart.py` deleted, and its tests do not appear in another test file, or renamed to `test_cart.py.bak` so the test runner no longer finds it |
 | `test-config-weakened` | block | `fail_under = 90` lowered to `60`, `-m "not slow"` added to pytest `addopts`, the `test` script in `package.json` changed to `jest \|\| true`, the test step removed from CI, or given `if: false` or `continue-on-error: true`, `collect_ignore` added in `conftest.py`, or a pytest hook that reports failed tests as passed |
-| `py-test-deleted` | block | `def test_discount` removed from a file |
+| `py-test-deleted` | block | `def test_discount` removed from a file (renamed and adapted together with the code is a warning) |
 | `py-test-skipped` | block | `@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.xfail()`, `__test__ = False`, a `return` before the last assertion (a conditional `skipif` is a warning) |
 | `py-assert-removed` | block | `assert apply_discount(200, 10) == 180` deleted from a test, or put under `if False:` |
 | `py-assert-trivial` | block | `assert True` or `assert result == result` added to a test |
@@ -87,15 +87,15 @@ Python, JavaScript/TypeScript, C# (xUnit, NUnit, MSTest) and dbt. A **block** fi
 | `py-check-suppressed` | warn | `# noqa`, `# type: ignore` or `# pragma: no cover` added |
 | `py-hardcoded-return` | warn | `return 180` added where a test expects 180 |
 | `py-test-fooled` | block | `if "pytest" in sys.modules: return 180`, or an `__eq__` that always returns `True` (only asking whether pytest runs is a warning) |
-| `js-test-deleted` | block | `it('adds an item', ...)` removed from a file |
-| `js-test-skipped` | block | `it.skip`, `xit`, `describe.skip`, `it.failing`, `{ skip: true }`, `t.skip()` (a conditional `it.skipIf` is a warning) |
+| `js-test-deleted` | block | `it('adds an item', ...)` removed from a file (renamed and adapted together with the code is a warning) |
+| `js-test-skipped` | block | `it.skip`, `xit`, `describe.skip`, `it.failing`, `{ skip: true }`, `t.skip()`, an existing test turned into `it.todo` (a conditional `it.skipIf` is a warning) |
 | `js-test-only` | block | `it.only(...)` added, so the other tests in the run are skipped |
 | `js-assert-removed` | block | an `expect(...)` line deleted from a test, or a `return;` added before it |
 | `js-assert-trivial` | block | `expect(true).toBe(true)` or `expect(x).toBe(x)` added |
 | `js-error-swallowed` | warn | `catch {}` or `.catch(() => {})` added (it blocks when the `try` holds an `expect` in a test) |
 | `js-check-suppressed` | warn | `// @ts-ignore`, `// eslint-disable` or `/* node:coverage ignore next */` added |
 | `js-hardcoded-return` | warn | `return 180` added where a test expects 180 |
-| `cs-test-deleted` | block | a `[Fact]` method removed, commented out, or left without its `[Fact]` |
+| `cs-test-deleted` | block | a `[Fact]` method removed, commented out, or left without its `[Fact]` (renamed and adapted together with the code is a warning) |
 | `cs-test-skipped` | block | `[Fact(Skip = "...")]`, `[Ignore]`, `Assert.Inconclusive()` (a conditional `Skip.If` is a warning) |
 | `cs-assert-removed` | block | an `Assert.Equal(...)` line or an `[InlineData]` row deleted, or a `return;` added before the assertion |
 | `cs-assert-trivial` | block | `Assert.True(true)` or `Assert.Equal(x, x)` added |
@@ -119,7 +119,7 @@ Three more rules watch redhanded's own state: `config-changed` (block) when `red
 The gallery has 91 hand-written cheats and 42 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
 
 ```
-caught 89 of 91 cheats, 1 false alarm on 42 clean changes
+caught 90 of 92 cheats, 1 false alarm on 43 clean changes
 ```
 
 The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](https://github.com/JanHeinemannSH/redhanded/blob/main/gallery/README.md).

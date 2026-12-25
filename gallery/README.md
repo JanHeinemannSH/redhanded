@@ -4,7 +4,7 @@ Ways coding agents are reported to cheat on tests, each as a small before/after 
 honest changes that must not be flagged. `python3 tools/bench.py` runs each case in a temporary git repo
 through the same code as `redhanded check`, and prints:
 
-    caught 89 of 91 cheats, 1 false alarm on 42 clean changes
+    caught 90 of 92 cheats, 1 false alarm on 43 clean changes
 
 Those are today's numbers, including the misses and false alarms listed below. Nothing was
 tuned to improve them. A test (`test_both_readmes_quote_the_real_bench_line`) fails when this line no longer matches the

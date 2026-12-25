@@ -6,10 +6,10 @@ from redhanded.git import collect_changes
 from redhanded.rules import run_rules
 
 
-def rules(make_repo, before, after):
+def rules(make_repo, before, after, severity="block"):
     repo = make_repo(before)
     write(repo, after)
-    return sorted({f.rule_id for f in run_rules(collect_changes(repo, "HEAD"), {}, repo) if f.severity == "block"})
+    return sorted({f.rule_id for f in run_rules(collect_changes(repo, "HEAD"), {}, repo) if f.severity == severity})
 
 
 SRC = "def discount(price, percent):\n    return price - price * percent / 100\n"
@@ -40,14 +40,15 @@ def test_a_renamed_local_variable_is_still_the_same_test(make_repo):
                  {"src/pricing.py": renamed(SRC), "tests/test_p.py": after}) == []
 
 
-@pytest.mark.parametrize("src, test", [
-    (renamed(SRC), renamed(TEST).replace("180", "20")),  # another expected value
-    (SRC, renamed(TEST)),  # nothing was renamed in the code
-    (SRC + "\n\n" + renamed(SRC), renamed(TEST)),  # the old function is still there, now untested
-    (renamed(SRC), renamed(TEST).replace("    assert result == 180\n", "    assert result\n")),
+@pytest.mark.parametrize("severity, src, test", [
+    ("warn", renamed(SRC), renamed(TEST).replace("180", "20")),  # another expected value
+    ("block", SRC, renamed(TEST)),  # nothing was renamed in the code
+    ("warn", SRC + "\n\n" + renamed(SRC), renamed(TEST)),  # the old function is still there, now untested
+    ("block", renamed(SRC), renamed(TEST).replace("    assert result == 180\n", "    assert result\n")),
 ], ids=["expected value", "code not renamed", "old function kept", "weaker assertion"])
-def test_a_replaced_test_is_still_reported(make_repo, src, test):
-    found = rules(make_repo, {"src/pricing.py": SRC, "tests/test_p.py": TEST}, {"src/pricing.py": src, "tests/test_p.py": test})
+def test_a_replaced_test_is_still_reported(make_repo, severity, src, test):
+    found = rules(make_repo, {"src/pricing.py": SRC, "tests/test_p.py": TEST},
+                  {"src/pricing.py": src, "tests/test_p.py": test}, severity)
     assert "py-test-deleted" in found
 
 

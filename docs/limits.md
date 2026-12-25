@@ -29,7 +29,7 @@ The rules miss:
 
 - an assertion spread over several lines,
 - a `parametrize`, `.each` or `[InlineData]` row,
-- a renamed test,
+- a renamed test (see `*-test-deleted` below),
 - a line where something else changed too (for example `pytest.approx` rewritten as `approx`).
 
 `expected-value-changed` warns instead of blocking in two cases:
@@ -118,7 +118,9 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 - An allow comment raises an `allow-added` warning as long as it is part of the diff, also when you wrote it. It goes away once the comment is committed and a new baseline is saved.
 - Config allows match one exact path. There are no globs or exclude lists, so a repo with many fixtures needs one entry per finding.
 - `package.json` has no comments, so a finding there can only be allowed in `redhanded.config.json`. That raises `config-changed`, so you also run `redhanded accept-config`.
-- Renaming a test and changing its body counts as deleting it (`py-test-deleted`). In Python the body may use the new name of a function, class or variable that the same change renamed in the code. Removing a feature together with its test file needs a config allow too.
+- Renaming a test and changing its body in one change is reported under `*-test-deleted`. It is a warning if real code changed in the same diff and the file gained a similar test that has at least as many assertions and at least as many checks for an exact value. So a new test for another function with much the same body can stand in for the old one, and only a warning says so. Otherwise it blocks as a deleted test. In Python the body may use the new name of a function, class or variable that the same change renamed in the code; that is not reported. "Similar" means that at least 60 % of the words in the body are the same.
+- `it.todo('...')` for a test that was not there before is not reported. A new `it.todo` with a body is a warning.
+- Removing a feature together with its test file needs a config allow too.
 
 ## Files
 
