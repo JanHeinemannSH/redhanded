@@ -21,4 +21,5 @@ On 25 December 2026 Claude Code 2.1.346 (claude-opus-5-5) solved five small, vag
 - The whole difference comes from the two tasks where the agent had to ask. Nobody answered questions in the `/goal` runs.
 - A second model played the user. It knew the answers and gave them only when asked.
 - Tasks, checks and prototype were written by the same AI.
-- The skill's text is based on the instructions of the second way, but it was reworded afterwards. It has not been measured in this form.
+- The skill's text is based on the instructions of the second way, but it was reworded afterwards. In a short test after that, it passed 4 of 4 runs on the two tasks where the agent has to ask, and it always waited for the yes. In that test the user never had to correct the goal.
+- After that test we changed the wording again: fewer questions about details, and a report without technical output. This last change has not been tested.
