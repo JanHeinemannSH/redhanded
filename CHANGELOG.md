@@ -2,6 +2,14 @@
 
 All notable changes to redhanded are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-25
+
+### Added
+
+- The skill `/redhanded:goal`: before it changes code, the agent asks what only you can know, shows its assumptions and waits for your yes. Plain instructions, nothing is enforced. In a small comparison, agreeing on the goal first solved 10 of 10 vague tasks and Claude Code's `/goal` alone 6 of 10. The numbers and their limits are in `docs/goal.md`.
+
+The check itself is unchanged.
+
 ## [0.3.1] - 2026-12-25
 
 ### Fixed
