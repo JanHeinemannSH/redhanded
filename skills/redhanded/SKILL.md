@@ -34,6 +34,6 @@ End your final message with:
 2. An evidence list. One line per claim: the claim, the command you ran, the output line that supports it. Example: `login works -> pytest tests/test_login.py -> 4 passed in 0.2s`.
 3. What you could not verify, for example tests you could not run, files `check` skipped, or behavior no test covers. Write "nothing" only if that is true.
 
-The Stop hook, if installed, runs `check` again when you stop. On a blocking finding it sends you back to work. If you cannot fix it, say so to the user.
+The Stop hook, if installed, runs `check` again when you stop. On a new blocking finding it sends you back to work. If you cannot fix it, say so to the user.
 
 If the Stop hook asks you to call the `decide` tool (ask mode), call it. The user answers the form. Never answer it, guess the answer or write redhanded's files yourself. Then do what the tool's answer says.

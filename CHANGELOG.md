@@ -11,9 +11,12 @@ All notable changes to redhanded are listed here. Versions follow [Semantic Vers
 - `IGNORED` findings on the receipt and `"ignored"` in the JSON receipt.
 - The receipt marks a config accepted from the form with "(dialog)".
 - Rule `assert-weakened` (block, Python, JavaScript/TypeScript and C#): an exact check replaced by a looser one, such as `== 8` by `> 0` or `is not None`, `toBe(8)` by `toBeDefined()`, or `Assert.Equal(8, x)` by `Assert.NotNull(x)`. Three gallery cheats that were known misses are now caught.
+- `test-config-weakened` sees tests switched off in CI: the test command removed, its step or job set to `if: false`, or an option such as `-k` added that leaves tests out. It also reads CircleCI, Azure Pipelines, Bitbucket and Travis files.
+- `test-config-weakened` sees tests dropped in `conftest.py`: new `collect_ignore` entries, and pytest hooks that empty or shorten the list of tests.
 
 ### Changed
 
+- In auto mode the Stop hook sends the agent back once per finding. Before, an open finding blocked again at every later stop, also after the user had seen it.
 - `check` is much faster on large diffs: it reads all old file contents with a fixed number of git processes instead of one per changed file.
 
 ### Fixed

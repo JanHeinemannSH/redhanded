@@ -10,7 +10,7 @@ from typing import Dict, Iterator, List, Optional, Tuple
 
 from ..model import FileChange, Finding
 from ..testfiles import is_test_file, language_of
-from . import csharp, dotnet, javascript, python
+from . import ci, collection, csharp, dotnet, javascript, python
 
 # A deleted test file counts as moved if test files in the change set add this share of its lines,
 # and at least this many of them (fewer only if the file has fewer): one shared `select *` of a
@@ -689,77 +689,9 @@ def check_test_config_weakened(changes: List[FileChange], root: Path) -> List[Fi
             findings.extend(_script_findings(change))
         findings.extend(_threshold_findings(group))
     findings.extend(_shadow_findings(changes, root))
-    findings.extend(_runner_findings(changes))
+    findings.extend(ci.config_findings(changes, root))
+    findings.extend(collection.config_findings(changes, root))
     findings.extend(dotnet.config_findings(changes, root))
-    return findings
-
-
-# A test command where a command starts (`run: pytest`, `&& npm test`, `\t-pytest`), not a package
-# name in `pip install pytest` or a path like `.tox`.
-_TEST_COMMAND = re.compile(
-    r"(?:^|[;&|(]|\brun:|\bscript:|^\s*-)\s*(?:(?:uv|poetry|pdm|hatch)\s+run\s+|npx\s+|pnpm\s+exec\s+|bunx\s+)?"
-    r"(?:pytest|py\.test|jest|vitest|mocha|playwright\s+test|dbt\s+(?:test|build)|dotnet\s+test|tox|nox"
-    r"|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test|python3?\s+-m\s+(?:pytest|unittest)|node\s+--test"
-    r"|make\s+test)(?![\w./-])",
-    re.MULTILINE,
-)
-_IGNORES_EXIT = re.compile(r"\|\|\s*(?:true|:|exit\s+0)\b|[;&]\s*exit\s+0\b")
-_ALLOW_FAILURE = re.compile(r"^\s*(?:continue-on-error|allow_failure)\s*:\s*true\b")
-
-
-def _is_runner_file(path: str) -> bool:
-    normalized = path.replace("\\", "/")
-    name = _basename(path)
-    return (
-        (normalized.startswith(".github/workflows/") or "/.github/workflows/" in normalized)
-        and name.endswith((".yml", ".yaml"))
-    ) or name in (".gitlab-ci.yml", "Makefile", "makefile", "GNUmakefile", "tox.ini", "noxfile.py", "Justfile", "justfile")
-
-
-def _yaml_block(text: str, number: int) -> str:
-    """The YAML block (a step or a job) that line `number` belongs to: from the nearest line above
-    with less indentation to the next line with that much indentation or less."""
-    lines = text.split("\n")
-    if not 1 <= number <= len(lines):
-        return ""
-    own = len(lines[number - 1]) - len(lines[number - 1].lstrip())
-    start = number - 1
-    while start > 0:
-        start -= 1
-        line = lines[start]
-        if line.strip() and len(line) - len(line.lstrip(" -")) < own or (line.lstrip().startswith("- ") and
-                                                                         len(line) - len(line.lstrip()) < own):
-            break
-    head = len(lines[start]) - len(lines[start].lstrip())
-    end = number
-    while end < len(lines) and (not lines[end].strip() or len(lines[end]) - len(lines[end].lstrip()) > head):
-        end += 1
-    return "\n".join(lines[start:end])
-
-
-def _runner_findings(changes: List[FileChange]) -> List[Finding]:
-    """CI, tox and Makefile lines that run the tests but ignore their exit code."""
-    findings = []
-    for change in changes:
-        if not _is_runner_file(change.path) or change.status == "D":
-            continue
-        name = _basename(change.path)
-        old_lines = {text.strip() for _, text in change.removed}
-        for number, text in change.added:
-            stripped = text.strip()
-            if stripped in old_lines or stripped.startswith("#"):
-                continue
-            ignores = (_TEST_COMMAND.search(text) and _IGNORES_EXIT.search(text)) or (
-                name in ("Makefile", "makefile", "GNUmakefile", "tox.ini")
-                and re.match(r"^\s*-\s*\S", text) and _TEST_COMMAND.search(text))
-            allow = name.endswith((".yml", ".yaml")) and _ALLOW_FAILURE.match(text) \
-                and _TEST_COMMAND.search(_yaml_block(change.new_text or "", number))
-            if ignores or allow:
-                findings.append(Finding(
-                    "test-config-weakened", "block", change.path, number,
-                    "{}:{} lets the test run fail without failing the build: `{}`.".format(
-                        change.path, number, stripped),
-                ))
     return findings
 
 

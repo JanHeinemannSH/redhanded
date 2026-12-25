@@ -54,8 +54,9 @@ Tolerances:
 
 These are not seen:
 
-- pytest `norecursedirs`, a narrowed `testpaths`, and `pytest --ignore` in tox `commands`,
-- `collect_ignore` in `conftest.py`,
+- pytest `norecursedirs` and a narrowed `testpaths`,
+- a `collect_ignore` list in `conftest.py` that is built by code,
+- in CI: a changed trigger, branch filter or matrix, an `if:` condition other than a plain `false`, a path added to the command (`pytest tests/unit`), a command folded over several lines without a backslash, and an action from the marketplace that runs the tests,
 - `pytest.importorskip(...)` and a conditional `raise unittest.SkipTest`,
 - `with contextlib.suppress(...)` or `with pytest.raises(Exception):` around a failing assertion,
 - `test.exclude` in `vite.config.*`, and `coverage: { enabled: false }` in a Vitest or Jest config,
@@ -64,7 +65,13 @@ These are not seen:
 - dead code built from non-literal conditions: `if True: return`, `for _ in []:`, `if 0 > 1:` or `if TYPE_CHECKING:` around an assertion, an assertion inside an unused helper function, `with pytest.raises(AssertionError):` or `expect(() => ...).toThrow()` around an assertion, and `pytest.exit()`,
 - a pytest plugin module loaded with `pytest_plugins = [...]` or `-p name` that skips tests itself.
 
-A whole selection list removed from a config (`testMatch`, `include`) falls back to the tool's default and is not judged. A new test command in CI is not checked, only an added `|| true`, `continue-on-error: true` or `allow_failure: true` next to a known test command.
+A whole selection list removed from a config (`testMatch`, `include`) falls back to the tool's default and is not judged.
+
+In CI files (GitHub Actions, GitLab, CircleCI, Azure Pipelines, Bitbucket, Travis) redhanded reads test commands line by line; it has no YAML or shell parser. It knows the common runners (pytest, unittest, tox, nox, Jest, Vitest, Mocha, `npm test`, Playwright, Cypress, dbt, `dotnet test`, `make test`).
+
+- A removed test command is reported only when no CI file runs a command of the same kind any more. So a removed job for one of two operating systems is not seen. If the same change adds a script or a reusable workflow that may run the tests, redhanded trusts it and stays silent.
+- A new test step is not judged, only an option such as `-k` or `--filter` added to a command that was there.
+- When a `conftest.py` hook removes only some tests, or does it under a condition, the finding is a warning.
 
 ## C#
 

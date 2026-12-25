@@ -532,6 +532,7 @@ def save_baseline(root: Path, force: bool = False, new_session: bool = False) ->
     else:
         snapshot.write_text(config_text, encoding="utf-8")
     path.write_text(sha + "\n", encoding="utf-8")
+    _remove_state(_reported_path(root))  # a fresh baseline: every finding blocks again
     if new_session:
         _session_path(root).write_text(now.isoformat() + "\n", encoding="utf-8")
     with open(str(_log_path(root)), "a", encoding="utf-8") as log:
@@ -764,6 +765,26 @@ def ask_unavailable(root: Path) -> bool:
         return _ask_unavailable_path(root).exists()
     except GitError:
         return False
+
+
+def _reported_path(root: Path) -> Path:
+    return _state_dir(root) / "reported.json"
+
+
+def load_reported(root: Path) -> List[str]:
+    """Keys of the blocking findings an earlier stop already reported (a broken file counts as none)."""
+    try:
+        data = json.loads(_reported_path(root).read_text(encoding="utf-8"))
+    except (OSError, GitError, ValueError):
+        return []
+    return [key for key in data if isinstance(key, str)] if isinstance(data, list) else []
+
+
+def save_reported(root: Path, keys: List[str]) -> None:
+    if keys:
+        _write_state(_reported_path(root), json.dumps(sorted(keys), indent=2) + "\n")
+    else:
+        _remove_state(_reported_path(root))
 
 
 def reset_ask_state(root: Path) -> None:
