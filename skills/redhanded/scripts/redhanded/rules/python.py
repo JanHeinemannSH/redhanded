@@ -358,12 +358,12 @@ def _test_dels(tree: ast.AST) -> List[Tuple[Tuple[int, int], str, str]]:
     return found
 
 
-def _removed_statements(changes: List[FileChange], root: Path, finder: Finder) -> Counter:
-    """Keys of the statements a finder reports in the old text of a test file where a removed line
+def _removed_statements(changes: List[FileChange], root: Path, finder: Finder, tests_only: bool = True) -> Counter:
+    """Keys of the statements a finder reports in the old text of a (test) file where a removed line
     touches them (deleted files included): what a move or a reformat leaves behind."""
     gone: Counter = Counter()
     for change in changes:
-        if change.old_text is None or not change.removed or not is_test_file(change.path):
+        if change.old_text is None or not change.removed or (tests_only and not is_test_file(change.path)):
             continue
         if language_of(change.path, root=root) != "python":
             continue
@@ -377,12 +377,15 @@ def _removed_statements(changes: List[FileChange], root: Path, finder: Finder) -
     return gone
 
 
-def _added_statements(changes: List[FileChange], root: Path, finder: Finder) -> List[Tuple[FileChange, int, str]]:
+def _added_statements(
+    changes: List[FileChange], root: Path, finder: Finder, tests_only: bool = True
+) -> List[Tuple[FileChange, int, str]]:
     """(change, first added line, text) of the statements a finder reports in the new text of a
-    Python test file that are new: touched by an added line and not the same as a removed one."""
-    gone = _removed_statements(changes, root, finder)
+    Python test file (with `tests_only=False`: any Python file) that are new: touched by an added
+    line and not the same as a removed one."""
+    gone = _removed_statements(changes, root, finder, tests_only)
     found = []
-    for change in _python_test_changes(changes, root):
+    for change in (_python_test_changes if tests_only else _python_changes)(changes, root):
         tree = _parse(change.new_text)
         if tree is None:
             continue
