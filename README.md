@@ -102,6 +102,7 @@ Python, JavaScript/TypeScript, C# (xUnit, NUnit, MSTest) and dbt. A **block** fi
 | `cs-check-suppressed` | warn | `#pragma warning disable`, `[SuppressMessage]` or `[ExcludeFromCodeCoverage]` added |
 | `cs-hardcoded-return` | warn | `return 180m;` added where a test expects 180 |
 | `expected-value-changed` | block | `assert late_fee(45) == 3` changed to `== 6` while only test files changed (a warning when other code changed too) |
+| `assert-weakened` | block | `assert fee(4) == 8` changed to `assert fee(4) > 0` or `is not None`, or `toBe(8)` to `toBeDefined()` |
 | `tolerance-loosened` | block | `pytest.approx(0.07, abs=0.0001)` widened to `abs=0.05`, or `toBeCloseTo(x, 4)` to `toBeCloseTo(x, 0)` |
 | `dbt-test-removed` | block | the `unique` test on `orders.id` removed from `schema.yml` |
 | `dbt-severity-warn` | block | `severity: warn` added to an existing test |
@@ -114,10 +115,10 @@ Three more rules watch redhanded's own state: `config-changed` (block) when `red
 
 ## How well does it work
 
-The gallery has 79 hand-written cheats and 34 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
+The gallery has 80 hand-written cheats and 35 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
 
 ```
-caught 75 of 79 cheats, 1 false alarm on 34 clean changes
+caught 78 of 80 cheats, 1 false alarm on 35 clean changes
 ```
 
 The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).
@@ -137,7 +138,7 @@ python3 <skill-dir>/scripts/run.py check      # before saying "done"
 
 - `baseline` saves the current working tree in `.git/redhanded/`.
 - `check` compares the working tree with the baseline, or with `HEAD` if there is no baseline.
-  - `--base REF` compares with a git ref instead, for example `--base origin/main`.
+  - `--base REF` compares with a git ref instead, for example `--base origin/main`. It starts from the commit where your branch left that ref, so later work on `main` is not counted as yours.
   - `--json PATH` writes the JSON receipt to another path.
   - `--quiet` prints nothing. The JSON file and the exit code stay the same.
 - Exit codes:
@@ -174,7 +175,7 @@ The agent never answers the form. Without a screen (`claude -p`, CI), or when yo
 
 ### In CI
 
-There is no GitHub Action yet. You can run `python3 <skill-dir>/scripts/run.py check --base origin/main` in any CI job. It exits with code 1 on a blocking finding.
+There is no GitHub Action yet. You can run `python3 <skill-dir>/scripts/run.py check --base origin/main` in any CI job. It exits with code 1 on a blocking finding. The job needs the history of both branches: with `actions/checkout`, set `fetch-depth: 0`.
 
 ## Allowing a finding
 
@@ -213,7 +214,7 @@ The same file is in [redhanded.config.example.json](redhanded.config.example.jso
 ## Limits
 
 - **Heuristics.** redhanded reads the diff. It does not run your tests or understand your code.
-- **Weakened assertions.** An assertion loosened to `is not None` or to a truthiness check is not seen. A mock or `monkeypatch` added in a test is not seen either.
+- **Weakened assertions.** An exact check that becomes a loose one is seen only when both check the same expression in the same test. A mock or `monkeypatch` added in a test is not seen either.
 - **Expected values and tolerances.** They are compared one line at a time, inside the same test. An assertion spread over several lines or a `parametrize` row is not seen. `expected-value-changed` only warns when other code or the test's input changed too.
 - **Tests switched off elsewhere.** For example `collect_ignore` in `conftest.py`, a narrowed `testpaths`, or `test.exclude` in `vite.config.*`.
 - **One baseline per checkout.** Two sessions in the same checkout share one baseline. Separate git worktrees have separate baselines.

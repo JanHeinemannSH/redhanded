@@ -30,6 +30,7 @@ from .git import (
     baseline_time,
     collect_changes,
     commit_exists,
+    commit_id,
     is_plain_file,
     is_tracked,
     load_baseline,
@@ -37,6 +38,7 @@ from .git import (
     load_ignored,
     load_mode,
     load_recent_accepted,
+    merge_base,
     open_resets,
     reset_ask_state,
     save_mode,
@@ -113,7 +115,8 @@ def _parser() -> argparse.ArgumentParser:
         help="for Claude Code: serve the decide tool over MCP (the plugin starts it)")
     check = commands.add_parser(
         "check", allow_abbrev=False, help="compare the working tree with the baseline (or HEAD) and print a receipt")
-    check.add_argument("--base", metavar="REF", help="git ref to compare against (default: saved baseline, else HEAD)")
+    check.add_argument("--base", metavar="REF", help="git ref to compare against, from the commit where HEAD branched off it "
+                            "(default: saved baseline, else HEAD)")
     check.add_argument("--json", metavar="PATH", help="write the receipt JSON here (default: redhanded.json in the repo root)")
     check.add_argument("--hook", choices=["claude"], help="answer as a Claude Code Stop hook (always exit 0)")
     check.add_argument("--quiet", action="store_true", help="do not print the receipt (JSON and exit code stay)")
@@ -169,8 +172,8 @@ def _write_receipt(target: Path, text: str) -> Optional[str]:
 def _meta_findings(root: Path, base: str, label: str, args: argparse.Namespace, config: Dict[str, Any]) -> List[Finding]:
     """Findings about redhanded's own inputs: a changed config, forced baseline resets."""
     found = []
-    at_baseline = base == load_baseline(root)
-    resets = load_recent_resets(root) if at_baseline and not args.base else []
+    at_baseline = not args.base and base == load_baseline(root)
+    resets = load_recent_resets(root) if at_baseline else []
     snapshot = load_baseline_config(root) if at_baseline else None
     still_open = open_resets(resets, load_recent_accepted(root))
     if still_open:  # compare with the config from before the earliest forced reset not accepted since
@@ -219,24 +222,38 @@ def evaluate(cwd: Path, use_ignored: bool) -> Tuple[Path, List[Finding], bool]:
     return root, findings, load_baseline(root) is not None
 
 
+def _branch_point(root: Path, ref: str) -> Tuple[str, str]:
+    """(base, label) for `--base REF`: the commit where HEAD branched off REF.
+
+    Compared with the tip of REF, everything REF gained since then would look like the agent's
+    deletion. Without a common commit (unrelated or shallow history) it stays REF itself.
+    """
+    fork = merge_base(root, ref)
+    if fork is None or fork == commit_id(root, ref):
+        return ref, ref
+    return fork, "{} (branched off at {})".format(ref, fork[:7])
+
+
 def _gather(args: argparse.Namespace, cwd: Path, use_ignored: bool) -> Tuple[Any, ...]:
     """(root, config, label, target, relative, changes, findings) for a check."""
     root = repo_root(cwd)
     base = resolve_base(root, args.base)
     _verify(root, base, args.base)
+    label = args.base or "HEAD"
+    if args.base:
+        base, label = _branch_point(root, args.base)
+    elif base != "HEAD":
+        label = "baseline " + base[:7]
     config = load_config(root)
     target, relative = _json_target(root, cwd, args.json)
     if args.json and relative and is_tracked(root, relative):
         raise _UsageError("{} is tracked by git; write the receipt to another path".format(relative))
-    changes = collect_changes(root, base)
+    changes = collect_changes(root, base, explicit=bool(args.base))
     if relative and not (os.path.lexists(str(target)) and not is_plain_file(target)):
         changes = [c for c in changes if c.path != relative]  # never check redhanded's own output
-    label = args.base or "HEAD"
-    if not args.base and base != "HEAD":
-        label = "baseline " + base[:7]
     # Only the user's own severities are passed on: a rule may report an uncertain case as "warn".
     findings = run_rules(changes, config["rules"], root)
-    findings += _meta_findings(root, base, label, args, config)
+    findings += _meta_findings(root, base, args.base or label, args, config)
     apply_allows(findings, changes, config["allow"])
     findings += added_allow_findings(findings, changes,
                                      config["rules"].get("allow-added", META_RULES["allow-added"]))
@@ -254,6 +271,9 @@ def _check(args: argparse.Namespace, cwd: Path, use_ignored: bool = False) -> Tu
     accepted = [{"time": a.time.isoformat() if a.time else "unknown time", "sha1": a.sha1, "source": a.source}
                 for a in load_recent_accepted(root)]
     notes: List[str] = []
+    if args.base and commit_exists(root, "HEAD") and merge_base(root, args.base) is None:
+        notes.append("no common commit of {} and HEAD (a shallow clone?), so the tip of {} was compared".format(
+            args.base, args.base))
     receipt = to_json(findings, label, checked, skipped, rules_off, accepted, notes)
     # The verdict and the answer are settled; writing the receipt file is best effort.
     problem = _write_receipt(target, json.dumps(receipt, indent=2) + "\n")
