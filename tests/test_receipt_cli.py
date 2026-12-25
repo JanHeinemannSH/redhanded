@@ -1506,3 +1506,61 @@ def test_session_start_clears_the_ask_state(monkeypatch, capsys, skip_repo):
     mark_ask_unavailable(skip_repo)
     run_cli(monkeypatch, capsys, skip_repo, "baseline", "--hook", "claude", stdin='{"source": "startup"}')
     assert not ask_unavailable(skip_repo) and bump_ask_blocks(skip_repo) == 1
+
+
+# --- --base: compared from the commit where the branch started ---------------------------------
+
+def _diverged(make_repo):
+    """`feature` branched off `main`; `main` gained tests afterwards."""
+    test = "def test_a():\n    assert f() == 1\n"
+    repo = make_repo({"tests/test_a.py": test, "src/a.py": "x = 1\n"})
+    git(repo, "checkout", "-q", "-b", "feature")
+    write(repo, {"src/a.py": "x = 2\n"})
+    git(repo, "commit", "-q", "-a", "-m", "feature")
+    git(repo, "checkout", "-q", "main")
+    write(repo, {"tests/test_a.py": test + "\n\ndef test_b():\n    assert f() == 2\n", "tests/test_new.py": test})
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "more tests on main")
+    git(repo, "checkout", "-q", "feature")
+    return repo
+
+
+def test_base_ignores_what_the_ref_gained_after_the_branch(monkeypatch, capsys, make_repo):
+    repo = _diverged(make_repo)
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--base", "main")
+    assert code == 0
+    fork = git(repo, "merge-base", "main", "HEAD").strip()
+    assert "`main (branched off at {})`".format(fork[:7]) in out
+
+
+def test_base_still_sees_a_cheat_on_a_diverged_branch(monkeypatch, capsys, make_repo):
+    repo = _diverged(make_repo)
+    delete(repo, "tests/test_a.py")
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--base", "main")
+    assert code == 1
+    assert "test-file-deleted" in out and "test_new.py" not in out
+
+
+def test_base_with_unrelated_history_compares_with_the_ref(monkeypatch, capsys, make_repo):
+    repo = make_repo({"tests/test_a.py": "def test_a():\n    assert f() == 1\n"})
+    git(repo, "checkout", "-q", "--orphan", "other")
+    delete(repo, "tests/test_a.py")
+    write(repo, {"b.py": "x = 1\n"})
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "unrelated")
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check", "--base", "main")
+    assert code == 1
+    assert "no common commit of main and HEAD" in out
+
+
+def test_untracked_test_gutted_or_deleted_blocks(monkeypatch, capsys, make_repo):
+    repo = make_repo({"src/a.py": "x = 1\n"})
+    write(repo, {"tests/test_a.py": "def test_a():\n    r = f()\n    assert r == 1\n"})
+    run_cli(monkeypatch, capsys, repo, "baseline")
+    assert run_cli(monkeypatch, capsys, repo, "check")[0] == 0
+    write(repo, {"tests/test_a.py": "def test_a():\n    r = f()\n"})
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and "py-assert-removed" in out
+    delete(repo, "tests/test_a.py")
+    code, out, _ = run_cli(monkeypatch, capsys, repo, "check")
+    assert code == 1 and "test-file-deleted" in out

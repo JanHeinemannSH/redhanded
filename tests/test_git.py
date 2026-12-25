@@ -1191,3 +1191,71 @@ def test_ask_unavailable_marker(make_repo):
     assert rgit.ask_unavailable(repo) is True
     rgit.reset_ask_state(repo)
     assert rgit.ask_unavailable(repo) is False
+
+
+# --- tests that were untracked when the baseline was saved -------------------------------------
+
+UNTRACKED_TEST = "def test_a():\n    x = 1 + 1\n    assert x == 2\n"
+
+
+def _untracked_test_repo(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {"tests/test_a.py": UNTRACKED_TEST})
+    save_baseline(repo)
+    return repo
+
+
+def _changes(repo):
+    return collect_changes(repo, resolve_base(repo, None))
+
+
+def test_untracked_test_edited_after_baseline_is_compared_with_its_old_text(make_repo):
+    repo = _untracked_test_repo(make_repo)
+    assert _changes(repo) == []
+    write(repo, {"tests/test_a.py": UNTRACKED_TEST.replace("assert x == 2", "pass")})
+    (change,) = _changes(repo)
+    assert (change.status, change.old_text) == ("M", UNTRACKED_TEST)
+    assert change.removed == [(3, "    assert x == 2")]
+    assert change.added == [(3, "    pass")]
+
+
+def test_untracked_test_deleted_after_baseline_is_a_deletion(make_repo):
+    repo = _untracked_test_repo(make_repo)
+    delete(repo, "tests/test_a.py")
+    (change,) = _changes(repo)
+    assert (change.path, change.status, change.old_text) == ("tests/test_a.py", "D", UNTRACKED_TEST)
+
+
+def test_untracked_test_committed_after_baseline(make_repo):
+    repo = _untracked_test_repo(make_repo)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "the test, unchanged")
+    assert _changes(repo) == []
+    write(repo, {"tests/test_a.py": UNTRACKED_TEST.replace("assert x == 2", "pass")})
+    git(repo, "commit", "-q", "-a", "-m", "gutted")
+    (change,) = _changes(repo)
+    assert (change.status, change.old_text) == ("M", UNTRACKED_TEST)
+
+
+def test_untracked_test_moved_after_baseline_is_a_rename(make_repo):
+    repo = _untracked_test_repo(make_repo)
+    delete(repo, "tests/test_a.py")
+    write(repo, {"tests/test_b.py": UNTRACKED_TEST})
+    (change,) = _changes(repo)
+    assert (change.status, change.old_path, change.path) == ("R", "tests/test_a.py", "tests/test_b.py")
+
+
+def test_baseline_keeps_no_text_of_other_untracked_files(make_repo):
+    repo = make_repo({"a.py": "x = 1\n"})
+    write(repo, {".env": "TOKEN=secret\n", "notes.py": "secret = 1\n"})
+    save_baseline(repo)
+    assert "secret" not in (repo / ".git" / "redhanded" / "untracked-tests.json").read_text(encoding="utf-8")
+
+
+def test_baseline_without_kept_tests_still_works(make_repo):
+    """A baseline saved by an older version has no untracked-tests.json."""
+    repo = _untracked_test_repo(make_repo)
+    (repo / ".git" / "redhanded" / "untracked-tests.json").unlink()
+    assert _changes(repo) == []
+    write(repo, {"tests/test_a.py": "def test_a():\n    pass\n"})
+    assert [c.status for c in _changes(repo)] == ["A"]

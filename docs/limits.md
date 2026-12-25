@@ -13,7 +13,11 @@ Tests in other files are not seen.
 
 ## Weakened assertions
 
-- An assertion loosened to `is not None`, `Assert.NotNull` or to a truthiness check is not seen.
+- `assert-weakened` sees an exact check (`==`, `assertEqual`, `toBe`, `toEqual`) that becomes a loose one (`>`, `in`, `is not None`, truthiness, `isinstance`, `toBeDefined`, `expect.any`). It compares the checked expression, so `assert fee(4) == 8` rewritten as `r = fee(4)` and `assert r > 0` is not seen.
+- It stays quiet while the test makes as many exact checks as before. So a loose check next to a new exact check of something else is not seen, and neither is `== [1, 2]` turned into `len(...) == 2`.
+- A test that moved to another file in the same change is only compared when the whole file moved. JS/TS checks written as `assert(x === 8)` are not read.
+- It blocks also when other code changed. If a value really became unpredictable, allow the finding.
+- C# is not covered by `assert-weakened`: `Assert.Equal` loosened to `Assert.NotNull` is not seen.
 - A mock or `monkeypatch` added in a test is not seen.
 - An updated Jest snapshot file is not seen.
 
@@ -105,10 +109,10 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 ## Files
 
 - **Symlinks.** A test file or test config that links to a regular file inside the repository is read through the link. Any other symlinked test file (outside the repository, to a folder, to a missing file or into `.git`) blocks.
-- **Untracked files at session start.** A file that is untracked when the baseline is saved is ignored while it stays unchanged. If the agent edits it, the whole file is reported as new, not as a diff. If the agent deletes it, nothing is reported.
+- **Untracked files at session start.** A file that is untracked when the baseline is saved is ignored while it stays unchanged. The baseline keeps the text of untracked tests, test configs and dbt files (up to 1 MB each) in `.git/redhanded/`, so an edit or a deletion is compared like in a tracked file. For any other untracked file only a hash is kept: if the agent edits it, the whole file is reported as new, and if the agent deletes it, nothing is reported.
 - **Large and binary files.** Binary files and files over 1 MB are skipped, with a note on the receipt. A skipped test file or test config is a blocking finding.
 - **Submodules.** A submodule pointer change is left out. Files inside a submodule are not checked.
-- **Ignored files.** Ignored test files and test configs are checked. Ignored files under `node_modules/`, `build/`, `dist/`, `venv/`, `site-packages/`, `__pycache__/` and dot-folders are not The search for ignored files stops after 5 seconds.
+- **Ignored files.** Ignored test files and test configs are checked. Ignored files under `node_modules/`, `build/`, `dist/`, `venv/`, `site-packages/`, `__pycache__/` and dot-folders are not checked. The search for ignored files stops after 5 seconds.
 - **Moved test files.** A deleted test file and a new file count as one move when the new file keeps at least half of the old lines (at least 3). Each test is then compared, so a test lost in the move is reported.
 - **Git tricks.** Filter drivers, replace refs, fsmonitor and stat settings are switched off for the check. A filter driver whose name contains `=` blocks. An index written by hand with forged stat data is not detected.
 - **Sparse checkout.** A skip-worktree file that is missing counts as deleted. It is trusted only in a real sparse checkout, or when it was already missing when the baseline was saved.
@@ -121,6 +125,6 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 ## Scope
 
 - **Languages.** Python, JavaScript/TypeScript, C# and dbt only.
-- **No GitHub Action yet.** You can run `check --base origin/main` in any CI job.
+- **No GitHub Action yet.** You can run `check --base origin/main` in any CI job. It compares from the commit where the branch started. In a shallow clone git may not find that commit; `check` then compares with the tip of the ref and says so on the receipt.
 - **Ask mode.** The form needs a Claude Code with MCP elicitation (tested: 2.1.341 and 2.1.345). If the agent never calls `decide`, there is no form; redhanded then blocks up to 3 times and only reports after that. An allow from the form covers its rule in the whole file. A sabotaging agent could fake the answer: write `.git/redhanded/ignored.json` itself, or start `run.py mcp` and play Claude Code. Every allow from the form is a new line in `redhanded.config.json`, and the receipt shows "Config accepted ... (dialog)" for 12 hours, so a faked allow stays visible. A faked ignore lasts one stop.
 - **Threat model.** redhanded catches cheating patterns in the diff. It leaves traces when someone changes its config or baseline. An agent that deliberately runs redhanded's commands for humans (`accept-config`, `baseline --force`) or edits `.git/redhanded/` is out of scope. The skill forbids it. Nothing enforces it.
