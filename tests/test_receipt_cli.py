@@ -109,7 +109,7 @@ def test_receipt_shows_accepted_configs():
 def test_to_json_shape():
     skipped = [FileChange("img.png", None, "A", [], [], None, None, "binary file")]
     data = to_json([f(), f("warn"), f(allowed=True, reason="why")], "abc123", 3, skipped)
-    assert set(data) == {"version", "base", "checked_files", "verdict", "findings", "skipped", "rules_off", "config_accepted"}
+    assert set(data) == {"version", "base", "checked_files", "verdict", "findings", "skipped", "unsupported", "rules_off", "config_accepted"}
     assert data["verdict"] == "blocked" and data["base"] == "abc123" and data["checked_files"] == 3
     assert data["skipped"] == [{"path": "img.png", "reason": "binary file"}]
     assert data["findings"][2] == {

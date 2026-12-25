@@ -128,7 +128,7 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 - **Submodules.** A submodule pointer change is left out. Files inside a submodule are not checked.
 - **Ignored files.** Ignored test files and test configs are checked. Ignored files under `node_modules/`, `build/`, `dist/`, `venv/`, `site-packages/`, `__pycache__/` and dot-folders are not checked. The search for ignored files stops after 5 seconds.
 - **Moved test files.** A deleted test file and a new file count as one move when the new file keeps at least half of the old lines (at least 3). Each test is then compared, so a test lost in the move is reported.
-- **Git tricks.** Filter drivers, replace refs, fsmonitor and stat settings are switched off for the check. A filter driver whose name contains `=` blocks. An index written by hand with forged stat data is not detected.
+- **Git tricks.** Filter drivers, replace refs, fsmonitor and stat settings are switched off for the check. A filter driver whose name contains `=` blocks. An index written by hand with forged stat data is not detected. On Windows, neither is an edit that keeps the file size and then sets the old edit time again.
 - **Sparse checkout.** A skip-worktree file that is missing counts as deleted. It is trusted only in a real sparse checkout, or when it was already missing when the baseline was saved.
 
 ## Sessions

@@ -952,6 +952,7 @@ def test_fsmonitor_hook_cannot_hide_a_change(make_repo):
     assert [c.path for c in collect_changes(repo, "HEAD")] == ["tests/test_a.py"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no change time, so git cannot see a restored edit time")
 def test_minimal_check_stat_cannot_hide_a_same_size_edit(make_repo):
     repo = make_repo({"tests/test_a.py": "def test_a():\n    assert 1 == 1\n"})
     path = repo / "tests" / "test_a.py"

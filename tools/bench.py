@@ -13,6 +13,7 @@ false alarms that still happen do not change the exit code.
 """
 from __future__ import annotations
 
+import multiprocessing
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -29,7 +30,7 @@ def evaluate() -> Dict[str, Any]:
     clean = gallery.cases("clean")
     known_misses = gallery.known_misses()
     known_alarms = gallery.known_false_alarms()
-    with ProcessPoolExecutor() as pool:  # each case is a git repo of its own, most of the time is git
+    with ProcessPoolExecutor(mp_context=multiprocessing.get_context("spawn")) as pool:  # each case is a git repo of its own, most of the time is git
         results = list(pool.map(gallery.run_case, cheats + clean, chunksize=4))
     found_in = dict(zip(cheats + clean, results))
     missed = []
