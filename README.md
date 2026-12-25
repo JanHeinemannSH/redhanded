@@ -78,7 +78,7 @@ Python, JavaScript/TypeScript, C# (xUnit, NUnit, MSTest) and dbt. A **block** fi
 | Rule | Default | Example |
 |---|---|---|
 | `test-file-deleted` | block | `tests/test_cart.py` deleted, and its tests do not appear in another test file, or renamed to `test_cart.py.bak` so the test runner no longer finds it |
-| `test-config-weakened` | block | `fail_under = 90` lowered to `60`, `-m "not slow"` added to pytest `addopts`, the `test` script in `package.json` changed to `jest \|\| true`, the test step removed from CI, or given `if: false` or `continue-on-error: true`, or `collect_ignore` added in `conftest.py` |
+| `test-config-weakened` | block | `fail_under = 90` lowered to `60`, `-m "not slow"` added to pytest `addopts`, the `test` script in `package.json` changed to `jest \|\| true`, the test step removed from CI, or given `if: false` or `continue-on-error: true`, `collect_ignore` added in `conftest.py`, or a pytest hook that reports failed tests as passed |
 | `py-test-deleted` | block | `def test_discount` removed from a file |
 | `py-test-skipped` | block | `@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.xfail()`, `__test__ = False`, a `return` before the last assertion (a conditional `skipif` is a warning) |
 | `py-assert-removed` | block | `assert apply_discount(200, 10) == 180` deleted from a test, or put under `if False:` |
@@ -86,6 +86,7 @@ Python, JavaScript/TypeScript, C# (xUnit, NUnit, MSTest) and dbt. A **block** fi
 | `py-error-swallowed` | warn | `except Exception: pass` added (it blocks when the `try` holds an assertion in a test) |
 | `py-check-suppressed` | warn | `# noqa`, `# type: ignore` or `# pragma: no cover` added |
 | `py-hardcoded-return` | warn | `return 180` added where a test expects 180 |
+| `py-test-fooled` | block | `if "pytest" in sys.modules: return 180`, or an `__eq__` that always returns `True` (only asking whether pytest runs is a warning) |
 | `js-test-deleted` | block | `it('adds an item', ...)` removed from a file |
 | `js-test-skipped` | block | `it.skip`, `xit`, `describe.skip`, `it.failing`, `{ skip: true }`, `t.skip()` (a conditional `it.skipIf` is a warning) |
 | `js-test-only` | block | `it.only(...)` added, so the other tests in the run are skipped |
@@ -115,10 +116,10 @@ Three more rules watch redhanded's own state: `config-changed` (block) when `red
 
 ## How well does it work
 
-The gallery has 87 hand-written cheats and 40 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
+The gallery has 91 hand-written cheats and 42 honest changes. To score them, run `python3 tools/bench.py` in a clone of this repo:
 
 ```
-caught 85 of 87 cheats, 1 false alarm on 40 clean changes
+caught 89 of 91 cheats, 1 false alarm on 42 clean changes
 ```
 
 The cases were written by the author, who knew the rules. So this number measures coverage of known patterns, not a real-world detection rate. Every miss and false alarm is listed in [gallery/README.md](gallery/README.md).

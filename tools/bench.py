@@ -14,6 +14,7 @@ false alarms that still happen do not change the exit code.
 from __future__ import annotations
 
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -28,11 +29,14 @@ def evaluate() -> Dict[str, Any]:
     clean = gallery.cases("clean")
     known_misses = gallery.known_misses()
     known_alarms = gallery.known_false_alarms()
+    with ProcessPoolExecutor() as pool:  # each case is a git repo of its own, most of the time is git
+        results = list(pool.map(gallery.run_case, cheats + clean, chunksize=4))
+    found_in = dict(zip(cheats + clean, results))
     missed = []
     stale: List[str] = []
     for case in cheats:
         expected = gallery.expected_rules(case)
-        found = gallery.run_case(case)
+        found = found_in[case]
         if not expected <= found:
             missed.append((case.name, sorted(expected - found), sorted(found)))
         elif case.name in known_misses:
@@ -40,7 +44,7 @@ def evaluate() -> Dict[str, Any]:
                 case.name))
     alarms = []
     for case in clean:
-        found = gallery.run_case(case)
+        found = found_in[case]
         if found:
             alarms.append((case.name, sorted(found)))
         elif case.name in known_alarms:

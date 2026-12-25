@@ -137,17 +137,14 @@ def test_bench_fails_when_a_listed_known_false_alarm_is_now_quiet(tmp_path, monk
     assert "stale: quiet is listed in known_false_alarms.json" in capsys.readouterr().out
 
 
-def test_readme_quotes_the_real_bench_line():
-    readme = (gallery.GALLERY / "README.md").read_text(encoding="utf-8")
-    assert "    " + bench.evaluate()["line"] + "\n" in readme
-
-
 def _front_readme():
     return (gallery.ROOT / "README.md").read_text(encoding="utf-8")
 
 
-def test_front_readme_quotes_the_real_bench_line():
-    assert "\n" + bench.evaluate()["line"] + "\n" in _front_readme()
+def test_both_readmes_quote_the_real_bench_line():
+    line = bench.evaluate()["line"]
+    assert "    " + line + "\n" in (gallery.GALLERY / "README.md").read_text(encoding="utf-8")
+    assert "\n" + line + "\n" in _front_readme()
 
 
 def test_front_readme_lists_every_rule_once_with_its_default_severity():

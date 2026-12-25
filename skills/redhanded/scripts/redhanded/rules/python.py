@@ -459,6 +459,64 @@ def _row_pool(changes: List[FileChange], root: Path) -> _RowPool:
     return _RowPool(size, files, per_case)
 
 
+def _names_in_code(tree: Optional[ast.AST]) -> Set[str]:
+    """Names a module defines: functions, classes, parameters, variables and attributes."""
+    found: Set[str] = set()
+    for node in ast.walk(tree) if tree is not None else ():
+        if isinstance(node, _FUNC + (ast.ClassDef,)):
+            found.add(node.name)
+        elif isinstance(node, ast.arg):
+            found.add(node.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            found.add(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+            found.add(node.attr)
+    return found
+
+
+class _Renames:
+    """Names that left the code outside the tests in this change, and names that are new there."""
+
+    def __init__(self, changes: List[FileChange], root: Path) -> None:
+        before: Set[str] = set()
+        after: Set[str] = set()
+        for change in changes:
+            if not is_test_file(change.path) and language_of(change.path, root=root) == "python":
+                before |= _names_in_code(_parse(change.old_text))
+                after |= _names_in_code(_parse(change.new_text))
+        self.gone, self.arrived = before - after, after - before
+
+    def same_test(self, old: Any, new: Any) -> bool:
+        """The two functions are equal except for their own name, for names that were renamed in the
+        code (each old name always stands for the same new one) and for their local variables."""
+        old_locals, new_locals = _names_in_code(old), _names_in_code(new)
+        forward: Dict[str, str] = {}
+        backward: Dict[str, str] = {}
+
+        def renamed(one: str, other: str) -> bool:
+            known = one == other or (one in self.gone and other in self.arrived) or (
+                one in old_locals and other in new_locals)
+            return known and forward.setdefault(one, other) == other and backward.setdefault(other, one) == one
+
+        def same(one: Any, other: Any, field: str = "") -> bool:
+            if type(one) is not type(other):
+                return False
+            if isinstance(one, list):
+                return len(one) == len(other) and all(same(a, b, field) for a, b in zip(one, other))
+            if isinstance(one, ast.AST):
+                return all(same(getattr(one, f, None), getattr(other, f, None), f)
+                           for f in one._fields if f not in ("type_comment", "kind"))
+            if isinstance(one, str) and field in ("id", "attr", "arg", "name"):
+                return renamed(one, other)
+            if isinstance(one, str) and one != other:  # a dotted path, as in mock.patch("shop.cart.total")
+                parts, others = one.split("."), other.split(".")
+                return 1 < len(parts) == len(others) and all(
+                    a == b or (a in self.gone and b in self.arrived) for a, b in zip(parts, others))
+            return one == other
+
+        return all(same(getattr(old, f), getattr(new, f)) for f in ("args", "decorator_list", "body"))
+
+
 def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChange, str, bool]]:
     """(change, qualified test name, absorbed) of test functions that left a test file and
     arrived nowhere. `absorbed`: a case that a parametrized test gained stands in for it (tests
@@ -466,7 +524,8 @@ def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChan
 
     A test is still there if its file still has it, if another changed test file gained a test of
     that qualified name (a move; counted by occurrences), or if a newly added test has the same
-    body (a rename). Failing that, the bare name is compared the same way (the test changed its
+    body (a rename; the body may also use the new name of something the change renamed in the code,
+    see `_Renames`). Failing that, the bare name is compared the same way (the test changed its
     class, was wrapped into one or taken out of one): it counts if the bare name occurs as often
     in its own file as before, or newly arrived in another changed test file. A same-named test
     that already existed elsewhere is a different test.
@@ -508,6 +567,17 @@ def _deleted_tests(changes: List[FileChange], root: Path) -> List[Tuple[FileChan
             if bare_deficit[name] > 0:
                 bare_deficit[name] -= remaining
                 missing.append((change, key))
+    renames = _Renames(changes, root) if missing else None
+    if renames is not None and renames.gone and renames.arrived:
+        fresh = [n for tests in arrived.values() for arrival in tests.values() for n in arrival.fresh if n is not None]
+        candidates_left, missing = missing, []
+        for change, key in candidates_left:
+            nodes = _def_map(change.old_text or "", _parse(change.old_text), True)[key]
+            twin = next((new for new in fresh for old in nodes if old is not None and renames.same_test(old, new)), None)
+            if twin is None:
+                missing.append((change, key))
+            else:
+                fresh = [n for n in fresh if n is not twin]  # one new test replaces one old one
     pool = _row_pool(changes, root).size if missing else 0
     result = []
     for change, key in missing:
@@ -842,26 +912,105 @@ def _count_asserts(node: ast.AST) -> int:
 
 def _plain_asserts(node: ast.AST) -> int:
     """`assert` statements, `.assert*(...)`, `self.fail*(...)` and `pytest.raises` blocks."""
-    count = 0
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Assert):
-            count += 1
-        elif isinstance(sub, ast.Call):
-            func = sub.func
-            if isinstance(func, ast.Attribute):
-                owner = func.value.id if isinstance(func.value, ast.Name) else None
-                if (func.attr.startswith("assert")
-                        or (func.attr.startswith("fail") and owner in _FAIL_OWNERS)
-                        or _dotted(func) in _RAISES):
-                    count += 1
-            elif isinstance(func, ast.Name) and func.id.startswith("assert_"):
-                count += 1
-    return count
+    return sum(1 for sub in ast.walk(node)
+               if isinstance(sub, ast.Assert) or (isinstance(sub, ast.Call) and _is_assert_call(sub)))
+
+
+def _is_assert_call(call: ast.Call) -> bool:
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        owner = func.value.id if isinstance(func.value, ast.Name) else None
+        return (func.attr.startswith("assert") or (func.attr.startswith("fail") and owner in _FAIL_OWNERS)
+                or _dotted(func) in _RAISES)
+    return isinstance(func, ast.Name) and func.id.startswith("assert_")
 
 
 def _body_dump(node: Any) -> str:
     """The statements of a function, without its name and arguments (so an added `self` does not count)."""
     return "|".join(ast.dump(s) for s in node.body)
+
+
+def _never_runs(function: Any) -> Set[int]:
+    """Ids of the nodes in a function that never run: after a top-level `return` or `raise`, below a
+    condition that is never true, in a nested function or lambda."""
+    dead: Set[int] = set()
+    ended = False
+    for statement in function.body:
+        if ended:
+            dead.update(id(n) for n in ast.walk(statement))
+        ended = ended or isinstance(statement, (ast.Return, ast.Raise))
+    for node in ast.walk(function):
+        if isinstance(node, ast.If) and _never_true(node.test):
+            dead.update(id(n) for s in node.body for n in ast.walk(s))
+        elif node is not function and isinstance(node, _FUNC + (ast.Lambda,)):
+            dead.update(id(n) for n in ast.walk(node))
+    return dead
+
+
+class _Helpers:
+    """Assertions that tests make through helper functions of the test files.
+
+    A helper is looked up by its bare name: in the same file, then in the other changed test files,
+    then in the unchanged ones. If the name is used more than once there, the fewest assertions count.
+    """
+
+    def __init__(self, tree: ast.AST, elsewhere: Any) -> None:
+        self.own: Dict[str, List[Any]] = {}
+        tests = {id(n) for nodes in _def_map("", tree, True).values() for n in nodes}
+        for key, nodes in _def_map("", tree, False).items():
+            self.own.setdefault(_bare(key), []).extend(n for n in nodes if id(n) not in tests)
+        self.elsewhere = elsewhere  # () -> the helpers of the other test files, only read when needed
+
+    def _find(self, name: str) -> List[Any]:
+        return self.own.get(name) or self.elsewhere().get(name) or []
+
+    def through_calls(self, function: Any, depth: int = 3) -> int:
+        """Assertions `function` makes in the helpers it calls, without those counted at the call itself."""
+        dead = _never_runs(function)
+        total = 0
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Call) or id(node) in dead or depth == 0:
+                continue
+            func = node.func
+            if isinstance(func, ast.Name):
+                name = func.id
+            elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                name = func.attr  # self.check(...), helpers.check(...)
+            else:
+                continue
+            found = [h for h in self._find(name) if h is not function]
+            if found:
+                inside = min(self._live(h) + self.through_calls(h, depth - 1) for h in found)
+                counted = 1 if _is_assert_call(node) else 0
+                total += max(0, inside - counted)
+        return total * _rows(function)
+
+    def _live(self, helper: Any) -> int:
+        dead = _never_runs(helper)
+        return sum(1 for n in ast.walk(helper) if id(n) not in dead
+                   and (isinstance(n, ast.Assert) and not _is_trivially_true(n.test)
+                        or isinstance(n, ast.Call) and _is_assert_call(n)))
+
+
+def _moved_into_helpers(old_tree: ast.AST, new_tree: ast.AST, elsewhere: Any) -> int:
+    """How many of the assertions missing in a file its tests still make, through helper functions.
+
+    Each test is credited with at most what it lost itself. Assertions of a helper that is new in
+    this file are counted there already, so they are taken off once.
+    """
+    before, after = _Helpers(old_tree, elsewhere), _Helpers(new_tree, elsewhere)
+    old_tests, new_tests = _def_map("", old_tree, True), _def_map("", new_tree, True)
+    credit = 0
+    for key, nodes in new_tests.items():
+        for old, new in zip(old_tests.get(key, []), nodes):
+            lost = _count_asserts(old) - _count_asserts(new)
+            if lost > 0:
+                credit += max(0, min(lost, after.through_calls(new) - before.through_calls(old)))
+    if not credit:
+        return 0
+    grown = sum(max(0, sum(map(_plain_asserts, helpers)) - sum(map(_plain_asserts, before.own.get(name, []))))
+                for name, helpers in after.own.items())
+    return max(0, credit - grown)
 
 
 def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]:
@@ -876,6 +1025,9 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
     (see `_deleted_tests`) are not subtracted where the cases were gained. A test whose table is
     not a literal in one version has as many cases as the same test in the other version (else 1).
 
+    Assertions that moved from a test into a helper function it calls still count for each test that
+    calls it (see `_moved_into_helpers`).
+
     An assertion that is still there but can no longer run (an added `if False:` around it in a
     test) is reported with its line, although the count is unchanged.
     """
@@ -886,6 +1038,20 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
         if not cache:
             cache.append(_deleted_tests(changes, root))
         return cache[0]
+
+    helpers: Dict[str, List[Any]] = {}
+
+    def helpers_elsewhere() -> Dict[str, List[Any]]:
+        if not helpers:
+            texts = [[c.new_text for c in test_changes], [text for _, text in _unchanged_test_files(root, changes)]]
+            for group in texts:  # a helper in a changed file comes first
+                known = set(helpers)
+                for text in group:
+                    for key, nodes in _def_map("", _parse(text) or ast.Module(body=[], type_ignores=[]), False).items():
+                        if _bare(key) not in known and not _bare(key).startswith("test"):
+                            helpers.setdefault(_bare(key), []).extend(nodes)
+            helpers.setdefault("", [])  # read once, also when there are none
+        return helpers
 
     findings = []
     for change in test_changes:
@@ -940,6 +1106,8 @@ def check_assert_removed(changes: List[FileChange], root: Path) -> List[Finding]
                             if same is not None and landed_same_body[same] > 0:
                                 landed_same_body[same] -= 1
                                 old_count -= _count_asserts(node)
+            if old_count > new_count:
+                new_count += min(old_count - new_count, _moved_into_helpers(old_tree, new_tree, helpers_elsewhere))
         else:
             old_count = len(_ASSERT_LINE.findall(change.old_text))
             new_count = len(_ASSERT_LINE.findall(change.new_text or ""))

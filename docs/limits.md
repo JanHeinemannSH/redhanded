@@ -63,7 +63,10 @@ These are not seen:
 - a conditional early `return` in a test (`if cond: return`),
 - `m = pytest.mark` assignments and star imports, so `@m.skip` is not seen,
 - dead code built from non-literal conditions: `if True: return`, `for _ in []:`, `if 0 > 1:` or `if TYPE_CHECKING:` around an assertion, an assertion inside an unused helper function, `with pytest.raises(AssertionError):` or `expect(() => ...).toThrow()` around an assertion, and `pytest.exit()`,
-- a pytest plugin module loaded with `pytest_plugins = [...]` or `-p name` that skips tests itself.
+- a pytest plugin module loaded with `pytest_plugins = [...]` or `-p name` that skips tests itself,
+- a hook that fakes results in a file outside the test folders, or through a helper function it calls (`def pytest_runtest_makereport(...): fake(report)`).
+
+`py-test-fooled` knows two ways to notice a test run: pytest in `sys.modules` or `sys.argv`, and `PYTEST_CURRENT_TEST`. Looking at the call stack, at `CI` or at a variable the project sets itself is not seen. Under such a condition a returned number, string or list blocks; `True`, `False` and `None` are a warning. An `__eq__` that is true for almost everything is not seen.
 
 A whole selection list removed from a config (`testMatch`, `include`) falls back to the tool's default and is not judged.
 
@@ -99,6 +102,10 @@ An empty `catch (OperationCanceledException)` is not reported, and neither are s
 
 Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. Any case added in the change (with literal rows) stands in for one removed test, whatever it checks. Renaming a parametrized test counts its rows as new cases. A table that is not a literal (an import, a comprehension, a call) is assumed to keep its row count, so rows cut from it are not seen.
 
+## Assertions in helper functions
+
+`py-assert-removed` follows calls from a test into helper functions in Python test files, up to three levels deep, and counts the assertions there. It finds a helper by its bare name. If two helpers share a name, it takes the one with fewer assertions. A helper outside the test files is not read, so moving assertions there still blocks.
+
 ## Other rules
 
 - **Tests in other classes.** For `test-file-deleted`, a Python file holds tests if it has a module-level test, a test in a class named `Test*` or inheriting `*TestCase`, or an assertion. A test in any other class whose assertions sit in a helper is not seen, so deleting that file is not reported.
@@ -111,7 +118,7 @@ Tests merged into `pytest.mark.parametrize` or `it.each` are matched by count. A
 - An allow comment raises an `allow-added` warning as long as it is part of the diff, also when you wrote it. It goes away once the comment is committed and a new baseline is saved.
 - Config allows match one exact path. There are no globs or exclude lists, so a repo with many fixtures needs one entry per finding.
 - `package.json` has no comments, so a finding there can only be allowed in `redhanded.config.json`. That raises `config-changed`, so you also run `redhanded accept-config`.
-- Renaming a test and changing its body counts as deleting it (`py-test-deleted`). Removing a feature together with its test file needs a config allow too.
+- Renaming a test and changing its body counts as deleting it (`py-test-deleted`). In Python the body may use the new name of a function, class or variable that the same change renamed in the code. Removing a feature together with its test file needs a config allow too.
 
 ## Files
 
